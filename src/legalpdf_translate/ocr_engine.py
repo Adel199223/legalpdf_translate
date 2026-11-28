@@ -1111,7 +1111,7 @@ class GeminiApiOcrEngine:
         use_legacy_rest: bool,
         is_fallback: bool,
     ) -> tuple[OcrResult, bool]:
-        """Execute a single Gemini OCR call; second element flags non-retryable auth/budget stop."""
+        """Execute a single Gemini OCR call; second element stops further cloud model attempts."""
         prompt = "Extract all visible text. Preserve line breaks. Return plain text only. No commentary."
         if lang_hint:
             prompt += f" Language hint: {lang_hint}."
@@ -1154,6 +1154,7 @@ class GeminiApiOcrEngine:
             except Exception as exc:  # noqa: BLE001
                 recitation_blocked = _is_gemini_recitation_error(exc)
                 fatal_stop = _is_ocr_non_retryable_stop_error(exc)
+                stop_cloud_retry = fatal_stop or recitation_blocked
                 return (
                     OcrResult(
                         text="",
@@ -1181,7 +1182,7 @@ class GeminiApiOcrEngine:
                         ],
                         fatal_stop=fatal_stop,
                     ),
-                    fatal_stop,
+                    stop_cloud_retry,
                 )
         else:
             request = _build_gemini_page_request(
@@ -1204,6 +1205,7 @@ class GeminiApiOcrEngine:
             except Exception as exc:  # noqa: BLE001
                 recitation_blocked = _is_gemini_recitation_error(exc)
                 fatal_stop = _is_ocr_non_retryable_stop_error(exc)
+                stop_cloud_retry = fatal_stop or recitation_blocked
                 return (
                     OcrResult(
                         text="",
@@ -1231,7 +1233,7 @@ class GeminiApiOcrEngine:
                         ],
                         fatal_stop=fatal_stop,
                     ),
-                    fatal_stop,
+                    stop_cloud_retry,
                 )
 
         if not text:
@@ -1350,7 +1352,7 @@ class GeminiApiOcrEngine:
         failure_reasons: list[str] = []
         stopped_fatally = False
         for idx, model_name in enumerate(candidate_models):
-            result, fatal_stop = self._ocr_single_model(
+            result, stop_cloud_retry = self._ocr_single_model(
                 model=model_name,
                 image_bytes=image_bytes,
                 encoded=encoded,
@@ -1369,8 +1371,9 @@ class GeminiApiOcrEngine:
                 return result
             if result.failed_reason:
                 failure_reasons.append(f"[{model_name}] {result.failed_reason}" if len(candidate_models) > 1 else result.failed_reason)
-            if fatal_stop:
-                stopped_fatally = True
+            if stop_cloud_retry:
+                if result.fatal_stop:
+                    stopped_fatally = True
                 break
 
         return OcrResult(
