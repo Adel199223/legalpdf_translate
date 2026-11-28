@@ -27,7 +27,9 @@ from .gemini_client import (
     _accounted_gemini_interaction_create,
     _build_gemini_page_request,
     _extract_gemini_output_text,
+    is_gemini_auth_failure,
     normalize_gemini_thinking_level,
+    normalize_gemini_thinking_level_for_model,
 )
 from .ocr_defaults import (
     GEMINI_OCR_DEFAULT_ENV,
@@ -54,8 +56,16 @@ _AR_TRACK_LANG_PACK = "ara+eng"
 _EARLY_ACCEPT_SCORE = 0.82
 _MIN_ACCEPTABLE_LOCAL_SCORE = 0.18
 OPENAI_OCR_DEFAULT_MODEL = "gpt-4o-mini"
-GEMINI_OCR_DEFAULT_MODEL = "gemini-4-neon"
+GEMINI_OCR_DEFAULT_MODEL = "gemini-3.5-flash-lite"
 GEMINI_OCR_BENCHMARK_MODEL = "gemini-4-hydrogen"
+GEMINI_OCR_FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.5-flash-lite", "gemini-3.8-flash")
+GEMINI_OCR_RECOMMENDED_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+)
+OPENAI_OCR_RECOMMENDED_MODELS: tuple[str, ...] = ("gpt-4o-mini", "gpt-5-mini")
 GEMINI_OCR_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 _GEMINI_TIMEOUT_SECONDS = 120
 GEMINI_MEDIA_RESOLUTION_PDF = "MEDIUM"
@@ -189,6 +199,32 @@ def default_ocr_api_model(provider: OcrApiProvider) -> str:
 
 def local_ocr_available() -> bool:
     return bool(which("tesseract"))
+
+
+def windows_local_ocr_available() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        from .ordinary_windows_ocr_worker import _command
+    except Exception:  # noqa: BLE001
+        return False
+    return _command() is not None
+
+
+def local_ocr_backends() -> dict[str, bool]:
+    return {
+        "tesseract": local_ocr_available(),
+        "windows_ocr": windows_local_ocr_available(),
+    }
+
+
+def recommended_gemini_ocr_thinking_level(model: str, *, fallback: str = DEFAULT_GEMINI_HELPER_THINKING_LEVEL) -> str:
+    cleaned = str(model or "").strip().lower()
+    if cleaned == "gemini-3.5-flash-lite":
+        return "minimal"
+    if cleaned in {"gemini-3.8-flash", "gemini-4-hydrogen"}:
+        return "low"
+    return normalize_gemini_thinking_level_for_model(fallback, model=model, default="high")
 
 
 def candidate_ocr_api_env_names(config: OcrEngineConfig) -> tuple[str, ...]:
@@ -626,6 +662,96 @@ def _extract_output_text(response: Any) -> str:
     return "\n".join(chunks).strip()
 
 
+class LocalWindowsOcrEngine:
+    """Zero-cost local Portuguese OCR backed by the fixed Windows.Media.Ocr PowerShell worker."""
+
+    def ocr_image(
+        self,
+        image_bytes: bytes,
+        lang_hint: str | None = None,
+        *,
+        source_type: Literal["pdf", "image"] = "pdf",
+        preserve_structure: bool = False,
+    ) -> OcrResult:
+        _ = source_type, preserve_structure
+        source_profile = _source_profile_from_hint(lang_hint)
+        if not windows_local_ocr_available():
+            return OcrResult(
+                text="",
+                engine="local",
+                failed_reason="Windows built-in local OCR is unavailable on this host.",
+                chars=0,
+                selected_pass="windows_ocr_pt_pt",
+                attempts=[
+                    {
+                        "pass": "windows_ocr_pt_pt",
+                        "provider": "windows_ocr",
+                        "model": "Windows.Media.Ocr",
+                        "lang": source_profile,
+                        "psm": 0,
+                        "status": "unavailable",
+                        "reason": "windows_ocr_unavailable",
+                        "chars": 0,
+                        "score": 0.0,
+                    }
+                ],
+            )
+        from .ordinary_windows_ocr_worker import recognize_png
+
+        lines = recognize_png(image_bytes, language="pt-PT")
+        text = "\n".join(
+            str(item.get("text") or "").strip()
+            for item in lines
+            if isinstance(item, dict) and str(item.get("text") or "").strip()
+        ).strip()
+        score = _text_quality_score(text)
+        chars = len(text)
+        attempt = {
+            "pass": "windows_ocr_pt_pt",
+            "provider": "windows_ocr",
+            "model": "Windows.Media.Ocr",
+            "lang": source_profile,
+            "psm": 0,
+            "status": "ok" if chars > 0 else "empty",
+            "reason": "" if chars > 0 else "empty_output",
+            "chars": chars,
+            "score": score,
+        }
+        if chars <= 0:
+            return OcrResult(
+                text="",
+                engine="local",
+                failed_reason="Windows built-in local OCR returned empty output.",
+                chars=0,
+                quality_score=0.0,
+                selected_pass="windows_ocr_pt_pt",
+                attempts=[attempt],
+            )
+        if score < _MIN_ACCEPTABLE_LOCAL_SCORE:
+            attempt["status"] = "low_quality"
+            attempt["reason"] = "below_acceptance_threshold"
+            return OcrResult(
+                text="",
+                engine="local",
+                failed_reason=(
+                    f"Windows built-in local OCR result below acceptance threshold (score={score:.4f})"
+                ),
+                chars=0,
+                quality_score=score,
+                selected_pass="windows_ocr_pt_pt",
+                attempts=[attempt],
+            )
+        return OcrResult(
+            text=text,
+            engine="local",
+            failed_reason=None,
+            chars=chars,
+            quality_score=score,
+            selected_pass="windows_ocr_pt_pt",
+            attempts=[attempt],
+        )
+
+
 class ApiOcrEngine:
     def __init__(
         self,
@@ -883,6 +1009,8 @@ class GeminiApiOcrEngine:
         base_url: str | None = None,
         timeout_seconds: float | None = None,
         helper_thinking_level: str = DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
+        ocr_thinking_level: str | None = None,
+        fallback_models: tuple[str, ...] | list[str] = (),
         text_transport_policy: str | None = None,
     ) -> None:
         if not api_key.strip():
@@ -896,6 +1024,16 @@ class GeminiApiOcrEngine:
         self._helper_thinking_level = normalize_gemini_thinking_level(
             helper_thinking_level,
             default=DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
+        )
+        self._ocr_thinking_level = (
+            str(ocr_thinking_level).strip().lower()
+            if ocr_thinking_level is not None and str(ocr_thinking_level).strip()
+            else None
+        )
+        self._fallback_models = tuple(
+            str(item).strip()
+            for item in fallback_models
+            if str(item).strip() and str(item).strip() != self._model
         )
         self._dispatch_accounting = default_helper_memory_accounting("gemini")
         self._sdk_client: genai.Client | None = None
@@ -913,62 +1051,34 @@ class GeminiApiOcrEngine:
             )
         return self._sdk_client
 
-    def ocr_image(
-        self,
-        image_bytes: bytes,
-        lang_hint: str | None = None,
-        *,
-        source_type: Literal["pdf", "image"] = "pdf",
-    ) -> OcrResult:
-        encoded = base64.b64encode(image_bytes).decode("ascii")
-        data_url = f"data:image/png;base64,{encoded}"
-        if self._text_transport_policy is not None:
-            from . import ocr_text_transport as transport
-            prompt_text = "Extract all visible source text." + (f" Language hint: {lang_hint}." if lang_hint else "")
-            request = _build_gemini_page_request(
-                instructions=transport.INSTRUCTIONS + (f" Language hint: {lang_hint}." if lang_hint else ""),
-                prompt_text=prompt_text,
-                effort=self._helper_thinking_level,
-                image_data_url=data_url,
-                response_format=transport.response_format(),
-                model=self._model,
+    def _thinking_level_for_model(self, model: str, *, is_fallback: bool) -> str:
+        if not is_fallback:
+            chosen = self._ocr_thinking_level or self._helper_thinking_level
+            return normalize_gemini_thinking_level_for_model(
+                chosen,
+                model=model,
+                default="high",
             )
-            request["timeout"] = self._timeout_seconds
-            text, evidence = transport.acquire(
-                client=self._get_sdk_client(),
-                fallback_accountant=self._dispatch_accounting,
-                image_bytes=image_bytes,
-                request=request,
-                policy=self._text_transport_policy,
-            )
-            score = _text_quality_score(text)
-            return OcrResult(
-                text=text,
-                engine="api",
-                failed_reason=None,
-                chars=len(text),
-                quality_score=score,
-                selected_pass="gemini_single_pass",
-                attempts=[
-                    {
-                        "pass": "gemini_single_pass",
-                        "lang": _source_profile_from_hint(lang_hint),
-                        "psm": 0,
-                        "status": "ok",
-                        "reason": "",
-                        "chars": len(text),
-                        "score": score,
-                    }
-                ],
-                text_transport_evidence=evidence,
-            )
+        return recommended_gemini_ocr_thinking_level(model, fallback=self._helper_thinking_level)
 
+    def _ocr_single_model(
+        self,
+        *,
+        model: str,
+        image_bytes: bytes,
+        encoded: str,
+        data_url: str,
+        lang_hint: str | None,
+        source_type: Literal["pdf", "image"],
+        use_legacy_rest: bool,
+        is_fallback: bool,
+    ) -> tuple[OcrResult, bool]:
+        """Execute a single Gemini OCR call; second element flags non-retryable auth/budget stop."""
         prompt = "Extract all visible text. Preserve line breaks. Return plain text only. No commentary."
         if lang_hint:
             prompt += f" Language hint: {lang_hint}."
-        use_legacy_rest = (_gemini_post_json is not _DEFAULT_GEMINI_POST_JSON) or (
-            bool(self._base_url) and self._base_url.rstrip("/") != GEMINI_OCR_DEFAULT_BASE_URL.rstrip("/")
-        )
+        thinking_level = self._thinking_level_for_model(model, is_fallback=is_fallback)
+        source_profile = _source_profile_from_hint(lang_hint)
         if use_legacy_rest:
             payload = {
                 "contents": [
@@ -998,42 +1108,59 @@ class GeminiApiOcrEngine:
                     accountant=self._dispatch_accounting,
                     purpose="ocr",
                     api_key=self._api_key,
-                    model=self._model,
+                    model=model,
                     base_url=self._base_url,
                     payload=payload,
                 )
                 text = _gemini_extract_output_text(parsed)
             except Exception as exc:  # noqa: BLE001
                 recitation_blocked = _is_gemini_recitation_error(exc)
-                return OcrResult(
-                    text="",
-                    engine="api",
-                    failed_reason=(
-                        f"api OCR blocked by provider recitation filter: {exc}"
-                        if recitation_blocked
-                        else f"api OCR request failed: {exc}"
+                status_code = getattr(exc, "status_code", None)
+                fatal_stop = (
+                    isinstance(exc, ValueError)
+                    or type(exc).__name__ == "BudgetExceededError"
+                    or is_gemini_auth_failure(
+                        exception_class=type(exc).__name__,
+                        status_code=status_code if isinstance(status_code, int) else None,
+                        message=str(exc),
+                    )
+                )
+                return (
+                    OcrResult(
+                        text="",
+                        engine="api",
+                        failed_reason=(
+                            f"api OCR blocked by provider recitation filter: {exc}"
+                            if recitation_blocked
+                            else f"api OCR request failed: {exc}"
+                        ),
+                        chars=0,
+                        selected_pass="gemini_single_pass",
+                        attempts=[
+                            {
+                                "pass": "gemini_single_pass",
+                                "provider": "gemini",
+                                "model": model,
+                                "thinking_level": thinking_level,
+                                "lang": source_profile,
+                                "psm": 0,
+                                "status": "blocked_recitation" if recitation_blocked else "error",
+                                "reason": "provider_recitation_blocked" if recitation_blocked else type(exc).__name__,
+                                "chars": 0,
+                                "score": 0.0,
+                            }
+                        ],
                     ),
-                    chars=0,
-                    selected_pass="gemini_single_pass",
-                    attempts=[
-                        {
-                            "pass": "gemini_single_pass",
-                            "lang": _source_profile_from_hint(lang_hint),
-                            "psm": 0,
-                            "status": "blocked_recitation" if recitation_blocked else "error",
-                            "reason": "provider_recitation_blocked" if recitation_blocked else type(exc).__name__,
-                            "chars": 0,
-                            "score": 0.0,
-                        }
-                    ],
+                    fatal_stop,
                 )
         else:
             request = _build_gemini_page_request(
                 instructions="Extract all visible text. Preserve line breaks. No commentary. Return plain text only.",
                 prompt_text=prompt,
-                effort=self._helper_thinking_level,
+                effort=thinking_level,
                 image_data_url=data_url,
-                model=self._model,
+                image_detail="high",
+                model=model,
             )
             request["timeout"] = self._timeout_seconds
             try:
@@ -1046,57 +1173,203 @@ class GeminiApiOcrEngine:
                 text = _extract_gemini_output_text(response)
             except Exception as exc:  # noqa: BLE001
                 recitation_blocked = _is_gemini_recitation_error(exc)
-                return OcrResult(
+                status_code = getattr(exc, "status_code", None)
+                fatal_stop = (
+                    isinstance(exc, ValueError)
+                    or type(exc).__name__ == "BudgetExceededError"
+                    or is_gemini_auth_failure(
+                        exception_class=type(exc).__name__,
+                        status_code=status_code if isinstance(status_code, int) else None,
+                        message=str(exc),
+                    )
+                )
+                return (
+                    OcrResult(
+                        text="",
+                        engine="api",
+                        failed_reason=(
+                            f"api OCR blocked by provider recitation filter: {exc}"
+                            if recitation_blocked
+                            else f"api OCR request failed: {exc}"
+                        ),
+                        chars=0,
+                        selected_pass="gemini_single_pass",
+                        attempts=[
+                            {
+                                "pass": "gemini_single_pass",
+                                "provider": "gemini",
+                                "model": model,
+                                "thinking_level": thinking_level,
+                                "lang": source_profile,
+                                "psm": 0,
+                                "status": "blocked_recitation" if recitation_blocked else "error",
+                                "reason": "provider_recitation_blocked" if recitation_blocked else type(exc).__name__,
+                                "chars": 0,
+                                "score": 0.0,
+                            }
+                        ],
+                    ),
+                    fatal_stop,
+                )
+
+        if not text:
+            return (
+                OcrResult(
                     text="",
                     engine="api",
-                    failed_reason=(
-                        f"api OCR blocked by provider recitation filter: {exc}"
-                        if recitation_blocked
-                        else f"api OCR request failed: {exc}"
-                    ),
+                    failed_reason="api OCR returned empty output",
                     chars=0,
                     selected_pass="gemini_single_pass",
                     attempts=[
                         {
                             "pass": "gemini_single_pass",
-                            "lang": _source_profile_from_hint(lang_hint),
+                            "provider": "gemini",
+                            "model": model,
+                            "thinking_level": thinking_level,
+                            "lang": source_profile,
                             "psm": 0,
-                            "status": "blocked_recitation" if recitation_blocked else "error",
-                            "reason": "provider_recitation_blocked" if recitation_blocked else type(exc).__name__,
+                            "status": "empty",
+                            "reason": "empty_output",
                             "chars": 0,
                             "score": 0.0,
                         }
                     ],
-                )
-
-        if not text:
-            return OcrResult(text="", engine="api", failed_reason="api OCR returned empty output", chars=0)
+                ),
+                False,
+            )
         score = _text_quality_score(text)
+        return (
+            OcrResult(
+                text=text,
+                engine="api",
+                failed_reason=None,
+                chars=len(text),
+                quality_score=score,
+                selected_pass="gemini_single_pass",
+                attempts=[
+                    {
+                        "pass": "gemini_single_pass",
+                        "provider": "gemini",
+                        "model": model,
+                        "thinking_level": thinking_level,
+                        "lang": source_profile,
+                        "psm": 0,
+                        "status": "ok",
+                        "reason": "",
+                        "chars": len(text),
+                        "score": score,
+                    }
+                ],
+            ),
+            False,
+        )
+
+    def ocr_image(
+        self,
+        image_bytes: bytes,
+        lang_hint: str | None = None,
+        *,
+        source_type: Literal["pdf", "image"] = "pdf",
+    ) -> OcrResult:
+        encoded = base64.b64encode(image_bytes).decode("ascii")
+        data_url = f"data:image/png;base64,{encoded}"
+        if self._text_transport_policy is not None:
+            from . import ocr_text_transport as transport
+            prompt_text = "Extract all visible source text." + (f" Language hint: {lang_hint}." if lang_hint else "")
+            request = _build_gemini_page_request(
+                instructions=transport.INSTRUCTIONS + (f" Language hint: {lang_hint}." if lang_hint else ""),
+                prompt_text=prompt_text,
+                effort=self._thinking_level_for_model(self._model, is_fallback=False),
+                image_data_url=data_url,
+                image_detail="high",
+                response_format=transport.response_format(),
+                model=self._model,
+            )
+            request["timeout"] = self._timeout_seconds
+            text, evidence = transport.acquire(
+                client=self._get_sdk_client(),
+                fallback_accountant=self._dispatch_accounting,
+                image_bytes=image_bytes,
+                request=request,
+                policy=self._text_transport_policy,
+            )
+            score = _text_quality_score(text)
+            return OcrResult(
+                text=text,
+                engine="api",
+                failed_reason=None,
+                chars=len(text),
+                quality_score=score,
+                selected_pass="gemini_single_pass",
+                attempts=[
+                    {
+                        "pass": "gemini_single_pass",
+                        "provider": "gemini",
+                        "model": self._model,
+                        "lang": _source_profile_from_hint(lang_hint),
+                        "psm": 0,
+                        "status": "ok",
+                        "reason": "",
+                        "chars": len(text),
+                        "score": score,
+                    }
+                ],
+                text_transport_evidence=evidence,
+            )
+
+        use_legacy_rest = (_gemini_post_json is not _DEFAULT_GEMINI_POST_JSON) or (
+            bool(self._base_url) and self._base_url.rstrip("/") != GEMINI_OCR_DEFAULT_BASE_URL.rstrip("/")
+        )
+        candidate_models = [self._model]
+        if not use_legacy_rest:
+            candidate_models.extend(self._fallback_models)
+
+        attempts: list[dict[str, Any]] = []
+        failure_reasons: list[str] = []
+        for idx, model_name in enumerate(candidate_models):
+            result, fatal_stop = self._ocr_single_model(
+                model=model_name,
+                image_bytes=image_bytes,
+                encoded=encoded,
+                data_url=data_url,
+                lang_hint=lang_hint,
+                source_type=source_type,
+                use_legacy_rest=use_legacy_rest,
+                is_fallback=(idx > 0),
+            )
+            if result.attempts:
+                attempts.extend(result.attempts)
+            if result.chars > 0:
+                result.attempts = attempts
+                if idx > 0:
+                    result.selected_pass = f"gemini_fallback:{model_name}"
+                return result
+            if result.failed_reason:
+                failure_reasons.append(f"[{model_name}] {result.failed_reason}" if len(candidate_models) > 1 else result.failed_reason)
+            if fatal_stop:
+                break
+
         return OcrResult(
-            text=text,
+            text="",
             engine="api",
-            failed_reason=None,
-            chars=len(text),
-            quality_score=score,
+            failed_reason="; ".join(failure_reasons) if failure_reasons else "api OCR returned empty output",
+            chars=0,
             selected_pass="gemini_single_pass",
-            attempts=[
-                {
-                    "pass": "gemini_single_pass",
-                    "lang": _source_profile_from_hint(lang_hint),
-                    "psm": 0,
-                    "status": "ok",
-                    "reason": "",
-                    "chars": len(text),
-                    "score": score,
-                }
-            ],
+            attempts=attempts or None,
         )
 
 
 class LocalThenApiEngine:
-    def __init__(self, *, local_engine: LocalTesseractEngine, api_engine: OCREngine | None) -> None:
+    def __init__(
+        self,
+        *,
+        local_engine: LocalTesseractEngine,
+        api_engine: OCREngine | None,
+        local_fallback_engine: OCREngine | None = None,
+    ) -> None:
         self.local_engine = local_engine
         self.api_engine = api_engine
+        self.local_fallback_engine = local_fallback_engine
 
     def ocr_image(
         self,
@@ -1106,6 +1379,7 @@ class LocalThenApiEngine:
         source_type: Literal["pdf", "image"] = "pdf",
         preserve_structure: bool = False,
     ) -> OcrResult:
+        attempts: list[dict[str, Any]] = []
         local_result = invoke_ocr_image(
             self.local_engine,
             image_bytes,
@@ -1113,29 +1387,60 @@ class LocalThenApiEngine:
             source_type=source_type,
             **({"preserve_structure": True} if preserve_structure else {}),
         )
+        if local_result.attempts:
+            attempts.extend(local_result.attempts)
         if local_result.chars > 0:
             return local_result
-        if self.api_engine is None:
+
+        failure_reasons: list[str] = []
+        if local_result.failed_reason:
+            failure_reasons.append(local_result.failed_reason)
+
+        if self.api_engine is not None:
+            api_result = invoke_ocr_image(
+                self.api_engine,
+                image_bytes,
+                lang_hint=lang_hint,
+                source_type=source_type,
+            )
+            if api_result.attempts:
+                attempts.extend(api_result.attempts)
+            if api_result.chars > 0:
+                if attempts:
+                    api_result.attempts = attempts
+                return api_result
+            if api_result.failed_reason:
+                failure_reasons.append(api_result.failed_reason)
+        elif self.local_fallback_engine is None:
             return OcrResult(
                 text="",
                 engine="none",
                 failed_reason=local_result.failed_reason or "local OCR failed and API fallback is unavailable",
                 chars=0,
+                attempts=attempts or None,
             )
-        api_result = invoke_ocr_image(
-            self.api_engine,
-            image_bytes,
-            lang_hint=lang_hint,
-            source_type=source_type,
-        )
-        if api_result.chars > 0:
-            return api_result
-        reason_parts = [part for part in (local_result.failed_reason, api_result.failed_reason) if part]
+
+        if self.local_fallback_engine is not None:
+            fallback_local_result = invoke_ocr_image(
+                self.local_fallback_engine,
+                image_bytes,
+                lang_hint=lang_hint,
+                source_type=source_type,
+            )
+            if fallback_local_result.attempts:
+                attempts.extend(fallback_local_result.attempts)
+            if fallback_local_result.chars > 0:
+                fallback_local_result.attempts = attempts or fallback_local_result.attempts
+                return fallback_local_result
+            if fallback_local_result.failed_reason:
+                failure_reasons.append(fallback_local_result.failed_reason)
+
         return OcrResult(
             text="",
-            engine="api",
-            failed_reason="; ".join(reason_parts) if reason_parts else "OCR failed",
+            engine="api" if self.api_engine is not None else "local",
+            failed_reason="; ".join(failure_reasons) if failure_reasons else "OCR failed",
             chars=0,
+            attempts=attempts or None,
         )
 
 
@@ -1180,7 +1485,11 @@ def test_ocr_provider_connection(config: OcrEngineConfig, *, api_key: str | None
             model=model,
             input="Reply exactly with OK.",
             generation_config={
-                "thinking_level": normalize_gemini_thinking_level(config.helper_thinking_level, default="low"),
+                "thinking_level": normalize_gemini_thinking_level_for_model(
+                    config.helper_thinking_level,
+                    model=model,
+                    default="low",
+                ),
                 "max_output_tokens": 16,
             },
             store=False,
@@ -1214,6 +1523,11 @@ def build_ocr_engine(config: OcrEngineConfig) -> OCREngine:
                 or config.policy == OcrEnginePolicy.LOCAL):
             raise OcrTextTransportError("unsupported_configuration")
     if config.policy == OcrEnginePolicy.LOCAL:
+        local_tesseract = LocalTesseractEngine(strict_unavailable=False)
+        if local_tesseract.is_available:
+            return local_tesseract
+        if windows_local_ocr_available():
+            return LocalWindowsOcrEngine()
         return LocalTesseractEngine(strict_unavailable=True)
 
     if config.policy == OcrEnginePolicy.API:
@@ -1222,12 +1536,22 @@ def build_ocr_engine(config: OcrEngineConfig) -> OCREngine:
             raise ValueError("OCR API key is not configured.")
         model = (config.api_model or "").strip() or default_ocr_api_model(provider)
         if provider == OcrApiProvider.GEMINI:
+            fallback_models = (
+                tuple(item for item in GEMINI_OCR_FALLBACK_MODELS if item != model)
+                if config.text_transport_policy is None
+                else ()
+            )
             return GeminiApiOcrEngine(
                 api_key=api_key,
                 model=model,
                 base_url=(config.api_base_url or "").strip() or default_ocr_api_base_url(provider),
                 timeout_seconds=float(config.api_timeout_seconds or DEFAULT_OCR_API_TIMEOUT_SECONDS),
                 helper_thinking_level=config.helper_thinking_level,
+                ocr_thinking_level=recommended_gemini_ocr_thinking_level(
+                    model,
+                    fallback=config.helper_thinking_level,
+                ),
+                fallback_models=fallback_models,
                 text_transport_policy=config.text_transport_policy,
             )
         return ApiOcrEngine(
@@ -1240,17 +1564,32 @@ def build_ocr_engine(config: OcrEngineConfig) -> OCREngine:
 
     # local_then_api
     local_engine = LocalTesseractEngine(strict_unavailable=False)
+    local_fallback_engine = (
+        LocalWindowsOcrEngine()
+        if (windows_local_ocr_available() and config.text_transport_policy is None)
+        else None
+    )
     api_key = _resolve_api_key(config)
     api_engine: OCREngine | None = None
     if api_key:
         model = (config.api_model or "").strip() or default_ocr_api_model(provider)
         if provider == OcrApiProvider.GEMINI:
+            fallback_models = (
+                tuple(item for item in GEMINI_OCR_FALLBACK_MODELS if item != model)
+                if config.text_transport_policy is None
+                else ()
+            )
             api_engine = GeminiApiOcrEngine(
                 api_key=api_key,
                 model=model,
                 base_url=(config.api_base_url or "").strip() or default_ocr_api_base_url(provider),
                 timeout_seconds=float(config.api_timeout_seconds or DEFAULT_OCR_API_TIMEOUT_SECONDS),
                 helper_thinking_level=config.helper_thinking_level,
+                ocr_thinking_level=recommended_gemini_ocr_thinking_level(
+                    model,
+                    fallback=config.helper_thinking_level,
+                ),
+                fallback_models=fallback_models,
                 text_transport_policy=config.text_transport_policy,
             )
         else:
@@ -1261,4 +1600,8 @@ def build_ocr_engine(config: OcrEngineConfig) -> OCREngine:
                 timeout_seconds=float(config.api_timeout_seconds or DEFAULT_OCR_API_TIMEOUT_SECONDS),
                 **({"text_transport_policy": config.text_transport_policy} if config.text_transport_policy is not None else {}),
             )
-    return LocalThenApiEngine(local_engine=local_engine, api_engine=api_engine)
+    return LocalThenApiEngine(
+        local_engine=local_engine,
+        api_engine=api_engine,
+        local_fallback_engine=local_fallback_engine,
+    )

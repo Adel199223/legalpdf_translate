@@ -871,7 +871,16 @@
                     </div>
                     <div class="field">
                       <label for="settings-ocr-api-model">OCR model</label>
-                      <input id="settings-ocr-api-model" type="text">
+                      <input id="settings-ocr-api-model" type="text" list="settings-ocr-model-suggestions" placeholder="Default (gemini-3.5-flash-lite / gpt-4o-mini)">
+                      <datalist id="settings-ocr-model-suggestions">
+                        <option value="gemini-3.5-flash-lite"></option>
+                        <option value="gemini-3.8-flash"></option>
+                        <option value="gemini-4-hydrogen"></option>
+                        <option value="gemini-4-neon"></option>
+                        <option value="gpt-4o-mini"></option>
+                        <option value="gpt-5-mini"></option>
+                      </datalist>
+                      <p class="field-hint">Leave blank for the recommended default (gemini-3.5-flash-lite for Gemini, with automatic fallback to gemini-3.8-flash and Windows OCR).</p>
                     </div>
                     <div class="field">
                       <label for="settings-ocr-api-env">OCR API environment variable</label>

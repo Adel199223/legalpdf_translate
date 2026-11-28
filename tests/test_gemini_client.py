@@ -456,7 +456,7 @@ def test_stateless_gemini_helper_accounting_and_incomplete_guard(monkeypatch: py
                     interactions=SimpleNamespace(
                         create=lambda **_kw: _make_fake_interaction(
                             response_id="meta-1",
-                            model="gemini-4-neon",
+                            model=str(_kw.get("model") or "gemini-4-neon"),
                             text='{"case_number": null, "case_entity": "Tribunal de Lisboa"}',
                             input_tokens=600,
                             output_tokens=50,
@@ -516,3 +516,56 @@ def test_gemini_ocr_recitation_block_reports_cleanly_without_blind_retry() -> No
     assert res.attempts and res.attempts[0]["status"] == "blocked_recitation"
     assert res.attempts[0]["reason"] == "provider_recitation_blocked"
     assert _ocr_failure_category(res.failed_reason) == "provider_recitation_blocked"
+
+
+def test_model_aware_gemini_thinking_level_clamps_unsupported_levels() -> None:
+    assert gemini_client.normalize_gemini_thinking_level_for_model("minimal", model="gemini-3.5-flash-lite") == "minimal"
+    assert gemini_client.normalize_gemini_thinking_level_for_model("xhigh", model="gemini-3.5-flash-lite") == "high"
+    assert gemini_client.normalize_gemini_thinking_level_for_model("minimal", model="gemini-3.8-flash") == "low"
+    assert gemini_client.normalize_gemini_thinking_level_for_model("xhigh", model="gemini-3.8-flash") == "high"
+    assert gemini_client.normalize_gemini_thinking_level_for_model("minimal", model="gemini-4-neon") == "low"
+    assert gemini_client.normalize_gemini_thinking_level_for_model("xhigh", model="gemini-4-neon") == "xhigh"
+    assert gemini_client.normalize_gemini_thinking_level_for_model("low", model="gemini-4-hydrogen") == "low"
+
+    req = gemini_client._build_gemini_page_request(
+        instructions="Extract",
+        prompt_text="Extract text",
+        effort="xhigh",
+        image_data_url="data:image/png;base64,QUJD",
+        image_detail="high",
+        model="gemini-3.5-flash-lite",
+    )
+    assert req["generation_config"]["thinking_level"] == "high"
+    assert req["input"][1]["resolution"] == "high"
+
+
+def test_gemini_accounting_policy_covers_ocr_models_with_verified_rates() -> None:
+    from legalpdf_translate import ocr_engine
+
+    policy = gemini_accounting_policy()
+    args = policy.accounting_arguments()
+    assert args["pricing_snapshot"]["snapshot_id"] == "gemini_public_standard_2026_11_28"
+    for model_id in ("gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"):
+        assert f"gemini:ocr:{model_id}" in args["dispatch_limits"]
+
+        fake_resp = _make_fake_interaction(
+            response_id=f"ocr-{model_id}",
+            model=model_id,
+            text="Extracted line",
+            input_tokens=1100,
+            output_tokens=600,
+            thought_tokens=0,
+            cached_tokens=0,
+            service_tier="default",
+        )
+        engine = ocr_engine.GeminiApiOcrEngine(api_key="gem-key", model=model_id)
+        engine._sdk_client = SimpleNamespace(
+            base_url="https://generativelanguage.googleapis.com",
+            interactions=SimpleNamespace(create=lambda **_kw: fake_resp),
+        )
+        res = engine.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+        assert res.chars > 0
+        summary = engine._dispatch_accounting.summary()
+        assert summary["coverage_status"] == "complete"
+        assert summary["unknown_cost_count"] == 0
+        assert summary["cost_usd"] is not None and summary["cost_usd"] > 0.0

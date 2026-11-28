@@ -95,6 +95,9 @@ def gemini_accounting_policy() -> OrdinaryAccountingPolicy:
     """Construct verified Gemini Developer API Paid Tier public pricing and limits."""
     pricing_source = "https://aistudio.google.com/docs/pricing"
     neon_source = "https://aistudio.google.com/docs/models/gemini-4-neon"
+    hydrogen_source = "https://aistudio.google.com/docs/models/gemini-4-hydrogen"
+    flash38_source = "https://aistudio.google.com/docs/models/gemini-3.8-flash"
+    flashlite35_source = "https://aistudio.google.com/docs/models/gemini-3.5-flash-lite"
     decision_source = "https://aistudio.google.com/docs/models/gemini-decision-1"
     models = {
         "gemini:gemini-4-neon|default|gemini_developer_api|USD": {
@@ -118,6 +121,72 @@ def gemini_accounting_policy() -> OrdinaryAccountingPolicy:
             "billing_scope": "gemini_developer_api",
             "currency": "USD",
             "source_url": f"{pricing_source}#gemini-4-neon",
+        },
+        "gemini:gemini-4-hydrogen|default|gemini_developer_api|USD": {
+            "input_per_1m": 1.50,
+            "cached_input_per_1m": 0.075,
+            "output_per_1m": 7.50,
+            "provider": "gemini",
+            "pricing_model": "gemini-4-hydrogen",
+            "service_tier": "default",
+            "billing_scope": "gemini_developer_api",
+            "currency": "USD",
+            "source_url": f"{pricing_source}#gemini-4-hydrogen",
+        },
+        "gemini:gemini-4-hydrogen|standard|gemini_developer_api|USD": {
+            "input_per_1m": 1.50,
+            "cached_input_per_1m": 0.075,
+            "output_per_1m": 7.50,
+            "provider": "gemini",
+            "pricing_model": "gemini-4-hydrogen",
+            "service_tier": "standard",
+            "billing_scope": "gemini_developer_api",
+            "currency": "USD",
+            "source_url": f"{pricing_source}#gemini-4-hydrogen",
+        },
+        "gemini:gemini-3.8-flash|default|gemini_developer_api|USD": {
+            "input_per_1m": 0.75,
+            "cached_input_per_1m": 0.075,
+            "output_per_1m": 3.75,
+            "provider": "gemini",
+            "pricing_model": "gemini-3.8-flash",
+            "service_tier": "default",
+            "billing_scope": "gemini_developer_api",
+            "currency": "USD",
+            "source_url": f"{pricing_source}#gemini-3.8-flash",
+        },
+        "gemini:gemini-3.8-flash|standard|gemini_developer_api|USD": {
+            "input_per_1m": 0.75,
+            "cached_input_per_1m": 0.075,
+            "output_per_1m": 3.75,
+            "provider": "gemini",
+            "pricing_model": "gemini-3.8-flash",
+            "service_tier": "standard",
+            "billing_scope": "gemini_developer_api",
+            "currency": "USD",
+            "source_url": f"{pricing_source}#gemini-3.8-flash",
+        },
+        "gemini:gemini-3.5-flash-lite|default|gemini_developer_api|USD": {
+            "input_per_1m": 0.30,
+            "cached_input_per_1m": 0.03,
+            "output_per_1m": 2.50,
+            "provider": "gemini",
+            "pricing_model": "gemini-3.5-flash-lite",
+            "service_tier": "default",
+            "billing_scope": "gemini_developer_api",
+            "currency": "USD",
+            "source_url": f"{pricing_source}#gemini-3.5-flash-lite",
+        },
+        "gemini:gemini-3.5-flash-lite|standard|gemini_developer_api|USD": {
+            "input_per_1m": 0.30,
+            "cached_input_per_1m": 0.03,
+            "output_per_1m": 2.50,
+            "provider": "gemini",
+            "pricing_model": "gemini-3.5-flash-lite",
+            "service_tier": "standard",
+            "billing_scope": "gemini_developer_api",
+            "currency": "USD",
+            "source_url": f"{pricing_source}#gemini-3.5-flash-lite",
         },
         "gemini:gemini-decision-1|default|gemini_developer_api|USD": {
             "input_per_1m": 0.10,
@@ -156,6 +225,48 @@ def gemini_accounting_policy() -> OrdinaryAccountingPolicy:
         "bound_source_url": neon_source,
         "bound_verified_at": "2026-11-26",
     }
+    hydrogen_limit = {
+        "requested_model": "gemini-4-hydrogen",
+        "allowed_actual_models": ["gemini-4-hydrogen"],
+        "requested_service_tier": "default",
+        "allowed_actual_service_tiers": ["default", "standard"],
+        "billing_scope": "gemini_developer_api",
+        "currency": "USD",
+        "allowed_base_urls": ["https://generativelanguage.googleapis.com"],
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "apply_output_bound_only_when_hard": True,
+        "bound_source_url": hydrogen_source,
+        "bound_verified_at": "2026-11-28",
+    }
+    flash38_limit = {
+        "requested_model": "gemini-3.8-flash",
+        "allowed_actual_models": ["gemini-3.8-flash"],
+        "requested_service_tier": "default",
+        "allowed_actual_service_tiers": ["default", "standard"],
+        "billing_scope": "gemini_developer_api",
+        "currency": "USD",
+        "allowed_base_urls": ["https://generativelanguage.googleapis.com"],
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "apply_output_bound_only_when_hard": True,
+        "bound_source_url": flash38_source,
+        "bound_verified_at": "2026-11-28",
+    }
+    flashlite35_limit = {
+        "requested_model": "gemini-3.5-flash-lite",
+        "allowed_actual_models": ["gemini-3.5-flash-lite"],
+        "requested_service_tier": "default",
+        "allowed_actual_service_tiers": ["default", "standard"],
+        "billing_scope": "gemini_developer_api",
+        "currency": "USD",
+        "allowed_base_urls": ["https://generativelanguage.googleapis.com"],
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 65536,
+        "apply_output_bound_only_when_hard": True,
+        "bound_source_url": flashlite35_source,
+        "bound_verified_at": "2026-11-28",
+    }
     decision_limit = {
         "requested_model": "gemini-decision-1",
         "allowed_actual_models": ["gemini-decision-1"],
@@ -172,18 +283,24 @@ def gemini_accounting_policy() -> OrdinaryAccountingPolicy:
     }
     policy = OrdinaryAccountingPolicy.from_mapping(
         pricing={
-            "snapshot_id": "gemini_public_standard_2026_11_26",
-            "verified_at": "2026-11-26",
+            "snapshot_id": "gemini_public_standard_2026_11_28",
+            "verified_at": "2026-11-28",
             "source": pricing_source,
             "models": models,
         },
         limits={
             "gemini:*:gemini-4-neon": dict(neon_limit),
             "gemini:ocr:gemini-4-neon": dict(neon_limit),
+            "gemini:*:gemini-4-hydrogen": dict(hydrogen_limit),
+            "gemini:ocr:gemini-4-hydrogen": dict(hydrogen_limit),
+            "gemini:*:gemini-3.8-flash": dict(flash38_limit),
+            "gemini:ocr:gemini-3.8-flash": dict(flash38_limit),
+            "gemini:*:gemini-3.5-flash-lite": dict(flashlite35_limit),
+            "gemini:ocr:gemini-3.5-flash-lite": dict(flashlite35_limit),
             "gemini:decisions:gemini-decision-1": decision_limit,
         },
     )
-    return OrdinaryAccountingPolicy(policy._pricing_json, policy._limits_json, date(2026, 11, 26))
+    return OrdinaryAccountingPolicy(policy._pricing_json, policy._limits_json, date(2026, 11, 28))
 
 
 def default_helper_memory_accounting(provider: str = "gemini") -> Any:
