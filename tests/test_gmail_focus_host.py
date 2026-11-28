@@ -1972,3 +1972,102 @@ def test_handle_native_message_delegates_to_focus_bridge_owner(monkeypatch, tmp_
         "flashed": True,
         "reason": "foreground_blocked",
     }
+
+
+def test_self_test_and_runtime_probes_pass_devnull_stdin(monkeypatch, tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+
+    seen_stdins: list[object] = []
+
+    def _fake_run(argv, **kwargs):
+        _ = argv
+        seen_stdins.append(kwargs.get("stdin"))
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "ok": True,
+                    "repoRoot": str(tmp_path),
+                    "reason": "native_host_ready",
+                    "supportsUi": True,
+                    "supportsEdgeNativeHost": True,
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(host_module.subprocess, "run", _fake_run)
+    exe_path = tmp_path / "LegalPDFGmailFocusHost.exe"
+    exe_path.write_bytes(b"stub")
+
+    assert host_module._host_executable_supports_self_test(exe_path) is True
+    self_test_res = host_module._run_edge_native_host_self_test(exe_path)
+    assert self_test_res["ok"] is True
+    assert host_module._run_python_runtime_probe(
+        Path(sys.executable),
+        repo_root=tmp_path,
+        args=["-c", "pass"],
+    ) is True
+    assert seen_stdins == [subprocess.DEVNULL, subprocess.DEVNULL, subprocess.DEVNULL]
+
+
+def test_inspect_edge_native_host_uses_ttl_cache_and_clears_on_demand(monkeypatch, tmp_path: Path) -> None:
+    import sys
+
+    host_module.clear_native_host_diagnostics_cache()
+    calls = {"count": 0}
+
+    def _fake_uncached(**kwargs):
+        calls["count"] += 1
+        return {
+            "ready": True,
+            "reason": "native_host_ready",
+            "self_test_status": "ok" if kwargs.get("run_self_test") else "skipped",
+            "self_test_attempted": bool(kwargs.get("run_self_test")),
+            "wrapper_target_python": str(sys.executable),
+            "message": "Ready",
+        }
+
+    monkeypatch.setattr(host_module, "_inspect_edge_native_host_uncached", _fake_uncached)
+
+    first = host_module.inspect_edge_native_host(base_dir=tmp_path, run_self_test=True)
+    second = host_module.inspect_edge_native_host(base_dir=tmp_path, run_self_test=True)
+    assert calls["count"] == 1
+    assert first["ready"] is True
+    assert second["ready"] is True
+
+    host_module.clear_native_host_diagnostics_cache()
+    third = host_module.inspect_edge_native_host(base_dir=tmp_path, run_self_test=True)
+    assert calls["count"] == 2
+    assert third["ready"] is True
+    host_module.clear_native_host_diagnostics_cache()
+
+
+def test_discover_edge_unpacked_extensions_accepts_location_8_command_line(tmp_path: Path) -> None:
+    ext_dir = tmp_path / "extensions" / "gmail_intake"
+    ext_dir.mkdir(parents=True)
+    edge_dir = tmp_path / "EdgeUserData" / "Default"
+    edge_dir.mkdir(parents=True)
+    (edge_dir / "Secure Preferences").write_text(
+        json.dumps(
+            {
+                "extensions": {
+                    "settings": {
+                        host_module.EDGE_EXTENSION_ID: {
+                            "location": 8,
+                            "path": str(ext_dir),
+                            "disable_reasons": [],
+                            "manifest": {"name": "LegalPDF Gmail Intake", "version": "1.0.0"},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = host_module.build_edge_extension_report(edge_user_data_dir=tmp_path / "EdgeUserData")
+    assert host_module.EDGE_EXTENSION_ID in report["active_extension_ids"]
+    assert host_module.EDGE_EXTENSION_ID not in report["stale_extension_ids"]

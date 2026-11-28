@@ -149,7 +149,7 @@ It does not silently overwrite your saved defaults.
 - Target language: The language you want the final document in.
 - Analyze-only: A mode that inspects extraction quality without translating.
 - Retry: The app making another attempt after a failed page response.
-- OCR: Reading text from page images when normal extraction is poor.
+- OCR: Reading text from page images when normal extraction is poor. When left blank in Settings, Gemini OCR defaults to `gemini-3.5-flash-lite` with automatic fallback to `gemini-3.8-flash` and built-in Windows OCR (`pt-PT`) if available.
 - Run summary: A final report about what happened in the run.
 - Live mode: The real browser-app path that uses your real settings, job log, outputs, and Gmail workflow.
 - Shadow mode: The isolated browser-app path used for development, testing, or safe experiments.

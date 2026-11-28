@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import subprocess
 import struct
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -60,6 +62,16 @@ _SETTINGS_FILENAME = "settings.json"
 SHADOW_DEFAULT_PORT = 8877
 _EDGE_NATIVE_HOST_LAUNCHER_SOURCE = Path("tooling") / "native_host_launcher" / "LegalPDFGmailFocusHostLauncher.cs"
 _EDGE_NATIVE_HOST_BUILD_DIR = Path("dist") / "legalpdf_translate"
+_NATIVE_HOST_READY_CACHE_TTL_SECONDS = 60.0
+_NATIVE_HOST_FAILED_CACHE_TTL_SECONDS = 15.0
+_RUNTIME_PROBE_READY_CACHE_TTL_SECONDS = 120.0
+_RUNTIME_PROBE_FAILED_CACHE_TTL_SECONDS = 15.0
+_NATIVE_HOST_CACHE_LOCK = threading.Lock()
+_NATIVE_HOST_DIAGNOSTICS_CACHE: dict[tuple[Any, ...], tuple[float, float, dict[str, object]]] = {}
+_NATIVE_HOST_KEY_LOCKS: dict[tuple[Any, ...], threading.Lock] = {}
+_RUNTIME_PROBE_CACHE_LOCK = threading.Lock()
+_RUNTIME_PROBE_CACHE: dict[tuple[Any, ...], tuple[float, float, tuple[Path | None, str]]] = {}
+_RUNTIME_PROBE_KEY_LOCKS: dict[tuple[Any, ...], threading.Lock] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +270,21 @@ def _fresh_extension_handoff_state() -> dict[str, object]:
     }
 
 
+def clear_runtime_probe_cache() -> int:
+    with _RUNTIME_PROBE_CACHE_LOCK:
+        removed = len(_RUNTIME_PROBE_CACHE)
+        _RUNTIME_PROBE_CACHE.clear()
+        return removed
+
+
+def clear_native_host_diagnostics_cache() -> int:
+    with _NATIVE_HOST_CACHE_LOCK:
+        removed = len(_NATIVE_HOST_DIAGNOSTICS_CACHE)
+        _NATIVE_HOST_DIAGNOSTICS_CACHE.clear()
+    removed += clear_runtime_probe_cache()
+    return removed
+
+
 def _run_python_runtime_probe(
     python_executable: Path,
     *,
@@ -267,6 +294,7 @@ def _run_python_runtime_probe(
     run_kwargs: dict[str, object] = {
         "cwd": str(repo_root),
         "env": _build_runtime_probe_env(repo_root),
+        "stdin": subprocess.DEVNULL,
         "capture_output": True,
         "text": True,
         "timeout": _SELF_TEST_TIMEOUT_SECONDS,
@@ -284,6 +312,9 @@ def _run_python_runtime_probe(
     return completed.returncode == 0
 
 
+_ORIG_RUN_PYTHON_RUNTIME_PROBE = _run_python_runtime_probe
+
+
 def _windows_no_window_creationflags() -> int:
     if not _is_windows():
         return 0
@@ -298,12 +329,18 @@ def _python_runtime_supports_native_host(python_executable: Path, *, repo_root: 
     )
 
 
+_ORIG_PYTHON_NATIVE_PROBE = _python_runtime_supports_native_host
+
+
 def _python_runtime_supports_browser_runtime(python_executable: Path, *, repo_root: Path) -> bool:
     return _run_python_runtime_probe(
         python_executable,
         repo_root=repo_root,
         args=["-m", "legalpdf_translate.shadow_web.server", "--help"],
     )
+
+
+_ORIG_PYTHON_BROWSER_PROBE = _python_runtime_supports_browser_runtime
 
 
 def _looks_like_pytest_or_temp_runtime_path(path: Path) -> bool:
@@ -335,6 +372,22 @@ def _looks_like_pytest_or_temp_runtime_path(path: Path) -> bool:
     return False
 
 
+def _current_python_supports_repo_inprocess(candidate: Path, *, repo_root: Path) -> bool:
+    if getattr(sys, "frozen", False):
+        return False
+    current_exe = _absolute_path_noresolve(Path(sys.executable))
+    if os.path.normcase(str(candidate)) != os.path.normcase(str(current_exe)):
+        return False
+    if not (repo_root / "src" / "legalpdf_translate" / "gmail_focus_host.py").exists():
+        return False
+    if not (repo_root / "src" / "legalpdf_translate" / "shadow_web" / "server.py").exists():
+        return False
+    return (
+        importlib.util.find_spec("legalpdf_translate.gmail_focus_host") is not None
+        and importlib.util.find_spec("legalpdf_translate.shadow_web.server") is not None
+    )
+
+
 def _validated_python_executable_for_worktree(
     worktree: Path,
     *,
@@ -342,6 +395,57 @@ def _validated_python_executable_for_worktree(
     ui_owner: str = "qt_app",
 ) -> tuple[Path | None, str]:
     repo_root = worktree.expanduser().resolve()
+    unpatched_probes = (
+        _python_runtime_supports_native_host is _ORIG_PYTHON_NATIVE_PROBE
+        and _python_runtime_supports_browser_runtime is _ORIG_PYTHON_BROWSER_PROBE
+        and _run_python_runtime_probe is _ORIG_RUN_PYTHON_RUNTIME_PROBE
+    )
+    if unpatched_probes:
+        cache_key = (
+            os.path.normcase(str(repo_root)),
+            os.path.normcase(str(_absolute_path_noresolve(preferred_python_executable)))
+            if preferred_python_executable is not None
+            else "",
+            str(ui_owner or "qt_app"),
+            os.path.normcase(str(_absolute_path_noresolve(Path(sys.executable)))),
+        )
+        now = time.monotonic()
+        with _RUNTIME_PROBE_CACHE_LOCK:
+            cached = _RUNTIME_PROBE_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < cached[1]:
+                return cached[2]
+            key_lock = _RUNTIME_PROBE_KEY_LOCKS.setdefault(cache_key, threading.Lock())
+        with key_lock:
+            now = time.monotonic()
+            with _RUNTIME_PROBE_CACHE_LOCK:
+                cached = _RUNTIME_PROBE_CACHE.get(cache_key)
+                if cached is not None and (now - cached[0]) < cached[1]:
+                    return cached[2]
+            result = _validated_python_executable_for_worktree_uncached(
+                repo_root,
+                preferred_python_executable=preferred_python_executable,
+                ui_owner=ui_owner,
+                allow_inprocess_fastpath=True,
+            )
+            ttl = _RUNTIME_PROBE_READY_CACHE_TTL_SECONDS if result[0] is not None else _RUNTIME_PROBE_FAILED_CACHE_TTL_SECONDS
+            with _RUNTIME_PROBE_CACHE_LOCK:
+                _RUNTIME_PROBE_CACHE[cache_key] = (time.monotonic(), ttl, result)
+            return result
+    return _validated_python_executable_for_worktree_uncached(
+        repo_root,
+        preferred_python_executable=preferred_python_executable,
+        ui_owner=ui_owner,
+        allow_inprocess_fastpath=False,
+    )
+
+
+def _validated_python_executable_for_worktree_uncached(
+    repo_root: Path,
+    *,
+    preferred_python_executable: Path | None = None,
+    ui_owner: str = "qt_app",
+    allow_inprocess_fastpath: bool = False,
+) -> tuple[Path | None, str]:
     saw_candidate = False
     candidates = _candidate_python_executables_for_worktree(
         repo_root,
@@ -355,6 +459,8 @@ def _validated_python_executable_for_worktree(
         if _looks_like_pytest_or_temp_runtime_path(resolved):
             continue
         saw_candidate = True
+        if allow_inprocess_fastpath and _current_python_supports_repo_inprocess(resolved, repo_root=repo_root):
+            return resolved, "launch_target_ready"
         if not _python_runtime_supports_native_host(resolved, repo_root=repo_root):
             continue
         if not _python_runtime_supports_browser_runtime(resolved, repo_root=repo_root):
@@ -1135,7 +1241,11 @@ def discover_edge_unpacked_gmail_extensions(
         for extension_id, entry in settings.items():
             if not isinstance(entry, dict):
                 continue
-            if int(entry.get("location", -1)) != 4:
+            try:
+                location_value = int(entry.get("location", -1))
+            except (TypeError, ValueError):
+                continue
+            if location_value not in {4, 8}:
                 continue
             path_text = str(entry.get("path", "") or "").strip()
             if path_text == "":
@@ -1409,6 +1519,7 @@ def _ensure_checkout_edge_native_host_wrapper(
 
 def _host_executable_supports_self_test(host_executable_path: Path) -> bool:
     run_kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
         "capture_output": True,
         "text": True,
         "timeout": _SELF_TEST_TIMEOUT_SECONDS,
@@ -1424,6 +1535,9 @@ def _host_executable_supports_self_test(host_executable_path: Path) -> bool:
     except Exception:
         return False
     return completed.returncode == 0
+
+
+_ORIG_SUPPORTS_SELF_TEST = _host_executable_supports_self_test
 
 
 def resolve_edge_native_host_executable(*, repo_root: Path | None = None) -> Path | None:
@@ -1458,6 +1572,9 @@ def _read_edge_native_host_registry_value() -> str | None:
     except OSError:
         return None
     return str(value or "").strip() or None
+
+
+_ORIG_READ_REGISTRY_VALUE = _read_edge_native_host_registry_value
 
 
 def _write_edge_native_host_registry_value(manifest_path: str) -> None:
@@ -1498,6 +1615,7 @@ def _parse_wrapper_python_target(wrapper_path: Path) -> str | None:
 
 def _run_edge_native_host_self_test(host_path: Path) -> dict[str, object]:
     run_kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
         "capture_output": True,
         "text": True,
         "timeout": _SELF_TEST_TIMEOUT_SECONDS,
@@ -1552,12 +1670,79 @@ def _run_edge_native_host_self_test(host_path: Path) -> dict[str, object]:
     }
 
 
+_ORIG_RUN_EDGE_NATIVE_HOST_SELF_TEST = _run_edge_native_host_self_test
+
+
+def _safe_stat_mtime_ns(path: Path | None) -> int:
+    if path is None:
+        return 0
+    try:
+        return int(path.stat().st_mtime_ns)
+    except OSError:
+        return 0
+
+
+def _native_host_cache_key_prefix(
+    *,
+    manifest_dir: Path,
+    registered_manifest_path: Path | None,
+    registered_host_path: Path | None,
+    wrapper_path: Path,
+    current_runtime_python: str,
+) -> tuple[Any, ...]:
+    return (
+        os.path.normcase(str(manifest_dir)),
+        os.path.normcase(str(registered_manifest_path)) if registered_manifest_path is not None else "",
+        _safe_stat_mtime_ns(registered_manifest_path),
+        os.path.normcase(str(registered_host_path)) if registered_host_path is not None else "",
+        _safe_stat_mtime_ns(registered_host_path),
+        _safe_stat_mtime_ns(wrapper_path),
+        os.path.normcase(str(current_runtime_python or "")),
+    )
+
+
+def peek_edge_native_host_cache(
+    *,
+    base_dir: Path | None = None,
+    runtime_path: Path | None = None,
+    run_self_test: bool | None = None,
+) -> dict[str, object] | None:
+    manifest_dir = (base_dir or app_data_dir()).expanduser().resolve()
+    registered_manifest_text = str(_read_edge_native_host_registry_value() or "").strip()
+    registered_manifest_path = Path(registered_manifest_text).expanduser().resolve() if registered_manifest_text else None
+    manifest_payload = (
+        _read_edge_native_host_manifest_payload(registered_manifest_path)
+        if registered_manifest_path and registered_manifest_path.exists()
+        else None
+    )
+    registered_host_text = str(manifest_payload.get("path", "") or "").strip() if isinstance(manifest_payload, dict) else ""
+    registered_host_path = Path(registered_host_text).expanduser().resolve() if registered_host_text else None
+    wrapper_path = _edge_native_host_wrapper_path(manifest_dir).expanduser().resolve()
+    current_runtime_python = str(_absolute_path_noresolve(runtime_path or Path(sys.executable)))
+    prefix = _native_host_cache_key_prefix(
+        manifest_dir=manifest_dir,
+        registered_manifest_path=registered_manifest_path,
+        registered_host_path=registered_host_path,
+        wrapper_path=wrapper_path,
+        current_runtime_python=current_runtime_python,
+    )
+    flags = (True, False) if run_self_test is None else (bool(run_self_test),)
+    now = time.monotonic()
+    with _NATIVE_HOST_CACHE_LOCK:
+        for flag in flags:
+            cached = _NATIVE_HOST_DIAGNOSTICS_CACHE.get((*prefix, flag))
+            if cached is not None and (now - cached[0]) < cached[1]:
+                return dict(cached[2])
+    return None
+
+
 def inspect_edge_native_host(
     *,
     base_dir: Path | None = None,
     preferred_python_executable: Path | None = None,
     runtime_path: Path | None = None,
     run_self_test: bool = True,
+    force_refresh: bool = False,
     read_registry_value=_read_edge_native_host_registry_value,
 ) -> dict[str, object]:
     manifest_dir = (base_dir or app_data_dir()).expanduser().resolve()
@@ -1578,12 +1763,100 @@ def inspect_edge_native_host(
     )
     registered_host_text = str(manifest_payload.get("path", "") or "").strip() if isinstance(manifest_payload, dict) else ""
     registered_host_path = Path(registered_host_text).expanduser().resolve() if registered_host_text else None
+    current_runtime = _absolute_path_noresolve(runtime_path or Path(sys.executable))
+    current_runtime_python = str(current_runtime) if current_runtime else ""
+
+    can_cache = (
+        not force_refresh
+        and read_registry_value is _ORIG_READ_REGISTRY_VALUE
+        and _run_edge_native_host_self_test is _ORIG_RUN_EDGE_NATIVE_HOST_SELF_TEST
+        and _host_executable_supports_self_test is _ORIG_SUPPORTS_SELF_TEST
+    )
+    if can_cache:
+        prefix = _native_host_cache_key_prefix(
+            manifest_dir=manifest_dir,
+            registered_manifest_path=registered_manifest_path,
+            registered_host_path=registered_host_path,
+            wrapper_path=wrapper_path,
+            current_runtime_python=current_runtime_python,
+        )
+        cache_key = (*prefix, bool(run_self_test))
+        richer_key = (*prefix, True)
+        now = time.monotonic()
+        with _NATIVE_HOST_CACHE_LOCK:
+            richer = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(richer_key)
+            if richer is not None and (now - richer[0]) < richer[1]:
+                return dict(richer[2])
+            if not run_self_test:
+                cached = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(cache_key)
+                if cached is not None and (now - cached[0]) < cached[1]:
+                    return dict(cached[2])
+            key_lock = _NATIVE_HOST_KEY_LOCKS.setdefault(cache_key, threading.Lock())
+        with key_lock:
+            now = time.monotonic()
+            with _NATIVE_HOST_CACHE_LOCK:
+                richer = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(richer_key)
+                if richer is not None and (now - richer[0]) < richer[1]:
+                    return dict(richer[2])
+                if not run_self_test:
+                    cached = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(cache_key)
+                    if cached is not None and (now - cached[0]) < cached[1]:
+                        return dict(cached[2])
+            result = _inspect_edge_native_host_uncached(
+                manifest_dir=manifest_dir,
+                expected_manifest_path=expected_manifest_path,
+                wrapper_path=wrapper_path,
+                registered_manifest_path=registered_manifest_path,
+                manifest_exists=manifest_exists,
+                manifest_matches_expected=manifest_matches_expected,
+                manifest_payload=manifest_payload,
+                registered_host_path=registered_host_path,
+                current_runtime_python=current_runtime_python,
+                runtime_path=runtime_path,
+                run_self_test=run_self_test,
+            )
+            ttl = (
+                _NATIVE_HOST_READY_CACHE_TTL_SECONDS
+                if bool(result.get("ready"))
+                else _NATIVE_HOST_FAILED_CACHE_TTL_SECONDS
+            )
+            with _NATIVE_HOST_CACHE_LOCK:
+                _NATIVE_HOST_DIAGNOSTICS_CACHE[cache_key] = (time.monotonic(), ttl, dict(result))
+            return result
+
+    return _inspect_edge_native_host_uncached(
+        manifest_dir=manifest_dir,
+        expected_manifest_path=expected_manifest_path,
+        wrapper_path=wrapper_path,
+        registered_manifest_path=registered_manifest_path,
+        manifest_exists=manifest_exists,
+        manifest_matches_expected=manifest_matches_expected,
+        manifest_payload=manifest_payload,
+        registered_host_path=registered_host_path,
+        current_runtime_python=current_runtime_python,
+        runtime_path=runtime_path,
+        run_self_test=run_self_test,
+    )
+
+
+def _inspect_edge_native_host_uncached(
+    *,
+    manifest_dir: Path,
+    expected_manifest_path: Path,
+    wrapper_path: Path,
+    registered_manifest_path: Path | None,
+    manifest_exists: bool,
+    manifest_matches_expected: bool,
+    manifest_payload: dict[str, object] | None,
+    registered_host_path: Path | None,
+    current_runtime_python: str,
+    runtime_path: Path | None,
+    run_self_test: bool,
+) -> dict[str, object]:
     host_exists = bool(registered_host_path and registered_host_path.exists())
     registered_host_path_kind = _native_host_path_kind(registered_host_path)
     wrapper_exists = wrapper_path.exists()
     wrapper_target_python = _parse_wrapper_python_target(wrapper_path) if wrapper_exists else None
-    current_runtime = _absolute_path_noresolve(runtime_path or Path(sys.executable))
-    current_runtime_python = str(current_runtime) if current_runtime else ""
     self_test_result: dict[str, object] = {
         "ok": False,
         "status": "not_run",
@@ -1619,7 +1892,21 @@ def inspect_edge_native_host(
         repair_reason = "canonical_restart_required"
     elif repair_supported:
         packaged_host = resolve_edge_native_host_executable(repo_root=current_worktree)
-        if packaged_host is not None and _host_executable_supports_self_test(packaged_host):
+        packaged_matches_registered = bool(
+            packaged_host is not None
+            and registered_host_path is not None
+            and os.path.normcase(str(packaged_host.expanduser().resolve()))
+            == os.path.normcase(str(registered_host_path.expanduser().resolve()))
+        )
+        packaged_host_ok = False
+        if packaged_host is not None:
+            if packaged_matches_registered and run_self_test:
+                packaged_host_ok = bool(self_test_result.get("ok"))
+            elif not run_self_test:
+                packaged_host_ok = packaged_host.exists()
+            else:
+                packaged_host_ok = _host_executable_supports_self_test(packaged_host)
+        if packaged_host is not None and packaged_host_ok:
             repairable = True
             repair_reason = "packaged_host_ready"
             repair_target_kind = "packaged_host"
@@ -1788,6 +2075,7 @@ def ensure_edge_native_host_registered(
 
     manifest_dir = (base_dir or app_data_dir()).expanduser().resolve()
     resolution_reason = "host_executable_missing"
+    verified_self_test = False
     if host_executable_path is not None:
         resolved_host_exe = host_executable_path.expanduser().resolve()
     else:
@@ -1798,6 +2086,7 @@ def ensure_edge_native_host_registered(
         )
         if packaged_host is not None and _host_executable_supports_self_test(packaged_host):
             resolved_host_exe = packaged_host
+            verified_self_test = True
         if resolved_host_exe is None:
             resolved_host_exe, resolution_reason = build_edge_native_host_executable(
                 repo_root=current_worktree or _repo_root(),
@@ -1810,7 +2099,7 @@ def ensure_edge_native_host_registered(
             executable_path=str(resolved_host_exe) if resolved_host_exe is not None else None,
             reason=resolution_reason,
         )
-    if not _host_executable_supports_self_test(resolved_host_exe):
+    if not verified_self_test and not _host_executable_supports_self_test(resolved_host_exe):
         return NativeHostRegistrationResult(
             ok=False,
             changed=False,
@@ -1843,6 +2132,8 @@ def ensure_edge_native_host_registered(
     if registered_value != manifest_value:
         write_registry_value(manifest_value)
         changed = True
+    if changed:
+        clear_native_host_diagnostics_cache()
 
     return NativeHostRegistrationResult(
         ok=True,

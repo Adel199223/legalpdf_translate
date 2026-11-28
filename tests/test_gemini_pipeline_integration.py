@@ -60,7 +60,7 @@ def test_historical_openai_accounting_policy_and_layout_ceiling_unchanged() -> N
     assert layout_args["pricing_snapshot"]["snapshot_id"] == "layout_standard_2026_10_09"
     assert verified_page_ceiling_for_provider("gemini") == GEMINI_PAGE_CEILING
     gemini_args = gemini_accounting_policy().accounting_arguments()
-    assert gemini_args["pricing_snapshot"]["snapshot_id"] == "gemini_public_standard_2026_11_26"
+    assert gemini_args["pricing_snapshot"]["snapshot_id"] == "gemini_public_standard_2026_11_28"
 
 
 def test_gemini_semantic_review_policy_and_billing_evidence(tmp_path: Path) -> None:
@@ -197,7 +197,7 @@ def test_gemini_ocr_engine_and_metadata_autofill_use_interactions(monkeypatch: p
     ocr_res = engine.ocr_image(b"\x89PNG\r\n\x1a\nfake")
     assert ocr_res.engine == "api"
     assert seen[0]["store"] is False
-    assert seen[0]["model"] == "gemini-4-neon"
+    assert seen[0]["model"] == ocr_engine.GEMINI_OCR_DEFAULT_MODEL
     assert seen[0]["generation_config"]["thinking_level"] == "high"
 
     monkeypatch.setattr(metadata_autofill, "resolve_ocr_api_key", lambda cfg: "gem-key")

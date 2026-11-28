@@ -270,3 +270,115 @@ def test_gemini_media_resolution_uses_pdf_medium_and_image_high(monkeypatch: pyt
 
     assert captured_payloads[0]["generationConfig"]["mediaResolution"] == "MEDIUM"
     assert captured_payloads[1]["generationConfig"]["mediaResolution"] == "HIGH"
+
+
+def test_gemini_ocr_passes_image_detail_high_and_recitation_fallback_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ocr_engine, "get_ocr_key", lambda: None)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    seen_calls: list[dict[str, object]] = []
+
+    class _RecitationError(RuntimeError):
+        status_code = 400
+        body = {"error": {"message": "Request blocked due to recitation.", "code": "recitation"}}
+
+    def _fake_create(**kwargs: object):
+        seen_calls.append(kwargs)
+        model = str(kwargs.get("model") or "")
+        if model == "gemini-4-neon":
+            raise _RecitationError("Error code: 400 - recitation")
+        return SimpleNamespace(
+            id="int-fallback-1",
+            model=model,
+            status="completed",
+            output_text="Tribunal Judicial da Comarca de Beja\nProcesso n. 10/26.8PBBJA",
+            usage=SimpleNamespace(
+                total_input_tokens=1100,
+                total_output_tokens=150,
+                total_thought_tokens=0,
+                total_cached_tokens=0,
+                total_tokens=1250,
+            ),
+        )
+
+    config = OcrEngineConfig(
+        policy=OcrEnginePolicy.API,
+        api_provider=OcrApiProvider.GEMINI,
+        api_model="gemini-4-neon",
+        api_key_env_name="GEMINI_API_KEY",
+    )
+    engine = build_ocr_engine(config)
+    assert isinstance(engine, GeminiApiOcrEngine)
+    engine._sdk_client = SimpleNamespace(
+        base_url="https://generativelanguage.googleapis.com",
+        interactions=SimpleNamespace(create=_fake_create),
+    )
+
+    result = engine.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT", source_type="pdf")
+    assert result.chars > 0
+    assert result.selected_pass == "gemini_fallback:gemini-3.5-flash-lite"
+    assert [c["model"] for c in seen_calls] == ["gemini-4-neon", "gemini-3.5-flash-lite"]
+    assert seen_calls[0]["input"][1]["resolution"] == "high"
+    assert seen_calls[1]["input"][1]["resolution"] == "high"
+    assert seen_calls[1]["generation_config"]["thinking_level"] == "minimal"
+    assert [a["status"] for a in (result.attempts or [])] == ["blocked_recitation", "ok"]
+
+
+def test_local_windows_ocr_engine_and_fallback_when_api_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    from legalpdf_translate import ordinary_windows_ocr_worker
+
+    monkeypatch.setattr(ocr_engine, "windows_local_ocr_available", lambda: True)
+    monkeypatch.setattr(
+        ordinary_windows_ocr_worker,
+        "recognize_png",
+        lambda _png, *, language="pt-PT": (
+            {"text": "Tribunal Judicial da Comarca de Beja", "words": []},
+            {"text": "Processo n.º 10/26.8PBBJA", "words": []},
+        ),
+    )
+    win_engine = ocr_engine.LocalWindowsOcrEngine()
+    win_res = win_engine.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert win_res.engine == "local"
+    assert win_res.chars > 0
+    assert win_res.selected_pass == "windows_ocr_pt_pt"
+    assert win_res.attempts and win_res.attempts[0]["provider"] == "windows_ocr"
+
+    ar_res = win_engine.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="AR")
+    assert ar_res.engine == "local"
+    assert ar_res.chars > 0
+
+    monkeypatch.setattr(ordinary_windows_ocr_worker, "recognize_png", lambda _png, *, language="pt-PT": ())
+    empty_res = win_engine.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="AR")
+    assert empty_res.chars == 0
+    assert "empty" in str(empty_res.failed_reason or "").lower()
+
+    monkeypatch.setattr(
+        ordinary_windows_ocr_worker,
+        "recognize_png",
+        lambda _png, *, language="pt-PT": ({"text": "Tribunal Judicial da Comarca de Beja", "words": []},),
+    )
+
+    class _LocalMissing:
+        def ocr_image(self, image_bytes: bytes, lang_hint: str | None = None, **_kwargs) -> OcrResult:
+            _ = image_bytes, lang_hint
+            return OcrResult(text="", engine="local", failed_reason="tesseract missing", chars=0)
+
+    class _ApiBlocked:
+        def ocr_image(self, image_bytes: bytes, lang_hint: str | None = None, **_kwargs) -> OcrResult:
+            _ = image_bytes, lang_hint
+            return OcrResult(
+                text="",
+                engine="api",
+                failed_reason="provider_recitation_blocked",
+                chars=0,
+                attempts=[{"pass": "gemini_single_pass", "status": "blocked_recitation", "reason": "provider_recitation_blocked"}],
+            )
+
+    routed = LocalThenApiEngine(
+        local_engine=_LocalMissing(),  # type: ignore[arg-type]
+        api_engine=_ApiBlocked(),  # type: ignore[arg-type]
+        local_fallback_engine=win_engine,
+    )
+    fallback_res = routed.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert fallback_res.engine == "local"
+    assert fallback_res.chars > 0
+    assert [a["status"] for a in (fallback_res.attempts or [])] == ["blocked_recitation", "ok"]

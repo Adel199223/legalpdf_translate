@@ -41,12 +41,17 @@ from .joblog_flow import (
     normalize_joblog_payload,
 )
 from .ocr_engine import (
+    GEMINI_OCR_FALLBACK_MODELS,
+    GEMINI_OCR_RECOMMENDED_MODELS,
+    OPENAI_OCR_RECOMMENDED_MODELS,
     OcrEngineConfig,
     candidate_ocr_api_env_names,
     default_ocr_api_env_name,
+    default_ocr_api_model,
     local_ocr_available,
     normalize_ocr_api_provider,
     resolve_ocr_api_key,
+    windows_local_ocr_available,
 )
 from .config import DEFAULT_TRANSLATION_PROVIDER, GEMINI_MODEL
 from .gemini_client import GeminiInteractionsClient
@@ -393,7 +398,19 @@ def build_translation_capability_flags(*, settings_path: Path) -> dict[str, Any]
             "mode": str(gui_settings.get("ocr_mode", gui_settings.get("ocr_mode_default", "auto")) or "auto"),
             "engine_policy": ocr_engine_config.policy.value,
             "provider": ocr_engine_config.api_provider.value,
+            "default_model": default_ocr_api_model(ocr_engine_config.api_provider),
+            "recommended_models": list(
+                GEMINI_OCR_RECOMMENDED_MODELS
+                if ocr_engine_config.api_provider == OcrApiProvider.GEMINI
+                else OPENAI_OCR_RECOMMENDED_MODELS
+            ),
+            "fallback_models": (
+                list(GEMINI_OCR_FALLBACK_MODELS)
+                if ocr_engine_config.api_provider == OcrApiProvider.GEMINI
+                else []
+            ),
             "local_available": local_ocr_available(),
+            "windows_local_available": windows_local_ocr_available(),
             "api_configured": resolve_ocr_api_key(ocr_engine_config) is not None,
             "api_env_names": list(candidate_ocr_api_env_names(ocr_engine_config)),
             "default_env_name": ocr_env_name,

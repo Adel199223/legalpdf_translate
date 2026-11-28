@@ -791,3 +791,44 @@ def test_save_browser_settings_preserves_word_cache_on_non_word_changes(tmp_path
         values={"default_lang": "AR", "gmail_gog_path": r"C:\tools\gog.exe"},
     )
     assert len(cleared) == 1
+
+
+def test_word_pdf_readiness_peek_and_checking_payload(monkeypatch) -> None:
+    scope = "test-peek-checking-scope"
+    word_automation.clear_word_pdf_export_readiness_cache()
+    assert word_automation.peek_word_pdf_export_readiness_cache(cache_scope=scope) is None
+
+    monkeypatch.setattr(word_automation, "_is_windows_host", lambda: True)
+    monkeypatch.setattr(word_automation, "_resolve_powershell_path", lambda: Path("powershell.exe"))
+    monkeypatch.setattr(word_automation, "_resolve_winword_path", lambda: Path("WINWORD.EXE"))
+
+    checking = word_automation.checking_word_pdf_export_readiness_payload()
+    assert checking["status"] == "checking"
+    assert checking["pending"] is True
+    assert checking["finalization_ready"] is False
+    assert checking["launch_preflight"]["status"] == "checking"
+
+    monkeypatch.setattr(word_automation, "_resolve_winword_path", lambda: None)
+    unavailable = word_automation.checking_word_pdf_export_readiness_payload()
+    assert unavailable["status"] == "checking"
+    assert unavailable["launch_preflight"]["status"] == "unavailable"
+
+    monkeypatch.setattr(
+        word_automation,
+        "probe_word_pdf_export_support",
+        lambda **_kw: word_automation.WordAutomationResult(ok=True, action="pdf_preflight", message="Launch ready"),
+    )
+    monkeypatch.setattr(
+        word_automation,
+        "run_word_pdf_export_canary",
+        lambda **_kw: word_automation.WordAutomationResult(ok=True, action="pdf_export_canary", message="Canary ready"),
+    )
+    fresh = word_automation.assess_word_pdf_export_readiness(cache_scope=scope)
+    assert fresh["finalization_ready"] is True
+    assert fresh["used_cache"] is False
+
+    peeked = word_automation.peek_word_pdf_export_readiness_cache(cache_scope=scope)
+    assert peeked is not None
+    assert peeked["finalization_ready"] is True
+    assert peeked["used_cache"] is True
+    word_automation.clear_word_pdf_export_readiness_cache()

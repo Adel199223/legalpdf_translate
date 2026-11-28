@@ -72,27 +72,78 @@ internal static class Program
                 Task stdoutTask = PumpOutputAsync(process, parentOutput);
                 Task stderrTask = DrainStandardErrorAsync(process);
                 Task waitTask = Task.Run(() => process.WaitForExit());
-                byte[] nativeMessage = await ReadSingleNativeMessageAsync(parentInput).ConfigureAwait(false);
 
-                if (nativeMessage != null)
+                if (IsCliModeWithoutNativeStdin(args))
                 {
-                    await WriteSingleNativeMessageToChildAsync(process, nativeMessage).ConfigureAwait(false);
+                    CloseChildInputBestEffort(process);
+                    await Task.WhenAll(stdoutTask, stderrTask, waitTask).ConfigureAwait(false);
+                    return process.ExitCode;
+                }
+
+                Task<byte[]> readTask = ReadSingleNativeMessageAsync(parentInput);
+                Task completedFirst = await Task.WhenAny(readTask, waitTask).ConfigureAwait(false);
+                if (completedFirst == readTask)
+                {
+                    byte[] nativeMessage = await readTask.ConfigureAwait(false);
+                    if (nativeMessage != null)
+                    {
+                        await WriteSingleNativeMessageToChildAsync(process, nativeMessage).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        CloseChildInputBestEffort(process);
+                    }
                 }
                 else
                 {
-                    try
-                    {
-                        process.StandardInput.Close();
-                    }
-                    catch
-                    {
-                        // Best-effort close only.
-                    }
+                    // Child exited before a native message arrived; do not deadlock on an open parent pipe.
+                    CloseChildInputBestEffort(process);
                 }
 
                 await Task.WhenAll(stdoutTask, stderrTask, waitTask).ConfigureAwait(false);
                 return process.ExitCode;
             }
+        }
+    }
+
+    private static bool IsCliModeWithoutNativeStdin(string[] args)
+    {
+        if (args == null || args.Length == 0)
+        {
+            return false;
+        }
+        foreach (string raw in args)
+        {
+            string token = (raw ?? string.Empty).Trim();
+            if (token.Length == 0)
+            {
+                continue;
+            }
+            if (
+                string.Equals(token, "--self-test", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, "--register", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, "--edge-extension-report", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, "--build-native-host-launcher", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, "--restart-browser-runtime-canonical", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, "--help", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(token, "-h", StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void CloseChildInputBestEffort(Process process)
+    {
+        try
+        {
+            process.StandardInput.Close();
+        }
+        catch
+        {
+            // Best-effort close only.
         }
     }
 

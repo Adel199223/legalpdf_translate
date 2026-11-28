@@ -45,10 +45,13 @@ _GEMINI_MODELS = frozenset(
         "gemini-4-hydrogen",
         "gemini-4-carbon",
         "gemini-4-argon",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
     }
 )
 _GEMINI_THINKING_LEVELS = frozenset({"low", "medium", "high", "xhigh"})
+_GEMINI_ALL_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 _GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
 _DATA_URL_PATTERN = re.compile(
     r"data:(image/[A-Za-z0-9][A-Za-z0-9.+-]*);base64,([A-Za-z0-9+/]+={0,2})"
@@ -60,6 +63,38 @@ def normalize_gemini_thinking_level(value: object, *, default: str = "xhigh") ->
     if cleaned in _GEMINI_THINKING_LEVELS:
         return cleaned
     return default if default in _GEMINI_THINKING_LEVELS else "high"
+
+
+def supported_gemini_thinking_levels_for_model(model: object) -> frozenset[str]:
+    normalized = str(model or "").strip().lower()
+    if normalized in {"gemini-4-neon", "gemini-4-hydrogen"}:
+        return frozenset({"low", "medium", "high", "xhigh"})
+    if normalized in {"gemini-3.5-flash-lite", "gemini-3.6-flash"}:
+        return frozenset({"minimal", "low", "medium", "high"})
+    if normalized in {"gemini-3.8-flash", "gemini-4-carbon", "gemini-4-argon"}:
+        return frozenset({"low", "medium", "high"})
+    return _GEMINI_THINKING_LEVELS
+
+
+def normalize_gemini_thinking_level_for_model(
+    value: object,
+    *,
+    model: object,
+    default: str = "high",
+) -> str:
+    supported = supported_gemini_thinking_levels_for_model(model)
+    cleaned = str(value or "").strip().lower()
+    if not cleaned:
+        cleaned = str(default or "high").strip().lower()
+    if cleaned in supported:
+        return cleaned
+    if cleaned == "minimal":
+        return "low" if "low" in supported else ("medium" if "medium" in supported else "high")
+    if cleaned == "xhigh":
+        return "high" if "high" in supported else "medium"
+    if default in supported:
+        return default
+    return "high" if "high" in supported else "low"
 
 
 def resolve_gemini_key_with_source(
@@ -173,7 +208,11 @@ def _build_gemini_page_request(
         _validated_page_images(None, [image_data_url])
         content.append(_parse_data_url_image(image_data_url, image_detail=image_detail))
 
-    thinking_level = normalize_gemini_thinking_level(effort, default="high")
+    thinking_level = normalize_gemini_thinking_level_for_model(
+        effort,
+        model=model,
+        default="high",
+    )
     generation_config: dict[str, Any] = {"thinking_level": thinking_level}
     if max_output_tokens is not None:
         generation_config["max_output_tokens"] = max_output_tokens

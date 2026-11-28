@@ -105,8 +105,9 @@ export function renderCredentialRecoveryStateInto(nodes, providerState = {}) {
       `Stored OCR key: ${storedState}.`,
       `${fallbackLabel}: ${fallbackState}.`,
       `Effective source: ${describeOcrCredentialSource(ocr)}.`,
+      ocr.windows_local_available ? "Built-in Windows OCR (pt-PT): available offline fallback." : "",
       "The browser never shows the stored key value.",
-    ].join(" ");
+    ].filter(Boolean).join(" ");
   }
 
   const nativeHost = providerState.native_host || {};
@@ -125,12 +126,17 @@ export function renderCredentialRecoveryStateInto(nodes, providerState = {}) {
     const launchPreflight = word.launch_preflight || word.preflight || {};
     const exportCanary = word.export_canary || {};
     const lastCheckedAt = String(word.last_checked_at || "").trim();
+    const isChecking = word.status === "checking" || word.pending === true;
     nodes.word.textContent = [
-      `Launch preflight: ${launchPreflight.ok === true ? "passed" : launchPreflight.ok === false ? "failed" : "not run"}.`,
-      `Export canary: ${exportCanary.ok === true ? "passed" : exportCanary.ok === false ? "failed" : "not run"}.`,
-      `Finalization ready: ${word.finalization_ready === true ? "yes" : "no"}.`,
+      `Launch preflight: ${isChecking && launchPreflight.status === "checking" ? "checking" : launchPreflight.ok === true ? "passed" : launchPreflight.ok === false ? "failed" : "not run"}.`,
+      `Export canary: ${isChecking ? "checking" : exportCanary.ok === true ? "passed" : exportCanary.ok === false ? "failed" : "not run"}.`,
+      `Finalization ready: ${word.finalization_ready === true ? "yes" : isChecking ? "checking" : "no"}.`,
       lastCheckedAt ? `Checked at: ${lastCheckedAt}.` : "",
-      word.used_cache === true ? "Current view reused a cached readiness result." : "Current view is showing a fresh readiness result or no cached result.",
+      isChecking
+        ? "Background readiness warm-up is running."
+        : word.used_cache === true
+          ? "Current view reused a cached readiness result."
+          : "Current view is showing a fresh readiness result or no cached result.",
       word.message ? String(word.message).trim() : "",
     ].filter(Boolean).join(" ");
   }

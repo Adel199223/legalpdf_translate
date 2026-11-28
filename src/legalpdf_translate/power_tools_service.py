@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import inspect
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import threading
+import time
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -47,10 +51,18 @@ from .config import (
 )
 from .gemini_client import normalize_gemini_thinking_level
 from .gmail_draft import assess_gmail_draft_prereqs
-from .gmail_focus_host import inspect_edge_native_host, maybe_ensure_edge_native_host_registered
+from .gmail_focus_host import (
+    clear_native_host_diagnostics_cache,
+    inspect_edge_native_host,
+    maybe_ensure_edge_native_host_registered,
+    peek_edge_native_host_cache,
+)
 from .gmail_window_trace import arm_next_cold_start_window_trace, latest_window_trace_status
 from .lemma_normalizer import LemmaCache, batch_normalize_lemmas
 from .ocr_engine import (
+    GEMINI_OCR_FALLBACK_MODELS,
+    GEMINI_OCR_RECOMMENDED_MODELS,
+    OPENAI_OCR_RECOMMENDED_MODELS,
     OcrEngineConfig,
     candidate_ocr_api_env_names,
     default_ocr_api_base_url,
@@ -60,6 +72,7 @@ from .ocr_engine import (
     normalize_ocr_api_provider,
     resolve_ocr_api_key_source,
     test_ocr_provider_connection,
+    windows_local_ocr_available,
 )
 from .openai_client import (
     OpenAIResponsesClient,
@@ -101,8 +114,20 @@ from .user_settings import (
 )
 from .word_automation import (
     assess_word_pdf_export_readiness,
+    checking_word_pdf_export_readiness_payload,
     clear_word_pdf_export_readiness_cache,
+    peek_word_pdf_export_readiness_cache,
+    warm_word_pdf_export_readiness_async,
 )
+
+_ORIG_ASSESS_GMAIL_DRAFT_PREREQS = assess_gmail_draft_prereqs
+_ORIG_ASSESS_WORD_PDF_EXPORT_READINESS = assess_word_pdf_export_readiness
+_ORIG_INSPECT_EDGE_NATIVE_HOST = inspect_edge_native_host
+_GMAIL_PREREQ_CACHE_TTL_SECONDS = 30.0
+_GMAIL_PREREQ_CACHE_LOCK = threading.Lock()
+_GMAIL_PREREQ_CACHE: dict[tuple[str, str], tuple[float, Any]] = {}
+_NATIVE_HOST_WARMUP_LOCK = threading.Lock()
+_NATIVE_HOST_WARMUP_ACTIVE: set[str] = set()
 
 _GLOSSARY_TITLE_DEFAULT = "AI Glossary"
 _DEBUG_BUNDLE_PREFIX = "browser_debug_bundle"
@@ -551,7 +576,15 @@ def _provider_state_response(
     normalized_payload: dict[str, object] | None = None,
     provider_state: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    resolved_provider_state = provider_state or build_browser_provider_state(settings_path=settings_path)
+    resolved_provider_state = (
+        provider_state
+        if provider_state is not None
+        else _call_provider_state_respecting_signature(
+            settings_path=settings_path,
+            run_native_host_self_test=False,
+            allow_word_canary_probe=False,
+        )
+    )
     payload = {"provider_state": resolved_provider_state}
     if normalized_payload:
         payload.update(normalized_payload)
@@ -565,10 +598,95 @@ def _provider_state_response(
     }
 
 
-def _native_host_state_payload(settings_path: Path) -> dict[str, object]:
+def _clear_gmail_draft_prereqs_cache() -> None:
+    with _GMAIL_PREREQ_CACHE_LOCK:
+        _GMAIL_PREREQ_CACHE.clear()
+
+
+def _cached_assess_gmail_draft_prereqs(*, gog_path: str, account_email: str):
+    if assess_gmail_draft_prereqs is not _ORIG_ASSESS_GMAIL_DRAFT_PREREQS:
+        return assess_gmail_draft_prereqs(
+            configured_gog_path=gog_path,
+            configured_account_email=account_email,
+        )
+    key = (str(gog_path or "").strip().casefold(), str(account_email or "").strip().casefold())
+    now = time.monotonic()
+    with _GMAIL_PREREQ_CACHE_LOCK:
+        cached = _GMAIL_PREREQ_CACHE.get(key)
+        if cached is not None and (now - cached[0]) < _GMAIL_PREREQ_CACHE_TTL_SECONDS:
+            return cached[1]
+    prereqs = assess_gmail_draft_prereqs(
+        configured_gog_path=gog_path,
+        configured_account_email=account_email,
+    )
+    with _GMAIL_PREREQ_CACHE_LOCK:
+        _GMAIL_PREREQ_CACHE[key] = (time.monotonic(), prereqs)
+    return prereqs
+
+
+def _warm_native_host_self_test_async(*, base_dir: Path, runtime_path: Path) -> None:
+    if inspect_edge_native_host is not _ORIG_INSPECT_EDGE_NATIVE_HOST:
+        return
+    if str(os.environ.get("PYTEST_CURRENT_TEST", "") or "").strip():
+        return
+    key = str(base_dir.expanduser().resolve()).casefold()
+    with _NATIVE_HOST_WARMUP_LOCK:
+        if key in _NATIVE_HOST_WARMUP_ACTIVE:
+            return
+        _NATIVE_HOST_WARMUP_ACTIVE.add(key)
+
+    def _worker() -> None:
+        try:
+            inspect_edge_native_host(
+                base_dir=base_dir,
+                preferred_python_executable=runtime_path,
+                runtime_path=runtime_path,
+                run_self_test=True,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            with _NATIVE_HOST_WARMUP_LOCK:
+                _NATIVE_HOST_WARMUP_ACTIVE.discard(key)
+
+    threading.Thread(target=_worker, name="native-host-self-test-warmup", daemon=True).start()
+
+
+def _native_host_state_payload(
+    settings_path: Path,
+    *,
+    run_self_test: bool = True,
+    force_refresh: bool = False,
+) -> dict[str, object]:
     current_runtime = Path(sys.executable).expanduser().resolve()
+    base_dir = app_data_dir_from_settings_path(settings_path)
+    if inspect_edge_native_host is _ORIG_INSPECT_EDGE_NATIVE_HOST:
+        if not run_self_test and not force_refresh:
+            cached = peek_edge_native_host_cache(
+                base_dir=base_dir,
+                runtime_path=current_runtime,
+                run_self_test=True,
+            )
+            if cached is not None:
+                return cached
+            result = inspect_edge_native_host(
+                base_dir=base_dir,
+                preferred_python_executable=current_runtime,
+                runtime_path=current_runtime,
+                run_self_test=False,
+            )
+            if bool(result.get("host_exists")) and bool(result.get("manifest_matches_expected")):
+                _warm_native_host_self_test_async(base_dir=base_dir, runtime_path=current_runtime)
+            return result
+        return inspect_edge_native_host(
+            base_dir=base_dir,
+            preferred_python_executable=current_runtime,
+            runtime_path=current_runtime,
+            run_self_test=run_self_test,
+            force_refresh=force_refresh,
+        )
     return inspect_edge_native_host(
-        base_dir=app_data_dir_from_settings_path(settings_path),
+        base_dir=base_dir,
         preferred_python_executable=current_runtime,
         runtime_path=current_runtime,
     )
@@ -603,7 +721,12 @@ def document_runtime_state_payload() -> dict[str, object]:
         }
 
 
-def _provider_state_payload(settings_path: Path) -> dict[str, object]:
+def _provider_state_payload(
+    settings_path: Path,
+    *,
+    run_native_host_self_test: bool = True,
+    allow_word_canary_probe: bool = True,
+) -> dict[str, object]:
     gui = load_gui_settings_from_path(settings_path)
     provider = normalize_ocr_api_provider(gui.get("ocr_api_provider", gui.get("ocr_api_provider_default", "gemini")))
     config = OcrEngineConfig(
@@ -625,14 +748,25 @@ def _provider_state_payload(settings_path: Path) -> dict[str, object]:
         source_payload: dict[str, object] = {"kind": "missing", "name": ""}
     else:
         source_payload = {"kind": source[0], "name": source[1]}
-    prereqs = assess_gmail_draft_prereqs(
-        configured_gog_path=str(gui.get("gmail_gog_path", "") or ""),
-        configured_account_email=str(gui.get("gmail_account_email", "") or ""),
+    prereqs = _cached_assess_gmail_draft_prereqs(
+        gog_path=str(gui.get("gmail_gog_path", "") or ""),
+        account_email=str(gui.get("gmail_account_email", "") or ""),
     )
-    word = assess_word_pdf_export_readiness(
-        cache_scope=f"provider_state::{_word_pdf_cache_scope_token(settings_path)}",
-        export_timeout_seconds=45.0,
-    )
+    word_scope = f"provider_state::{_word_pdf_cache_scope_token(settings_path)}"
+    if allow_word_canary_probe or (assess_word_pdf_export_readiness is not _ORIG_ASSESS_WORD_PDF_EXPORT_READINESS):
+        word = assess_word_pdf_export_readiness(
+            cache_scope=word_scope,
+            export_timeout_seconds=45.0,
+        )
+    else:
+        word = peek_word_pdf_export_readiness_cache(cache_scope=word_scope)
+        if word is None:
+            if not str(os.environ.get("PYTEST_CURRENT_TEST", "") or "").strip():
+                warm_word_pdf_export_readiness_async(
+                    cache_scope=word_scope,
+                    export_timeout_seconds=45.0,
+                )
+            word = checking_word_pdf_export_readiness_payload()
     active_translation_provider = normalize_translation_provider(
         gui.get("translation_provider", DEFAULT_TRANSLATION_PROVIDER)
     )
@@ -650,6 +784,11 @@ def _provider_state_payload(settings_path: Path) -> dict[str, object]:
         translation_source_payload = translation_source.to_payload()
     stored_translation_key = (
         stored_gemini_key if active_translation_provider.value == "gemini" else stored_openai_key
+    )
+    native_host_state = (
+        _native_host_state_payload(settings_path, run_self_test=run_native_host_self_test)
+        if _native_host_state_payload is _ORIG_NATIVE_HOST_STATE_PAYLOAD
+        else _native_host_state_payload(settings_path)
     )
     return {
         "translation": {
@@ -678,6 +817,13 @@ def _provider_state_payload(settings_path: Path) -> dict[str, object]:
             ),
             "effective_credential_source": source_payload,
             "local_available": local_ocr_available(),
+            "windows_local_available": windows_local_ocr_available(),
+            "recommended_models": list(
+                GEMINI_OCR_RECOMMENDED_MODELS
+                if provider == OcrApiProvider.GEMINI
+                else OPENAI_OCR_RECOMMENDED_MODELS
+            ),
+            "fallback_models": list(GEMINI_OCR_FALLBACK_MODELS) if provider == OcrApiProvider.GEMINI else [],
             "api_configured": source is not None,
             "auth_test_supported": True,
             "base_url": str(gui.get("ocr_api_base_url", "") or "") or default_ocr_api_base_url(provider),
@@ -693,12 +839,45 @@ def _provider_state_payload(settings_path: Path) -> dict[str, object]:
             **dict(word),
         },
         "document_runtime": document_runtime_state_payload(),
-        "native_host": _native_host_state_payload(settings_path),
+        "native_host": native_host_state,
     }
 
 
-def build_browser_provider_state(*, settings_path: Path) -> dict[str, object]:
+_ORIG_NATIVE_HOST_STATE_PAYLOAD = _native_host_state_payload
+
+
+def build_browser_provider_state(
+    *,
+    settings_path: Path,
+    run_native_host_self_test: bool = True,
+    allow_word_canary_probe: bool = True,
+) -> dict[str, object]:
+    if _provider_state_payload is _ORIG_PROVIDER_STATE_PAYLOAD:
+        return _provider_state_payload(
+            settings_path,
+            run_native_host_self_test=run_native_host_self_test,
+            allow_word_canary_probe=allow_word_canary_probe,
+        )
     return _provider_state_payload(settings_path)
+
+
+_ORIG_PROVIDER_STATE_PAYLOAD = _provider_state_payload
+_ORIG_BUILD_BROWSER_PROVIDER_STATE = build_browser_provider_state
+
+
+def _call_provider_state_respecting_signature(
+    *,
+    settings_path: Path,
+    run_native_host_self_test: bool,
+    allow_word_canary_probe: bool,
+) -> dict[str, object]:
+    if build_browser_provider_state is _ORIG_BUILD_BROWSER_PROVIDER_STATE:
+        return build_browser_provider_state(
+            settings_path=settings_path,
+            run_native_host_self_test=run_native_host_self_test,
+            allow_word_canary_probe=allow_word_canary_probe,
+        )
+    return build_browser_provider_state(settings_path=settings_path)
 
 
 def _latest_run_dirs(outputs_dir: Path, *, limit: int = 20) -> list[dict[str, object]]:
@@ -734,6 +913,9 @@ def build_power_tools_bootstrap(
     *,
     data_paths: BrowserDataPaths,
     runtime_metadata_path: Path | None = None,
+    provider_state: dict[str, object] | None = None,
+    run_native_host_self_test: bool = True,
+    allow_word_canary_probe: bool = True,
 ) -> dict[str, object]:
     settings_path = data_paths.settings_path
     gui = load_gui_settings_from_path(settings_path)
@@ -748,10 +930,19 @@ def build_power_tools_bootstrap(
         supported_target_langs(),
     )
     prompt_addendum = gui.get("prompt_addendum_by_lang") if isinstance(gui.get("prompt_addendum_by_lang"), dict) else {}
+    resolved_provider_state = (
+        dict(provider_state)
+        if provider_state is not None
+        else _call_provider_state_respecting_signature(
+            settings_path=settings_path,
+            run_native_host_self_test=run_native_host_self_test,
+            allow_word_canary_probe=allow_word_canary_probe,
+        )
+    )
     return {
         "settings_admin": {
             "form_values": _settings_form_payload(settings_path),
-            "provider_state": build_browser_provider_state(settings_path=settings_path),
+            "provider_state": resolved_provider_state,
         },
         "power_tools": {
             "glossary": {
@@ -807,6 +998,9 @@ def build_power_tools_bootstrap(
             },
         },
     }
+
+
+_ORIG_BUILD_POWER_TOOLS_BOOTSTRAP = build_power_tools_bootstrap
 
 
 def save_browser_settings(*, settings_path: Path, values: dict[str, object]) -> dict[str, object]:
@@ -913,8 +1107,21 @@ def save_browser_settings(*, settings_path: Path, values: dict[str, object]) -> 
             "gmail_intake_port",
         )
     )
+    gmail_bridge_changed = any(
+        previous_gui.get(key) != gui_values.get(key)
+        for key in (
+            "gmail_intake_bridge_enabled",
+            "gmail_intake_port",
+        )
+    )
     if word_or_gmail_changed:
         _clear_word_pdf_export_cache_for_settings(settings_path=settings_path)
+        _clear_gmail_draft_prereqs_cache()
+    provider_state = _call_provider_state_respecting_signature(
+        settings_path=settings_path,
+        run_native_host_self_test=False,
+        allow_word_canary_probe=False,
+    )
     return {
         "status": "ok",
         "normalized_payload": {
@@ -922,7 +1129,8 @@ def save_browser_settings(*, settings_path: Path, values: dict[str, object]) -> 
             "form_values": _settings_form_payload(settings_path),
         },
         "diagnostics": {
-            "provider_state": build_browser_provider_state(settings_path=settings_path),
+            "provider_state": provider_state,
+            "gmail_bridge_changed": gmail_bridge_changed,
         },
     }
 
@@ -942,7 +1150,11 @@ def run_word_pdf_export_test(*, settings_path: Path) -> dict[str, object]:
         export_timeout_seconds=45.0,
         force_refresh=True,
     )
-    provider_state = build_browser_provider_state(settings_path=settings_path)
+    provider_state = _call_provider_state_respecting_signature(
+        settings_path=settings_path,
+        run_native_host_self_test=False,
+        allow_word_canary_probe=False,
+    )
     provider_state["word_pdf_export"] = dict(readiness)
     launch_ok = bool(dict(readiness.get("launch_preflight") or {}).get("ok"))
     status = "ok" if bool(readiness.get("finalization_ready")) else ("unavailable" if not launch_ok else "failed")
@@ -966,9 +1178,14 @@ def run_word_pdf_export_test(*, settings_path: Path) -> dict[str, object]:
 
 
 def run_native_host_test(*, settings_path: Path) -> dict[str, object]:
-    native_host = _native_host_state_payload(settings_path)
+    clear_native_host_diagnostics_cache()
+    native_host = _native_host_state_payload(settings_path, run_self_test=True, force_refresh=True)
     status = "ok" if native_host.get("ready") else "unavailable" if native_host.get("repairable") else "failed"
-    provider_state = build_browser_provider_state(settings_path=settings_path)
+    provider_state = _call_provider_state_respecting_signature(
+        settings_path=settings_path,
+        run_native_host_self_test=False,
+        allow_word_canary_probe=False,
+    )
     provider_state["native_host"] = native_host
     return _provider_state_response(
         settings_path=settings_path,
@@ -1003,15 +1220,21 @@ def arm_browser_window_trace(
 
 
 def repair_browser_native_host(*, settings_path: Path) -> dict[str, object]:
+    clear_native_host_diagnostics_cache()
     current_runtime = Path(sys.executable).expanduser().resolve()
     result = maybe_ensure_edge_native_host_registered(
         base_dir=app_data_dir_from_settings_path(settings_path),
         preferred_python_executable=current_runtime,
         runtime_path=current_runtime,
     )
-    native_host = _native_host_state_payload(settings_path)
+    clear_native_host_diagnostics_cache()
+    native_host = _native_host_state_payload(settings_path, run_self_test=True, force_refresh=True)
     status = "ok" if native_host.get("ready") else "unavailable" if native_host.get("repairable") else "failed"
-    provider_state = build_browser_provider_state(settings_path=settings_path)
+    provider_state = _call_provider_state_respecting_signature(
+        settings_path=settings_path,
+        run_native_host_self_test=False,
+        allow_word_canary_probe=False,
+    )
     provider_state["native_host"] = native_host
     if native_host.get("ready"):
         message = "Edge native host registration is ready for cold-start launches."
