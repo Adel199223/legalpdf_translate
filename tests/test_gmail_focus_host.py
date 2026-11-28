@@ -2071,3 +2071,42 @@ def test_discover_edge_unpacked_extensions_accepts_location_8_command_line(tmp_p
     report = host_module.build_edge_extension_report(edge_user_data_dir=tmp_path / "EdgeUserData")
     assert host_module.EDGE_EXTENSION_ID in report["active_extension_ids"]
     assert host_module.EDGE_EXTENSION_ID not in report["stale_extension_ids"]
+
+
+def test_inspect_edge_native_host_force_refresh_repopulates_cache_and_invalidates_stale_richer(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    host_module.clear_native_host_diagnostics_cache()
+    calls: list[bool] = []
+
+    def _fake_uncached(**kwargs):
+        run_self_test = bool(kwargs.get("run_self_test"))
+        calls.append(run_self_test)
+        return {
+            "ready": True,
+            "reason": "native_host_ready",
+            "self_test_status": "ok" if run_self_test else "skipped",
+            "self_test_attempted": run_self_test,
+            "wrapper_target_python": str(sys.executable),
+            "message": "Ready",
+        }
+
+    monkeypatch.setattr(host_module, "_inspect_edge_native_host_uncached", _fake_uncached)
+
+    # A forced self-test refresh should populate the cache so a subsequent non-forced call hits cache.
+    refreshed = host_module.inspect_edge_native_host(base_dir=tmp_path, run_self_test=True, force_refresh=True)
+    cached_hit = host_module.inspect_edge_native_host(base_dir=tmp_path, run_self_test=True, force_refresh=False)
+    assert calls == [True]
+    assert refreshed["self_test_status"] == "ok"
+    assert cached_hit["self_test_status"] == "ok"
+
+    # A forced lightweight refresh should bypass and clear any stale richer self-test entry.
+    lightweight = host_module.inspect_edge_native_host(base_dir=tmp_path, run_self_test=False, force_refresh=True)
+    lightweight_cached = host_module.inspect_edge_native_host(base_dir=tmp_path, run_self_test=False, force_refresh=False)
+    assert calls == [True, False]
+    assert lightweight["self_test_status"] == "skipped"
+    assert lightweight_cached["self_test_status"] == "skipped"
+    host_module.clear_native_host_diagnostics_cache()
