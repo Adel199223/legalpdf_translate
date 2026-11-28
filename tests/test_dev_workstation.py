@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,11 +14,84 @@ import pytest
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows workstation checker")
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check_dev_workstation.ps1"
+_SAC_SKIP_REASON = (
+    "Windows Smart App Control blocks locally compiled unsigned synthetic dart.exe; "
+    "covered on CI windows-latest."
+)
+
+
+def _smart_app_control_enforced() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\CI\Policy",
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "VerifiedAndReputablePolicyState")
+            return int(value) == 1
+    except OSError:
+        return False
+
+
+def _find_trusted_host_dart_exe() -> Path | None:
+    expected_version = (ROOT / ".dart-version").read_text(encoding="utf-8").strip()
+    candidates: list[Path] = []
+    which_dart = shutil.which("dart")
+    if which_dart:
+        found = Path(which_dart)
+        if found.suffix.lower() in {".bat", ".cmd"}:
+            candidates.extend(
+                [
+                    found.parent / "dart.exe",
+                    found.parent / "cache" / "dart-sdk" / "bin" / "dart.exe",
+                ]
+            )
+        else:
+            candidates.append(found)
+    candidates.append(Path(r"C:\dev\tools\flutter\bin\cache\dart-sdk\bin\dart.exe"))
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        candidates.append(
+            Path(local_app_data)
+            / "Microsoft"
+            / "WinGet"
+            / "Packages"
+            / "Google.DartSDK_Microsoft.Winget.Source_8wekyb3d8bbwe"
+            / "dart-sdk"
+            / "bin"
+            / "dart.exe"
+        )
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate).casefold()
+        if key in seen or not candidate.is_file():
+            continue
+        seen.add(key)
+        try:
+            probe = subprocess.run(
+                [str(candidate), "--version"],
+                text=True,
+                capture_output=True,
+                timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except OSError:
+            continue
+        output = f"{probe.stdout}\n{probe.stderr}"
+        match = re.search(r"Dart SDK version:\s*(\d+\.\d+\.\d+\S*)", output)
+        if probe.returncode == 0 and match and match.group(1) == expected_version:
+            return candidate
+    return None
 
 
 @pytest.fixture(scope="session")
 def fake_version_executable(tmp_path_factory):
     """A native fake SDK executable, compiled only into the pytest-owned temp tree."""
+    if _smart_app_control_enforced():
+        return None
     target = tmp_path_factory.mktemp("native version probe") / "fake.exe"
     source = '''using System;
 using System.Diagnostics;
@@ -110,8 +184,9 @@ sys.exit(state.get("failures", {}).get(tool, 0))
         )
     direct_sdk = tools / "direct SDK"
     direct_sdk.mkdir()
-    shutil.copyfile(fake_version_executable, direct_sdk / "dart.exe")
-    shutil.copyfile(fake_version_executable, direct_sdk / "direct-dart.exe")
+    if fake_version_executable is not None:
+        shutil.copyfile(fake_version_executable, direct_sdk / "dart.exe")
+        shutil.copyfile(fake_version_executable, direct_sdk / "direct-dart.exe")
     power_shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     assert power_shell.is_file()
     existing_environment = repo / ".venv311"
@@ -140,7 +215,20 @@ sys.exit(state.get("failures", {}).get(tool, 0))
         for tool in missing:
             (tools / f"{tool}.cmd").unlink()
             if tool == "dart":
-                (direct_sdk / "dart.exe").unlink()
+                (direct_sdk / "dart.exe").unlink(missing_ok=True)
+        resolved_args = list(arguments)
+        if fake_version_executable is None and "-ConfigurationOnly" not in resolved_args:
+            supplied_dart = None
+            if "-DartExecutable" in resolved_args:
+                idx = resolved_args.index("-DartExecutable")
+                if idx + 1 < len(resolved_args):
+                    supplied_dart = resolved_args[idx + 1]
+            if (
+                "dart" in (version_outputs or {})
+                or "dart" in (failures or {})
+                or (supplied_dart is not None and supplied_dart.lower().endswith(".exe") and not Path(supplied_dart).is_file())
+            ):
+                pytest.skip(_SAC_SKIP_REASON)
         env = os.environ.copy()
         # Real installed commands cannot mask a missing fake command or run accidentally.
         env["PATH"] = str(tools)
@@ -151,9 +239,15 @@ sys.exit(state.get("failures", {}).get(tool, 0))
         args = [str(power_shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(repo / "scripts" / SCRIPT.name)]
         if explicit_python:
             args.extend(("-PythonExecutable", str(tools / "python.cmd")))
-        if explicit_dart and "-DartExecutable" not in arguments:
-            args.extend(("-DartExecutable", str(direct_sdk / "dart.exe")))
-        args.extend(arguments)
+        if explicit_dart and "-DartExecutable" not in resolved_args:
+            if fake_version_executable is not None:
+                args.extend(("-DartExecutable", str(direct_sdk / "dart.exe")))
+            elif "dart" not in missing:
+                trusted_dart = _find_trusted_host_dart_exe()
+                if trusted_dart is None:
+                    pytest.skip(_SAC_SKIP_REASON)
+                args.extend(("-DartExecutable", str(trusted_dart)))
+        args.extend(resolved_args)
         result = subprocess.run(
             args,
             cwd=tmp_path,
@@ -372,9 +466,12 @@ def test_explicit_dart_batch_launcher_is_not_run(workstation_sandbox):
 @pytest.mark.parametrize("placement", ["dart.exe", "cache/dart-sdk/bin/dart.exe"])
 def test_default_dart_batch_launcher_uses_existing_direct_sdk_only(workstation_sandbox, placement):
     _, tools, run = workstation_sandbox
+    synthetic_dart = tools / "direct SDK/dart.exe"
+    if not synthetic_dart.is_file():
+        pytest.skip(_SAC_SKIP_REASON)
     direct_sdk = tools / placement
     direct_sdk.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(tools / "direct SDK/dart.exe", direct_sdk)
+    shutil.copyfile(synthetic_dart, direct_sdk)
     result, calls = run("-AsJson", explicit_dart=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert _check(_report(result), "dart")["actual"] == "3.11.0"
