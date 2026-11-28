@@ -55,6 +55,7 @@ from .provider_client import (
     default_translation_model,
     normalize_translation_provider,
     provider_display_name,
+    resolve_provider_translation_model,
     resolve_translation_key_with_source,
 )
 from .output_paths import require_writable_output_dir
@@ -375,9 +376,9 @@ def build_translation_capability_flags(*, settings_path: Path) -> dict[str, Any]
     translation_provider = normalize_translation_provider(
         gui_settings.get("translation_provider", DEFAULT_TRANSLATION_PROVIDER)
     )
-    translation_model = (
-        str(gui_settings.get("translation_model", "") or "").strip()
-        or default_translation_model(translation_provider)
+    translation_model = resolve_provider_translation_model(
+        translation_provider,
+        gui_settings.get("translation_model", ""),
     )
     allow_ocr_fallback = translation_provider == normalize_translation_provider("gemini") and provider == OcrApiProvider.GEMINI
     translation_key, translation_source = resolve_translation_key_with_source(
@@ -431,9 +432,9 @@ def build_translation_defaults(*, settings_path: Path, outputs_dir: Path) -> dic
     translation_provider = normalize_translation_provider(
         gui_settings.get("translation_provider", DEFAULT_TRANSLATION_PROVIDER)
     )
-    translation_model = (
-        str(gui_settings.get("translation_model", "") or "").strip()
-        or default_translation_model(translation_provider)
+    translation_model = resolve_provider_translation_model(
+        translation_provider,
+        gui_settings.get("translation_model", ""),
     )
     return {
         "source_path": "",
@@ -539,9 +540,12 @@ def _build_config_from_form(
     translation_provider = normalize_translation_provider(
         form_values.get("translation_provider", defaults.get("translation_provider", DEFAULT_TRANSLATION_PROVIDER))
     )
-    translation_model = (
-        str(form_values.get("translation_model", defaults.get("translation_model", "")) or "").strip()
-        or default_translation_model(translation_provider)
+    requested_model = str(form_values.get("translation_model", "") or "").strip()
+    if not requested_model:
+        requested_model = str(defaults.get("translation_model", "") or "").strip()
+    translation_model = resolve_provider_translation_model(
+        translation_provider,
+        requested_model,
     )
     helper_thinking_level = str(
         form_values.get("helper_thinking_level", defaults.get("helper_thinking_level", "high")) or "high"

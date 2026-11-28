@@ -715,3 +715,9 @@ try {
     assert observation["original_after"] == 0, observation
     assert observation["after"] == 0, observation
     assert observation["captured_is_array"] is False, observation
+
+
+def test_pdf_script_allows_cold_start_window_and_exit_grace() -> None:
+    script = build_pdf_script(None, None, state_path=Path("state.json"))
+    assert "$bindingAttempt -lt 180" in script
+    assert "$remainingProcess.WaitForExit(10000)" in script

@@ -239,3 +239,123 @@ def test_gemini_key_resolution_ignores_other_keys_and_never_leaks(monkeypatch: p
     key, src = gemini_client.resolve_gemini_key_with_source()
     assert key == "gem-secret-token"
     assert src is not None and src.kind == "stored" and src.name == "gemini_api_key"
+
+
+def test_gemini_semantic_review_stateless_response_without_id_is_admitted(tmp_path: Path) -> None:
+    payload_dict = {
+        "status": "completed",
+        "object": "interaction",
+        "model": "gemini-4-neon",
+        "service_tier": "standard",
+        "steps": [{"type": "model_output", "content": [{"type": "text", "text": '{"ok":true}'}]}],
+        "usage": {
+            "total_input_tokens": 45,
+            "input_tokens_by_modality": [{"modality": "text", "tokens": 45}],
+            "total_cached_tokens": 0,
+            "total_output_tokens": 2,
+            "output_tokens_by_modality": [{"modality": "text", "tokens": 2}],
+            "total_tool_use_tokens": 0,
+            "total_thought_tokens": 13,
+            "total_tokens": 60,
+            "initial_input_tokens": 45,
+        },
+    }
+    raw_bytes = json.dumps(payload_dict).encode("utf-8")
+
+    class _FakeRawResp:
+        def read(self) -> bytes:
+            return raw_bytes
+
+    class _FakeInteractions:
+        def __init__(self) -> None:
+            self.with_raw_response = SimpleNamespace(create=lambda **kw: _FakeRawResp())
+
+    sdk = SimpleNamespace(interactions=_FakeInteractions())
+    client = gemini_client.GeminiInteractionsClient(sdk_client=sdk, pre_call_jitter_seconds=0.0)
+    review_client = client.for_semantic_review(model="gemini-4-neon")
+    model_policy = fresh_semantic_review_model_policy(primary_model="gemini-4-neon")
+    policy = with_semantic_review_policy(gemini_accounting_policy(), model_policy)
+    accountant = DispatchAccounting(
+        tmp_path / "accounting",
+        run_identity={"run": "sem_stateless", "semantic_review_model_policy": model_policy},
+        budget_context=None,
+        **policy.accounting_arguments(),
+    )
+    with accounting_context(accountant, purpose="semantic_audit", page_number=1):
+        res = review_client.create_page_response(instructions="Audit", prompt_text="Data", effort="high")
+    assert res.raw_output == '{"ok":true}'
+    assert res.response_id is None
+    summary = accountant.summary()
+    assert summary["coverage_status"] == "complete"
+    events = json.loads((tmp_path / "accounting" / "dispatch_accounting.json").read_text(encoding="utf-8"))["events"]
+    finish = [e for e in events if e["event"] == "finish"][0]
+    assert finish["semantic_review_billing_evidence"]["status"] == "available"
+    assert finish["cost_status"] == "available"
+
+
+def test_response_billing_evidence_still_requires_id_for_openai_and_non_interaction(tmp_path: Path) -> None:
+    from legalpdf_translate.semantic_review_billing import GEMINI_POLICY, POLICY, response_billing_evidence
+
+    (tmp_path / "provider_responses").mkdir(parents=True, exist_ok=True)
+    bad_gem_bytes = json.dumps(
+        {
+            "status": "completed",
+            "model": "gemini-4-neon",
+            "service_tier": "standard",
+            "usage": {"total_input_tokens": 10, "total_output_tokens": 5, "total_tokens": 15},
+        }
+    ).encode("utf-8")
+    gem_file = tmp_path / "provider_responses" / ("a" * 32 + ".json")
+    gem_file.write_bytes(bad_gem_bytes)
+    import hashlib
+
+    gem_proof = {
+        "path": f"provider_responses/{'a' * 32}.json",
+        "sha256": hashlib.sha256(bad_gem_bytes).hexdigest(),
+        "bytes": len(bad_gem_bytes),
+        "json_status": "available",
+    }
+    _, gem_res = response_billing_evidence(
+        tmp_path,
+        gem_proof,
+        max_output_tokens=65536,
+        response_id=None,
+        actual_model="gemini-4-neon",
+        actual_service_tier="standard",
+        policy=GEMINI_POLICY,
+    )
+    assert gem_res["status"] == "missing_response_identity"
+
+    bad_oa_bytes = json.dumps(
+        {
+            "status": "completed",
+            "object": "interaction",
+            "model": "gpt-6-astra",
+            "service_tier": "default",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "total_tokens": 15,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+            },
+        }
+    ).encode("utf-8")
+    oa_file = tmp_path / "provider_responses" / ("b" * 32 + ".json")
+    oa_file.write_bytes(bad_oa_bytes)
+    oa_proof = {
+        "path": f"provider_responses/{'b' * 32}.json",
+        "sha256": hashlib.sha256(bad_oa_bytes).hexdigest(),
+        "bytes": len(bad_oa_bytes),
+        "json_status": "available",
+    }
+    _, oa_res = response_billing_evidence(
+        tmp_path,
+        oa_proof,
+        max_output_tokens=64000,
+        response_id=None,
+        actual_model="gpt-6-astra",
+        actual_service_tier="default",
+        policy=POLICY,
+    )
+    assert oa_res["status"] == "missing_response_identity"

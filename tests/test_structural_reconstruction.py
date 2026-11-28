@@ -1261,7 +1261,7 @@ def test_rtl_token_punctuation_lrm_multi_section_and_empty_body_regressions(tmp_
                 rpr = r_el.find(_qn("rPr"))
                 rtl_el = rpr.find(_qn("rtl")) if rpr is not None else None
                 rtl_val = rtl_el.attrib.get(_qn("val")) if rtl_el is not None else None
-                if "7800-597 Beja" in txt:
+                if "7800\u2011597 Beja" in txt:
                     assert "\u200e" in txt
                     postal_lrm_ok = True
                 if txt.lstrip().startswith("،"):
@@ -1285,3 +1285,227 @@ def test_rtl_token_punctuation_lrm_multi_section_and_empty_body_regressions(tmp_
         )
         counter_ppr = counter_p.find(_qn("pPr"))
         assert counter_ppr is not None and counter_ppr.find(_qn("bidi")) is None
+
+
+def test_structural_audit_fixes_dirty_fields_hyphens_waw_placeholder_and_seams(tmp_path: Path) -> None:
+    p1 = PageStructuralDocument.model_validate(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": True,
+            "footer_stationery": {"present": True, "page_counter_template": "صفحة {page} من {total}"},
+            "regions": [
+                {
+                    "kind": "table",
+                    "col_widths_pct": [100],
+                    "border_style": "outer_box",
+                    "table_rows": [
+                        {
+                            "cells": [
+                                {
+                                    "paragraphs": [
+                                        {
+                                            "text": "[[Tariq Mansour]] [[!IntervenienteFiliação!]] [[1000-001 Lisboa]]",
+                                            "align": "justify",
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ],
+                },
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {
+                            "item_type": "paragraph",
+                            "align": "justify",
+                            "indent_style": "first_line",
+                            "first_line_indent_cm": 1.25,
+                            "text": "ابن [[Karim]] و[[Samira]]، المولود بتاريخ [[02-03-1985]]، وفق المادة [[82-A]] ومن جنسية",
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    p2 = PageStructuralDocument.model_validate(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": False,
+            "continuation_from_previous": True,
+            "footer_stationery": {"present": True, "page_counter_template": "{page} / {total}"},
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {"item_type": "paragraph", "align": "justify", "text": "مغربية."},
+                        {
+                            "item_type": "list_number",
+                            "indent_style": "hanging",
+                            "left_indent_cm": 1.2,
+                            "text": "[[1]]. البند الأول.",
+                        },
+                        {
+                            "item_type": "list_number",
+                            "indent_style": "hanging",
+                            "left_indent_cm": 1.2,
+                            "text": "[[2]]. البند الثاني.",
+                        },
+                        {"item_type": "divider_stars", "text": "*"},
+                    ],
+                }
+            ],
+        }
+    )
+    p3 = PageStructuralDocument.model_validate(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": False,
+            "continuation_from_previous": True,
+            "footer_stationery": {"present": True, "page_counter_template": "{page} / {total}"},
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {
+                            "item_type": "list_number",
+                            "indent_style": "hanging",
+                            "left_indent_cm": 1.6,
+                            "text": "[[3]]. البند الثالث.",
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+
+    out = tmp_path / "post_audit_fixes.docx"
+    assemble_structural_docx(
+        [StructuralPageBundle(1, p1), StructuralPageBundle(2, p2), StructuralPageBundle(3, p3)],
+        out,
+        lang=TargetLang.AR,
+    )
+    with ZipFile(out) as z:
+        settings_xml = z.read("word/settings.xml").decode("utf-8")
+        assert "w:updateFields" not in settings_xml
+        ftr1 = z.read("word/footer1.xml").decode("utf-8")
+        assert 'w:dirty="true"' not in ftr1
+        doc_xml = z.read("word/document.xml").decode("utf-8")
+        assert "1000\u2011001 Lisboa" in doc_xml
+        assert "02\u201103\u20111985" in doc_xml
+        assert "82\u2011A" in doc_xml
+        root = ET.fromstring(doc_xml)
+        body_texts = [
+            "".join(t.text or "" for t in p.findall(f".//{_qn('t')}")).replace("\u200e", "")
+            for p in root.findall(f"./{_qn('body')}/{_qn('p')}")
+        ]
+        assert any("و Samira" in bt for bt in body_texts)
+        # Placeholder box downgraded from both/justify to start (visual right)
+        tbl_ps = root.findall(f".//{_qn('tbl')}//{_qn('p')}")
+        assert tbl_ps and tbl_ps[0].find(f"{_qn('pPr')}/{_qn('jc')}").get(_qn("val")) == "start"
+        # Cross-page split sentence "ومن جنسية" + "مغربية." merged into one body paragraph
+        assert any("ومن جنسية" in bt and "مغربية." in bt for bt in body_texts)
+        assert not any(bt.strip() == "مغربية." for bt in body_texts)
+        # Literal single "*" divider preserved (not turned into "* * *")
+        assert any(bt.strip() == "*" for bt in body_texts)
+        # List item #3 normalized to modal left_indent_cm (1.2 cm = 680 twips) instead of 1.6 cm
+        list_ps = [p for p in root.findall(f"./{_qn('body')}/{_qn('p')}") if "البند" in "".join(t.text or "" for t in p.findall(f".//{_qn('t')}"))]
+        indents = {p.find(f"{_qn('pPr')}/{_qn('ind')}").get(_qn("left")) for p in list_ps}
+        assert len(indents) == 1
+
+    # Structural workflow retry never downgrades to MEDIUM
+    from legalpdf_translate.types import TranslationApiProvider
+
+    wf = TranslationWorkflow(gui_settings={"translation_provider": "gemini"})
+    cfg = RunConfig(
+        pdf_path=tmp_path / "dummy.pdf",
+        output_dir=tmp_path,
+        target_lang=TargetLang.AR,
+        effort=ReasoningEffort.XHIGH,
+        translation_provider=TranslationApiProvider.GEMINI,
+    )
+    assert wf._resolve_retry_effort(config=cfg, retry_reason="incomplete_source_coverage", attempt1_effort=ReasoningEffort.HIGH) == ReasoningEffort.HIGH
+    assert wf._resolve_retry_effort(config=cfg, retry_reason="incomplete_source_coverage", attempt1_effort=ReasoningEffort.XHIGH) == ReasoningEffort.XHIGH
+
+
+def test_phase7_completeness_validators_and_summary_signals() -> None:
+    import json
+    from legalpdf_translate.gemini_structural_runner import summarize_structural_run
+    from legalpdf_translate.gemini_structural_schema import StructuralValidationError, parse_and_validate_structural_page
+
+    # 1. Coverage floor (0.55) catches partial drop when compact source >= 300 chars
+    long_src = " ".join(["Processo penal comum com acusação integral e diligências instrutórias."] * 10)
+    short_raw = json.dumps(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": True,
+            "regions": [{"kind": "flow_block", "flow_items": [{"text": "دعوى جنائية عادية مختصرة فقط."}]}],
+        },
+        ensure_ascii=False,
+    )
+    with pytest.raises(StructuralValidationError) as cov_exc:
+        parse_and_validate_structural_page(short_raw, lang=TargetLang.AR, source_text=long_src)
+    assert cov_exc.value.code == "incomplete_source_coverage"
+
+    # 2. Missing legal article triggers incomplete_source_identifiers
+    art_raw = json.dumps(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": True,
+            "regions": [{"kind": "flow_block", "flow_items": [{"text": "بموجب أحكام المادة [[196]] والمادة [[92]] والمادة [[94]] من قانون الإجراءات الجنائية في هذا الملف القضائي."}]}],
+        },
+        ensure_ascii=False,
+    )
+    with pytest.raises(StructuralValidationError) as art_exc:
+        parse_and_validate_structural_page(
+            art_raw,
+            lang=TargetLang.AR,
+            source_text="Nos termos dos artigos 196.º, 312.º, 92.º e 94.º do Código de Processo Penal.",
+        )
+    assert art_exc.value.code == "incomplete_source_identifiers"
+    assert "312" in art_exc.value.details.get("missing_legal_articles", [])
+
+    # 3. Scanned dense page with sparse body rejects as incomplete_visual_page_coverage; sparse sign-off passes
+    sparse_body_raw = json.dumps(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": False,
+            "regions": [{"kind": "flow_block", "flow_items": [{"text": "جرى تحذير المتهم."}]}],
+        },
+        ensure_ascii=False,
+    )
+    with pytest.raises(StructuralValidationError) as vis_exc:
+        parse_and_validate_structural_page(sparse_body_raw, lang=TargetLang.AR, source_text="", visual_ink_row_ratio=0.42)
+    assert vis_exc.value.code == "incomplete_visual_page_coverage"
+    doc_sparse_ok, _, _ = parse_and_validate_structural_page(
+        sparse_body_raw, lang=TargetLang.AR, source_text="", visual_ink_row_ratio=0.03
+    )
+    assert doc_sparse_ok.page_archetype == "despacho"
+
+    # 4. Intra-page numbered sequence gap (1, 2, 4 -> skips 3) raises numbered_sequence_gap
+    gap_raw = json.dumps(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": False,
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {"text": "[[1]]. البند الأول الكامل في المحضر."},
+                        {"text": "[[2]]. البند الثاني الكامل في المحضر."},
+                        {"text": "[[4]]. البند الرابع الكامل في المحضر."},
+                    ],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    with pytest.raises(StructuralValidationError) as seq_exc:
+        parse_and_validate_structural_page(gap_raw, lang=TargetLang.AR, source_text="")
+    assert seq_exc.value.code == "numbered_sequence_gap"
+
+    # 5. summarize_structural_run exposes deterministic sequence/heading/waw parity signals
+    summary = summarize_structural_run([StructuralPageBundle(1, doc_sparse_ok)])
+    assert summary["sequence_gap_count"] == 0
+    assert summary["mixed_heading_systems"] is False
+    assert summary["glued_waw_latin_hits"] == 0

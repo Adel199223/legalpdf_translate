@@ -18,6 +18,14 @@ Private evidence is under `C:/Users/FA507/.codex/legalpdf_translate_private_benc
 Live startup used canonical main, `mode=live`, `workspace-1`. Browser and bridge readiness passed, served JavaScript matched disk, saved target language was preserved, translation history returned 50 entries and Recent Work returned 12. These are service/loading checks, not a new visual UI review. All 85 database jobs, all table values/schema, settings, native routes and 1,717 inventoried existing files remained exact within the recorded scope. Two Word-canary working files were refreshed by the app's normal temporary export check; its successful cleanup and process exit were verified. The original strict preservation failure is retained and explicitly reconciled; no user document was exported. Private installation receipts are under `local_installation01`, including startup correction `6611f29f` and preservation `28206294`.
 <!-- CURRENT_CAMPAIGN_AUTHORITY_END -->
 
+## Unpublished post-Gemini audit hardening — November 28 (`feat/post-gemini-audit-fixes`)
+
+Unpublished work on `feat/post-gemini-audit-fixes` (branched from canonical `main` at `519670bbc90d3ef6926e7468f6fbc59cf41a8b3d`) adds targeted fixes from the post-Gemini integration audit (see [active ExecPlan](exec_plans/active/2026-11-28_post_gemini_audit_and_validation.md)). Canonical `main` remains untouched until this PR is reviewed and merged.
+
+- **Word COM & Pagination**: Bounded `_WwG` discovery (`18s`) and `WaitForExit` (`10s`) in `word_pdf_script.py`; verified native Microsoft Word 16.0 renders `PAGE`/`SECTIONPAGES` accurately (`1 / 4`..`4 / 4`) without `updateFields`/`w:dirty="true"` (which triggered modal COM prompts), whereas LibreOffice Writer 26.2 has a viewer-only `SECTIONPAGES` limitation.
+- **Completeness, OOXML & RTL**: Added `translation_audit.py` legal-article parity, intra-page numbered sequence gap detection, scanned ink-density guards, `seam_context`, selective `high -> xhigh` retry escalation under `adaptive` (`allow_xhigh_escalation`), `\u2011` atomic hyphen protection, and multi-run `و ` spacing before Latin runs.
+- **Settings/Decisions/Live Billing**: Fixed active defaults sync + `legalpdf:bootstrap-invalidated` UI refresh, provider-switch model auto-resolution, `gemini_decisions.py` `choice_conf` abstention logic, live Gemini `store=False` stateless `interaction` billing identity handling in `semantic_review_billing.py`, and JSON `null` handling in `metadata_autofill.py`.
+
 ## Previous W10 installation — November 2 (historical)
 
 **Installed on local main, November 2, 2026.** At that release the ordinary browser app ran the W10/V19 product from commit `c00565479b79de10b74261e972750a6c52c435f3` in `C:/Users/FA507/.codex/legalpdf_translate`. The separate parity worktree supplied the tested product. Identify the running build from its readiness response and served assets. A later documentation-only commit has the same product bytes.

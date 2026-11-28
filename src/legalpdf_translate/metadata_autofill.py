@@ -52,6 +52,8 @@ GENERIC_CASE_ENTITIES = {
     "nao aplicavel",
     "not specified",
     "unspecified",
+    "none",
+    "null",
 }
 GENERIC_CASE_ENTITY_PREFIXES = (
     "ministerio publico de ",
@@ -980,7 +982,7 @@ def _ai_extract_json(
         payload = _parse_json_object(result.raw_output)
         if payload is None:
             return None
-        return {str(k): str(v).strip() for k, v in payload.items()}
+        return {str(k): ("" if v is None else str(v).strip()) for k, v in payload.items()}
 
     client = _resolve_api_client(config)
     if client is None:

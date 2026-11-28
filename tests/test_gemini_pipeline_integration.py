@@ -455,3 +455,81 @@ def test_build_translation_config_defaults_gemini_decisions_advisory_to_true_and
         settings_path=settings_file,
     )
     assert cfg_false.gemini_decisions_advisory_enabled is False
+
+
+def test_gemini_selective_adaptive_retry_escalation_respects_policy_and_flag(tmp_path: Path) -> None:
+    from legalpdf_translate.types import EffortPolicy, ReasoningEffort, RunConfig, TargetLang, TranslationApiProvider
+    from legalpdf_translate.workflow import TranslationWorkflow
+
+    wf = TranslationWorkflow(gui_settings={"translation_provider": "gemini"})
+
+    cfg_adaptive_escalate = RunConfig(
+        pdf_path=tmp_path / "dummy.pdf",
+        output_dir=tmp_path,
+        target_lang=TargetLang.AR,
+        effort=ReasoningEffort.HIGH,
+        effort_policy=EffortPolicy.ADAPTIVE,
+        allow_xhigh_escalation=True,
+        translation_provider=TranslationApiProvider.GEMINI,
+    )
+    for reason in (
+        "empty_structural_body",
+        "incomplete_source_coverage",
+        "incomplete_source_identifiers",
+        "incomplete_visual_page_coverage",
+        "numbered_sequence_gap",
+        "invalid_structural_json",
+        "invalid_structural_schema",
+    ):
+        assert (
+            wf._resolve_retry_effort(
+                config=cfg_adaptive_escalate,
+                retry_reason=reason,
+                attempt1_effort=ReasoningEffort.HIGH,
+            )
+            == ReasoningEffort.XHIGH
+        )
+    assert (
+        wf._resolve_retry_effort(
+            config=cfg_adaptive_escalate,
+            retry_reason="ar_token_violation",
+            attempt1_effort=ReasoningEffort.HIGH,
+        )
+        == ReasoningEffort.HIGH
+    )
+
+    cfg_adaptive_no_escalate = RunConfig(
+        pdf_path=tmp_path / "dummy.pdf",
+        output_dir=tmp_path,
+        target_lang=TargetLang.AR,
+        effort=ReasoningEffort.HIGH,
+        effort_policy=EffortPolicy.ADAPTIVE,
+        allow_xhigh_escalation=False,
+        translation_provider=TranslationApiProvider.GEMINI,
+    )
+    assert (
+        wf._resolve_retry_effort(
+            config=cfg_adaptive_no_escalate,
+            retry_reason="incomplete_source_coverage",
+            attempt1_effort=ReasoningEffort.HIGH,
+        )
+        == ReasoningEffort.HIGH
+    )
+
+    cfg_fixed_high = RunConfig(
+        pdf_path=tmp_path / "dummy.pdf",
+        output_dir=tmp_path,
+        target_lang=TargetLang.AR,
+        effort=ReasoningEffort.HIGH,
+        effort_policy=EffortPolicy.FIXED_HIGH,
+        allow_xhigh_escalation=True,
+        translation_provider=TranslationApiProvider.GEMINI,
+    )
+    assert (
+        wf._resolve_retry_effort(
+            config=cfg_fixed_high,
+            retry_reason="incomplete_source_coverage",
+            attempt1_effort=ReasoningEffort.HIGH,
+        )
+        == ReasoningEffort.HIGH
+    )

@@ -19,7 +19,11 @@ from .checkpoint import (
 from .config import DEFAULT_TRANSLATION_PROVIDER
 from .output_paths import require_writable_output_dir_text
 from .ocr_engine import default_ocr_api_env_name, normalize_ocr_api_provider
-from .provider_client import default_translation_model, normalize_translation_provider
+from .provider_client import (
+    default_translation_model,
+    normalize_translation_provider,
+    resolve_provider_translation_model,
+)
 from .queue_runner import queue_result_from_run_summary, run_queue_manifest
 from .review_export import export_review_queue
 from .secrets_store import (
@@ -287,10 +291,10 @@ def _build_run_config_from_args(
     translation_provider = normalize_translation_provider(
         args.provider if getattr(args, "provider", None) is not None else settings.get("translation_provider", DEFAULT_TRANSLATION_PROVIDER)
     )
-    translation_model = (
-        (getattr(args, "model", "") or "").strip()
-        or str(settings.get("translation_model", "") or "").strip()
-        or default_translation_model(translation_provider)
+    cli_model = (getattr(args, "model", "") or "").strip()
+    translation_model = resolve_provider_translation_model(
+        translation_provider,
+        cli_model or str(settings.get("translation_model", "") or "").strip(),
     )
     helper_thinking_level = str(
         getattr(args, "helper_thinking_level", None)

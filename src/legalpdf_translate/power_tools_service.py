@@ -74,6 +74,7 @@ from .provider_client import (
     is_provider_auth_failure,
     normalize_translation_provider,
     provider_display_name,
+    resolve_provider_translation_model,
     resolve_translation_key_with_source,
     run_provider_auth_test,
 )
@@ -824,31 +825,51 @@ def save_browser_settings(*, settings_path: Path, values: dict[str, object]) -> 
     translation_provider = normalize_translation_provider(
         values.get("translation_provider", DEFAULT_TRANSLATION_PROVIDER)
     )
-    translation_model = (
-        str(values.get("translation_model", "") or "").strip()
-        or default_translation_model(translation_provider)
+    translation_model = resolve_provider_translation_model(
+        translation_provider,
+        values.get("translation_model", ""),
     )
     helper_thinking_level = normalize_gemini_thinking_level(
         values.get("helper_thinking_level", DEFAULT_GEMINI_HELPER_THINKING_LEVEL),
         default=DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
     )
+    default_lang = str(values.get("default_lang", "EN") or "EN").strip().upper()
+    default_effort = str(values.get("default_effort", "xhigh") or "xhigh").strip().lower()
+    default_effort_policy = str(values.get("default_effort_policy", "fixed_xhigh") or "fixed_xhigh").strip().lower()
+    default_images_mode = str(values.get("default_images_mode", "off") or "off").strip().lower()
+    default_workers = int(values.get("default_workers", 3) or 3)
+    default_resume = bool(values.get("default_resume", True))
+    default_keep_intermediates = bool(values.get("default_keep_intermediates", True))
+    default_page_breaks = bool(values.get("default_page_breaks", True))
+    ocr_mode_default = str(values.get("ocr_mode_default", "auto") or "auto").strip().lower()
+    ocr_engine_default = str(values.get("ocr_engine_default", "local_then_api") or "local_then_api").strip().lower()
     gui_values = {
         "ui_theme": str(values.get("ui_theme", "dark_futuristic") or "dark_futuristic"),
         "translation_provider": translation_provider.value,
         "translation_model": translation_model,
         "helper_thinking_level": helper_thinking_level,
         "gemini_decisions_advisory_enabled": bool(values.get("gemini_decisions_advisory_enabled", True)),
-        "default_lang": str(values.get("default_lang", "EN") or "EN").strip().upper(),
-        "default_effort": str(values.get("default_effort", "xhigh") or "xhigh").strip().lower(),
-        "default_effort_policy": str(values.get("default_effort_policy", "fixed_xhigh") or "fixed_xhigh").strip().lower(),
-        "default_images_mode": str(values.get("default_images_mode", "off") or "off").strip().lower(),
+        "default_lang": default_lang,
+        "last_lang": default_lang,
+        "default_effort": default_effort,
+        "effort": default_effort,
+        "default_effort_policy": default_effort_policy,
+        "effort_policy": default_effort_policy,
+        "default_images_mode": default_images_mode,
+        "image_mode": default_images_mode,
         "default_outdir": str(values.get("default_outdir", "") or "").strip(),
-        "default_workers": int(values.get("default_workers", 3) or 3),
-        "default_resume": bool(values.get("default_resume", True)),
-        "default_keep_intermediates": bool(values.get("default_keep_intermediates", True)),
-        "default_page_breaks": bool(values.get("default_page_breaks", True)),
-        "ocr_mode_default": str(values.get("ocr_mode_default", "auto") or "auto").strip().lower(),
-        "ocr_engine_default": str(values.get("ocr_engine_default", "local_then_api") or "local_then_api").strip().lower(),
+        "default_workers": default_workers,
+        "workers": default_workers,
+        "default_resume": default_resume,
+        "resume": default_resume,
+        "default_keep_intermediates": default_keep_intermediates,
+        "keep_intermediates": default_keep_intermediates,
+        "default_page_breaks": default_page_breaks,
+        "page_breaks": default_page_breaks,
+        "ocr_mode_default": ocr_mode_default,
+        "ocr_mode": ocr_mode_default,
+        "ocr_engine_default": ocr_engine_default,
+        "ocr_engine": ocr_engine_default,
         "ocr_api_provider": provider.value,
         "ocr_api_provider_default": str(values.get("ocr_api_provider_default", provider.value) or provider.value).strip().lower(),
         "ocr_api_base_url": str(values.get("ocr_api_base_url", "") or "").strip(),
@@ -1590,13 +1611,28 @@ def run_browser_calibration_audit(
     if lang_code not in {"EN", "FR", "AR"}:
         raise ValueError("Calibration target language must be EN, FR, or AR.")
     provider = normalize_ocr_api_provider(gui.get("ocr_api_provider", gui.get("ocr_api_provider_default", "gemini")))
+    translation_provider = normalize_translation_provider(
+        gui.get("translation_provider", DEFAULT_TRANSLATION_PROVIDER)
+    )
+    translation_model = resolve_provider_translation_model(
+        translation_provider,
+        gui.get("translation_model", ""),
+    )
+    helper_thinking_level = normalize_gemini_thinking_level(
+        gui.get("helper_thinking_level", DEFAULT_GEMINI_HELPER_THINKING_LEVEL),
+        default=DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
+    )
     config = RunConfig(
         pdf_path=pdf_path,
         output_dir=output_dir,
         target_lang=TargetLang(lang_code),
-        effort=parse_effort(str(gui.get("default_effort", "high") or "high")),
+        effort=parse_effort(str(gui.get("default_effort", "xhigh") or "xhigh")),
         effort_policy=parse_effort_policy(str(gui.get("default_effort_policy", "fixed_xhigh") or "fixed_xhigh")),
-        allow_xhigh_escalation=bool(gui.get("allow_xhigh_escalation", False)),
+        allow_xhigh_escalation=bool(gui.get("allow_xhigh_escalation", True)),
+        translation_provider=translation_provider,
+        translation_model=translation_model,
+        helper_thinking_level=helper_thinking_level,
+        gemini_decisions_advisory_enabled=bool(gui.get("gemini_decisions_advisory_enabled", True)),
         image_mode=parse_image_mode(str(gui.get("default_images_mode", "off") or "off")),
         start_page=1,
         end_page=None,

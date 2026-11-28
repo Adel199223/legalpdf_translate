@@ -45,6 +45,40 @@ _FONT_MAP = {
     "calibri_11": ("Calibri", {"title": 13.0, "heading": 11.5, "body": 11.0, "small": 9.5, "footnote": 8.0}),
 }
 _MARGIN_TWIPS_PER_PT = 20.0
+_NON_BREAKING_HYPHEN = "\u2011"
+_ATOMIC_HYPHEN_PATTERNS = (
+    re.compile(r"\b\d{1,2}-\d{1,2}-\d{2,4}\b"),
+    re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),
+    re.compile(r"\b\d{4}-\d{3}\b"),
+    re.compile(r"\b\d{1,4}-[A-Za-z]\b"),
+)
+_GLUED_WAW_RE = re.compile(
+    r"(^|[\s،,؛;(«\"])و(?=([\u2066\u2067\u2068]?\[\[[A-Za-zÀ-ÖØ-öø-ÿ]|[A-Za-zÀ-ÖØ-öø-ÿ]))"
+)
+_TERMINAL_PUNCT_RE = re.compile(r"[.:;؛?؟!…»\"”]$")
+_CONTINUATION_LIST_OR_HEADING_RE = re.compile(
+    r"^\s*(?:\d{1,4}[.)]\s+|[IVXLCDM]{1,5}\.\s+|(?:أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|ثامناً|تاسعاً|عاشراً)\.|[-•▪*]\s+)"
+)
+
+
+def _protect_atomic_hyphens(text: str) -> str:
+    """Replace ASCII hyphens with Unicode U+2011 inside dates, postcodes, and article suffixes."""
+    out = text
+    for pattern in _ATOMIC_HYPHEN_PATTERNS:
+        out = pattern.sub(lambda m: m.group(0).replace("-", _NON_BREAKING_HYPHEN), out)
+    return out
+
+
+def _normalize_arabic_conjunction_spacing(text: str) -> str:
+    """Insert a single space after standalone Arabic conjunction 'و' when glued before Latin text."""
+    return _GLUED_WAW_RE.sub(lambda m: f"{m.group(1)}و ", text)
+
+
+def _prepare_structural_render_text(text: str, *, rtl: bool) -> str:
+    out = _protect_atomic_hyphens(text)
+    if rtl:
+        out = _normalize_arabic_conjunction_spacing(out)
+    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -365,7 +399,16 @@ def _render_styled_paragraph(
 
     pfmt = paragraph.paragraph_format
     size_pt = sizes_map.get(spec.size_role, sizes_map["body"])
-    _set_paragraph_alignment(paragraph, spec.align, rtl=rtl, explicit_override=allow_physical_left)
+    plain_para_check = unwrap_internal_placeholders(spec.plain_text()).strip()
+    effective_align = spec.align
+    if (
+        in_table_cell
+        and effective_align == "justify"
+        and any(len(tok) >= 18 for tok in plain_para_check.split())
+    ):
+        # Avoid severe word-stretching rivers when narrow table boxes contain long placeholder/URL tokens.
+        effective_align = "right" if rtl else "left"
+    _set_paragraph_alignment(paragraph, effective_align, rtl=rtl, explicit_override=allow_physical_left)
 
     if spec.item_type == "horizontal_rule":
         pfmt.space_before = Pt(0)
@@ -381,7 +424,8 @@ def _render_styled_paragraph(
         pfmt.space_before = Pt(4)
         pfmt.space_after = Pt(4)
         pfmt.line_spacing = 1.0
-        r = paragraph.add_run("* * *")
+        star_text = plain_para_check if (plain_para_check and all(ch in "* " for ch in plain_para_check)) else "* * *"
+        r = paragraph.add_run(star_text)
         _apply_run_typography(r, font_name=font_name, size_pt=size_pt)
         return
 
@@ -433,7 +477,6 @@ def _render_styled_paragraph(
     _set_paragraph_borders(paragraph, border)
     _set_paragraph_shading(paragraph, spec.shading if spec.item_type != "callout_box" else (spec.shading if spec.shading != "none" else "light_gray"))
 
-    plain_para_check = unwrap_internal_placeholders(spec.plain_text()).strip()
     pure_ltr_alnum_num_line = (
         rtl
         and bool(plain_para_check)
@@ -442,10 +485,21 @@ def _render_styled_paragraph(
         and any(ch.isalpha() for ch in plain_para_check)
     )
 
-    for run_spec in spec.effective_runs():
+    runs_list = spec.effective_runs()
+    for run_idx, run_spec in enumerate(runs_list):
         if not unwrap_internal_placeholders(run_spec.text).strip():
             continue
-        token_text = _cap_signature_underscores(run_spec.text)
+        token_text = _prepare_structural_render_text(_cap_signature_underscores(run_spec.text), rtl=rtl)
+        if (
+            rtl
+            and run_idx + 1 < len(runs_list)
+            and token_text.rstrip() == token_text
+            and token_text.endswith("و")
+            and (len(token_text) == 1 or token_text[-2] in " \t،,؛;(«\"")
+        ):
+            next_plain = unwrap_internal_placeholders(runs_list[run_idx + 1].text).lstrip()
+            if next_plain and re.match(r"^[A-Za-zÀ-ÖØ-öø-ÿ]", next_plain):
+                token_text = f"{token_text} "
         start_idx = len(paragraph.runs)
         _append_block_text(
             paragraph,
@@ -476,6 +530,9 @@ def _insert_word_field(
 ) -> None:
     begin = OxmlElement("w:fldChar")
     begin.set(qn("w:fldCharType"), "begin")
+    # Leave w:dirty unset: Microsoft Word evaluates layout PAGE/SECTIONPAGES fields
+    # automatically, whereas w:dirty="true" triggers a blocking update-fields modal
+    # dialog on Documents.Open during unattended PDF export.
     instr = OxmlElement("w:instrText")
     instr.set(qn("xml:space"), "preserve")
     instr.text = f" {field_name} "
@@ -622,7 +679,7 @@ def _render_stationery_header(
             p.paragraph_format.line_spacing = 1.0
             if unwrap_internal_placeholders(line).strip():
                 start_idx = len(p.runs)
-                _append_block_text(p, line, lang=lang, strip_bidi_controls=strip_bidi_controls)
+                _append_block_text(p, _prepare_structural_render_text(line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls)
                 for added in p.runs[start_idx:]:
                     _apply_run_typography(added, font_name=font_name, size_pt=7.5, color=RGBColor(0x40, 0x40, 0x40))
 
@@ -690,7 +747,7 @@ def _render_stationery_header(
         p.paragraph_format.space_after = Pt(0.5)
         if unwrap_internal_placeholders(line).strip():
             start_idx = len(p.runs)
-            _append_block_text(p, line, lang=lang, strip_bidi_controls=strip_bidi_controls)
+            _append_block_text(p, _prepare_structural_render_text(line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls)
             for added in p.runs[start_idx:]:
                 _apply_run_typography(added, font_name=font_name, size_pt=8.0, color=RGBColor(0x40, 0x40, 0x40))
 
@@ -765,7 +822,7 @@ def _render_stationery_footer(
         p.paragraph_format.line_spacing = 1.0
         if unwrap_internal_placeholders(line).strip():
             start_idx = len(p.runs)
-            _append_block_text(p, line, lang=lang, strip_bidi_controls=strip_bidi_controls)
+            _append_block_text(p, _prepare_structural_render_text(line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls)
             for added in p.runs[start_idx:]:
                 _apply_run_typography(added, font_name=font_name, size_pt=8.0, color=RGBColor(0x40, 0x40, 0x40))
     if footer_spec.legal_note:
@@ -1078,6 +1135,112 @@ def _strip_leading_continuation_banner(regions: list, *, archetype: str) -> tupl
     return first, remaining
 
 
+def _normalize_section_page_seams(
+    group: Sequence[StructuralPageBundle],
+    regions_by_member: dict[int, list],
+) -> None:
+    """Merge obvious cross-page mid-sentence continuation paragraphs & harmonize list indents."""
+    if len(group) <= 1:
+        return
+    # Clone region lists once per member before structural cross-page normalization.
+    working: list[list] = [
+        list(regions_by_member.get(idx, member.document.regions))
+        for idx, member in enumerate(group)
+    ]
+
+    # Harmonize hanging list_number left_indent_cm across section members when minor drift occurs.
+    indent_counts: dict[float, int] = {}
+    for member_regions in working:
+        for reg in member_regions:
+            if reg.kind == "flow_block":
+                for item in reg.flow_items:
+                    if item.item_type == "list_number" and item.indent_style == "hanging" and item.left_indent_cm > 0:
+                        val = round(float(item.left_indent_cm), 2)
+                        indent_counts[val] = indent_counts.get(val, 0) + 1
+    modal_indent = max(indent_counts.items(), key=lambda kv: (kv[1], kv[0]))[0] if indent_counts else None
+    if modal_indent is not None:
+        for m_idx, member_regions in enumerate(working):
+            updated_regs = []
+            changed = False
+            for reg in member_regions:
+                if reg.kind == "flow_block":
+                    new_items = []
+                    reg_changed = False
+                    for item in reg.flow_items:
+                        if (
+                            item.item_type == "list_number"
+                            and item.indent_style == "hanging"
+                            and round(float(item.left_indent_cm), 2) != modal_indent
+                        ):
+                            new_items.append(item.model_copy(update={"left_indent_cm": modal_indent}))
+                            reg_changed = True
+                        else:
+                            new_items.append(item)
+                    if reg_changed:
+                        updated_regs.append(reg.model_copy(update={"flow_items": new_items}))
+                        changed = True
+                    else:
+                        updated_regs.append(reg)
+                else:
+                    updated_regs.append(reg)
+            if changed:
+                working[m_idx] = updated_regs
+
+    # Merge cross-page mid-sentence continuation fragments within the same document section.
+    for m_idx in range(1, len(group)):
+        if not group[m_idx].document.continuation_from_previous:
+            continue
+        prev_regs = working[m_idx - 1]
+        cur_regs = working[m_idx]
+        if not prev_regs or not cur_regs:
+            continue
+        prev_last_flow_idx = next(
+            (i for i in range(len(prev_regs) - 1, -1, -1) if prev_regs[i].kind == "flow_block" and prev_regs[i].flow_items),
+            None,
+        )
+        cur_first_flow_idx = next(
+            (i for i, r in enumerate(cur_regs) if r.kind == "flow_block" and r.flow_items),
+            None,
+        )
+        if prev_last_flow_idx is None or cur_first_flow_idx is None:
+            continue
+        # Only stitch if there are no intervening non-flow regions between tail paragraph and head paragraph.
+        if prev_last_flow_idx != len(prev_regs) - 1 or cur_first_flow_idx != 0:
+            continue
+        tail_reg = prev_regs[prev_last_flow_idx]
+        head_reg = cur_regs[cur_first_flow_idx]
+        tail_para = tail_reg.flow_items[-1]
+        head_para = head_reg.flow_items[0]
+        if tail_para.item_type != "paragraph" or head_para.item_type != "paragraph":
+            continue
+        if tail_para.indent_style == "hanging" or head_para.indent_style == "hanging":
+            continue
+        tail_plain = unwrap_internal_placeholders(tail_para.plain_text()).strip()
+        head_plain = unwrap_internal_placeholders(head_para.plain_text()).strip()
+        if not tail_plain or not head_plain:
+            continue
+        if _TERMINAL_PUNCT_RE.search(tail_plain) or _CONTINUATION_LIST_OR_HEADING_RE.match(head_plain):
+            continue
+
+        tail_runs = [r.model_copy() for r in tail_para.effective_runs()]
+        head_runs = [r.model_copy() for r in head_para.effective_runs()]
+        if not tail_runs or not head_runs:
+            continue
+        if not tail_runs[-1].text.endswith((" ", "\t")) and not head_runs[0].text.startswith((" ", "\t")):
+            head_runs[0] = head_runs[0].model_copy(update={"text": f" {head_runs[0].text.lstrip()}"})
+        merged_tail = tail_para.model_copy(update={"text": "", "runs": [*tail_runs, *head_runs]})
+        new_tail_items = [*tail_reg.flow_items[:-1], merged_tail]
+        prev_regs[prev_last_flow_idx] = tail_reg.model_copy(update={"flow_items": new_tail_items})
+        remaining_head_items = list(head_reg.flow_items[1:])
+        if remaining_head_items:
+            cur_regs[cur_first_flow_idx] = head_reg.model_copy(update={"flow_items": remaining_head_items})
+        else:
+            cur_regs.pop(cur_first_flow_idx)
+
+    for idx, regs in enumerate(working):
+        regions_by_member[idx] = regs
+
+
 def assemble_structural_docx(
     bundles: Sequence[StructuralPageBundle],
     output_path: Path,
@@ -1246,6 +1409,7 @@ def assemble_structural_docx(
             )
 
         seen_meta_signatures: set[str] = set()
+        _normalize_section_page_seams(group, stripped_regions_by_member)
         for member_idx, bundle in enumerate(group):
             if member_idx > 0 and page_breaks:
                 prev_doc = group[member_idx - 1].document

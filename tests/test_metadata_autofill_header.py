@@ -432,3 +432,35 @@ def test_extract_header_metadata_supports_central_civil_criminal_unit_from_scree
     assert suggestion.case_entity == "Juízo Central Cível e Criminal de Beja - Juiz 2"
     assert suggestion.case_city == "Beja"
     assert suggestion.case_number == "39/22.5GACUB"
+
+
+def test_ai_extract_json_preserves_null_without_stringifying_none(monkeypatch) -> None:
+    from legalpdf_translate import metadata_autofill
+    from legalpdf_translate.types import OcrApiProvider
+
+    class _FakeGeminiClient:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def create_page_response(self, **kwargs):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(raw_output='{"case_entity": null, "case_city": null, "case_number": null}')
+
+    monkeypatch.setattr(metadata_autofill, "resolve_ocr_api_key", lambda cfg: "gem-test-key")
+    monkeypatch.setattr(metadata_autofill, "GeminiInteractionsClient", _FakeGeminiClient)
+
+    cfg = metadata_autofill.MetadataAutofillConfig(
+        ocr_api_provider=OcrApiProvider.GEMINI,
+        ocr_api_model="gemini-4-neon",
+        metadata_ai_enabled=True,
+    )
+    suggestion = extract_from_header_text(
+        "Exmo. Senhor, sem indicação de processo ou comarca.",
+        vocab_cities=["Beja"],
+        ai_enabled=True,
+        ai_config=cfg,
+    )
+    assert suggestion.case_entity is None
+    assert suggestion.case_city is None
+    assert suggestion.case_number is None

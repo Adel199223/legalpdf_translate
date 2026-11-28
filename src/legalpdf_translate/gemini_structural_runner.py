@@ -29,6 +29,7 @@ from .source_structural_evidence import (
     extract_source_structural_evidence,
 )
 from .structural_docx_assembler import StructuralPageBundle, assemble_structural_docx
+from .translation_audit import audit_structural_bundles
 from .types import ImageMode, PageStatus, RunConfig, TargetLang
 from .usage_accounting import accounting_context
 
@@ -170,6 +171,32 @@ def assemble_structural_output(
     )
 
 
+def _estimate_scanned_body_ink_row_ratio(pdf_path: Path, page_index: int) -> float | None:
+    """Estimate vertical ink density across the body band (72dpi grayscale) for scanned-page omission checks."""
+    try:
+        import fitz
+
+        with fitz.open(pdf_path) as doc:
+            if page_index < 0 or page_index >= doc.page_count:
+                return None
+            pix = doc[page_index].get_pixmap(dpi=72, colorspace=fitz.csGRAY)
+            w, h = int(pix.width), int(pix.height)
+            if w <= 0 or h <= 0:
+                return None
+            samples = pix.samples
+            y0, y1 = int(h * 0.14), int(h * 0.88)
+            x0, x1 = int(w * 0.08), int(w * 0.92)
+            band_rows = max(1, y1 - y0)
+            ink_rows = 0
+            for y in range(y0, y1):
+                row = samples[y * w + x0 : y * w + x1]
+                if sum(1 for px in row if px < 180) >= 4:
+                    ink_rows += 1
+            return round(ink_rows / band_rows, 4)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def summarize_structural_run(bundles: Sequence[StructuralPageBundle]) -> dict[str, Any]:
     archetypes: dict[str, int] = {}
     table_count = 0
@@ -193,6 +220,7 @@ def summarize_structural_run(bundles: Sequence[StructuralPageBundle]) -> dict[st
                 two_col_count += 1
             elif r.kind == "metadata_rule_band":
                 metadata_band_count += 1
+    audit = audit_structural_bundles(bundles)
     return {
         "protocol": "gemini_structural_v1",
         "page_count": len(bundles),
@@ -203,6 +231,10 @@ def summarize_structural_run(bundles: Sequence[StructuralPageBundle]) -> dict[st
         "header_stationery_sections": header_sections,
         "footer_stationery_sections": footer_sections,
         "crest_embedded_pages": crest_pages,
+        "sequence_gap_count": audit["sequence_gap_count"],
+        "sequence_gaps": audit["sequence_gaps"],
+        "mixed_heading_systems": audit["mixed_heading_systems"],
+        "glued_waw_latin_hits": audit["glued_waw_latin_hits"],
     }
 
 
@@ -242,6 +274,26 @@ def execute_structural_page(
         page_metadata["ar_locked_tokens_expected"] = int(len(resolved_expected_tokens))
 
     evidence = extract_source_structural_evidence(config.pdf_path, page_number - 1)
+    visual_ink_row_ratio: float | None = (
+        _estimate_scanned_body_ink_row_ratio(config.pdf_path, page_number - 1)
+        if (not effective_source_text.strip() and str(config.pdf_path).lower().endswith(".pdf"))
+        else None
+    )
+    seam_context: dict[str, str] = {}
+    if total_pages > 1 and str(config.pdf_path).lower().endswith(".pdf"):
+        try:
+            from .pdf_text_order import extract_ordered_page_text
+
+            if page_number > 1:
+                prev_text = extract_ordered_page_text(config.pdf_path, page_number - 2).text.strip()
+                if prev_text:
+                    seam_context["prev_page_tail_context"] = " ".join(prev_text[-220:].split())
+            if page_number < total_pages:
+                next_text = extract_ordered_page_text(config.pdf_path, page_number).text.strip()
+                if next_text:
+                    seam_context["next_page_head_context"] = " ".join(next_text[:220].split())
+        except Exception:  # noqa: BLE001
+            seam_context = {}
     glossary_prompt = workflow._append_glossary_prompt(
         "",
         config.target_lang,
@@ -259,6 +311,7 @@ def execute_structural_page(
         context_text=context_text,
         glossary_prompt=glossary_prompt,
         prompt_addendum=addendum,
+        seam_context=seam_context or None,
     )
     response_format = gemini_structural_response_format()
     prompt_text = original_prompt
@@ -370,6 +423,7 @@ def execute_structural_page(
                 lang=config.target_lang,
                 source_text=effective_source_text,
                 expected_ar_tokens=resolved_expected_tokens,
+                visual_ink_row_ratio=visual_ink_row_ratio,
             )
             page_metadata["structural_protocol"] = "gemini_structural_v1"
             page_metadata["structural_archetype"] = stats["archetype"]

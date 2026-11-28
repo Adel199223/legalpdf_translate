@@ -4363,6 +4363,31 @@ class TranslationWorkflow:
         policy = self._resolve_effort_policy_label(config)
         if policy == "adaptive" and config.target_lang in (TargetLang.EN, TargetLang.FR):
             return ReasoningEffort.HIGH
+        if (
+            self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL
+            or str(getattr(getattr(config, "translation_provider", None), "value", getattr(config, "translation_provider", "")) or "").strip().lower() == "gemini"
+        ):
+            if (
+                policy == "adaptive"
+                and config.allow_xhigh_escalation
+                and attempt1_effort == ReasoningEffort.HIGH
+                and retry_reason
+                in {
+                    "empty_structural_body",
+                    "incomplete_source_coverage",
+                    "incomplete_source_identifiers",
+                    "incomplete_visual_page_coverage",
+                    "numbered_sequence_gap",
+                    "invalid_structural_json",
+                    "invalid_structural_schema",
+                }
+            ):
+                return ReasoningEffort.XHIGH
+            if attempt1_effort in (ReasoningEffort.HIGH, ReasoningEffort.XHIGH):
+                return attempt1_effort
+            if config.effort in (ReasoningEffort.HIGH, ReasoningEffort.XHIGH):
+                return config.effort
+            return ReasoningEffort.HIGH
         if config.target_lang == TargetLang.AR and retry_reason == "ar_token_violation":
             if attempt1_effort in (ReasoningEffort.HIGH, ReasoningEffort.XHIGH):
                 return attempt1_effort
