@@ -349,6 +349,8 @@ const clientHydrationState = {
   reason: "",
   message: "",
 };
+let warmCapabilityRefreshTimer = null;
+let warmCapabilityRefreshToken = 0;
 
 let lastInterpretationUiSnapshotKey = "";
 
@@ -2346,7 +2348,70 @@ function applyStagedBootstrapRetryStatus({ attempt, maxAttempts, error }) {
   );
 }
 
+function cancelWarmCapabilityRefresh() {
+  warmCapabilityRefreshToken += 1;
+  if (warmCapabilityRefreshTimer !== null) {
+    window.clearTimeout(warmCapabilityRefreshTimer);
+    warmCapabilityRefreshTimer = null;
+  }
+}
+
+function capabilityWarmupPending(payload) {
+  const flags = payload?.capability_flags || {};
+  const word = flags.word_pdf_export || {};
+  const nativeHost = flags.native_host || {};
+  const wordPending = word.status === "checking" || word.pending === true;
+  const nativePending = nativeHost.self_test_status === "skipped" && nativeHost.status === "ok";
+  return wordPending || nativePending;
+}
+
+function scheduleWarmCapabilityRefresh(payload, attempt = 0) {
+  cancelWarmCapabilityRefresh();
+  if (!capabilityWarmupPending(payload) || attempt >= 6) {
+    return;
+  }
+  const token = warmCapabilityRefreshToken;
+  warmCapabilityRefreshTimer = window.setTimeout(async () => {
+    warmCapabilityRefreshTimer = null;
+    if (token !== warmCapabilityRefreshToken) {
+      return;
+    }
+    try {
+      const capPayload = await fetchJson("/api/capabilities", appState);
+      if (token !== warmCapabilityRefreshToken || !appState.bootstrap?.normalized_payload) {
+        return;
+      }
+      const nextFlags = capPayload?.capability_flags || {};
+      appState.bootstrap.capability_flags = {
+        ...(appState.bootstrap.capability_flags || {}),
+        ...nextFlags,
+      };
+      if (appState.bootstrap.normalized_payload.settings_admin?.provider_state) {
+        const providerState = appState.bootstrap.normalized_payload.settings_admin.provider_state;
+        if (nextFlags.word_pdf_export) {
+          providerState.word_pdf_export = nextFlags.word_pdf_export;
+        }
+        if (nextFlags.native_host) {
+          providerState.native_host = {
+            ...(providerState.native_host || {}),
+            ...nextFlags.native_host,
+          };
+        }
+      }
+      renderSettings(appState.bootstrap);
+      renderPowerToolsBootstrap(appState.bootstrap, { preserveStatus: true });
+      renderStatus(appState.bootstrap);
+      if (capabilityWarmupPending(appState.bootstrap)) {
+        scheduleWarmCapabilityRefresh(appState.bootstrap, attempt + 1);
+      }
+    } catch {
+      // Non-blocking background refresh failure must never disrupt active UI.
+    }
+  }, 2500);
+}
+
 async function loadBootstrap({ staged = false } = {}) {
+  cancelWarmCapabilityRefresh();
   setClientHydrationMarker("warming", {
     payload: appState.bootstrap?.normalized_payload,
   });
@@ -2377,6 +2442,7 @@ async function loadBootstrap({ staged = false } = {}) {
     setClientHydrationMarker("ready", {
       payload: payload.normalized_payload,
     });
+    scheduleWarmCapabilityRefresh(payload, 0);
     return payload;
   } catch (error) {
     setBootstrapFailureClientMarker(error);

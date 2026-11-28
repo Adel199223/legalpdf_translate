@@ -44,6 +44,11 @@ function wordReady(providerState = {}) {
   return word.finalization_ready === true || word.ok === true;
 }
 
+function wordChecking(providerState = {}) {
+  const word = providerState.word_pdf_export || {};
+  return !wordReady(providerState) && (word.status === "checking" || word.pending === true);
+}
+
 function browserHelperReady(providerState = {}) {
   return providerState.native_host?.ready === true;
 }
@@ -54,6 +59,9 @@ function wordCapabilityText(providerState = {}) {
   const canary = word.export_canary || {};
   if (wordReady(providerState)) {
     return "Word and PDF output are ready for document finalization.";
+  }
+  if (wordChecking(providerState)) {
+    return "Checking Word and PDF output readiness in the background...";
   }
   return cleanText(
     canary.message || launch.message,
@@ -91,11 +99,15 @@ export function buildSettingsStatusPresentation(providerState = {}) {
   const ocrIsReady = ocrReady(providerState);
   const gmailIsReady = gmailReady(providerState);
   const wordIsReady = wordReady(providerState);
+  const wordIsChecking = wordChecking(providerState);
   const helperReady = browserHelperReady(providerState);
-  const tone = translationReady && ocrIsReady && gmailIsReady && wordIsReady && helperReady ? "ok" : "warn";
+  const tone = translationReady && ocrIsReady && gmailIsReady && (wordIsReady || wordIsChecking) && helperReady
+    ? (wordIsChecking ? "info" : "ok")
+    : "warn";
+  const wordLabel = wordIsReady ? "ready" : wordIsChecking ? "checking" : "degraded";
   return {
     tone,
-    message: `Settings loaded. Translation provider is ${boolLabel(translationReady, { ready: "configured", notReady: "not configured" })}, OCR is ${boolLabel(ocrIsReady)}, Gmail replies are ${boolLabel(gmailIsReady)}, and Word/PDF output is ${boolLabel(wordIsReady, { ready: "ready", notReady: "degraded" })}.`,
+    message: `Settings loaded. Translation provider is ${boolLabel(translationReady, { ready: "configured", notReady: "not configured" })}, OCR is ${boolLabel(ocrIsReady)}, Gmail replies are ${boolLabel(gmailIsReady)}, and Word/PDF output is ${wordLabel}.`,
     hint: "Provider tests, browser-helper checks, and detailed readiness payloads appear here.",
   };
 }
@@ -210,6 +222,7 @@ export function buildSettingsCapabilityCards(payload = {}) {
   const gmailIsReady = gmailReady(providerState);
   const helperReady = browserHelperReady(providerState);
   const wordIsReady = wordReady(providerState);
+  const wordIsChecking = wordChecking(providerState);
   return [
     {
       title: "Translation provider",
@@ -246,8 +259,8 @@ export function buildSettingsCapabilityCards(payload = {}) {
     {
       title: "Word/PDF output",
       text: wordCapabilityText(providerState),
-      status: wordIsReady ? "ok" : "warn",
-      label: wordIsReady ? "Ready" : "Needs attention",
+      status: wordIsReady ? "ok" : wordIsChecking ? "info" : "warn",
+      label: wordIsReady ? "Ready" : wordIsChecking ? "Checking" : "Needs attention",
     },
   ];
 }

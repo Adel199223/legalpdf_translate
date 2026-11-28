@@ -37352,3 +37352,60 @@ def test_extension_launch_diagnostics_validation_is_passive(tmp_path: Path, monk
         assert "runtime" in result["diagnostics"]
         assert "runtime" in result["normalized_payload"]
         assert "workspace" in result["normalized_payload"]
+
+
+def test_bootstrap_shares_single_provider_state_and_unrelated_save_skips_bridge_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider_calls = {"count": 0}
+    bridge_sync_calls = {"count": 0}
+
+    with _build_app(tmp_path, monkeypatch) as client:
+        context = client.app.state.shadow_context
+        orig_provider_state = context.services.browser_provider_state
+
+        def _counting_provider_state(**kwargs):
+            provider_calls["count"] += 1
+            return orig_provider_state(**kwargs)
+
+        def _counting_bridge_sync(**_kwargs):
+            bridge_sync_calls["count"] += 1
+            return BrowserLiveBridgeSyncResult(
+                status="disabled",
+                ready=False,
+                reason="disabled",
+                message="Disabled",
+                bridge_port=8765,
+                pid=None,
+                owner_kind="none",
+            )
+
+        monkeypatch.setattr(context.live_gmail_bridge, "sync", _counting_bridge_sync)
+        context = replace(
+            context,
+            services=replace(
+                context.services,
+                browser_provider_state=_counting_provider_state,
+            ),
+        )
+        monkeypatch.setattr(client.app.state, "shadow_context", context)
+
+        boot = client.get("/api/bootstrap?mode=shadow&workspace=ws-opt")
+        assert boot.status_code == 200
+        assert provider_calls["count"] == 1
+
+        save_resp = client.post(
+            "/api/settings/save",
+            json={
+                "mode": "shadow",
+                "workspace_id": "ws-opt",
+                "form_values": {
+                    "translation_provider": "gemini",
+                    "translation_model": "gemini-4-neon",
+                    "default_lang": "FR",
+                },
+            },
+        )
+        assert save_resp.status_code == 200
+        assert bridge_sync_calls["count"] == 0

@@ -28,6 +28,8 @@ _WORD_READINESS_CACHE_TTL_SECONDS = 60.0
 _WORD_READINESS_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
 _WORD_READINESS_SCOPE_LOCKS_GUARD = threading.Lock()
 _WORD_READINESS_SCOPE_LOCKS: dict[str, threading.Lock] = {}
+_WORD_WARMUP_LOCK = threading.Lock()
+_WORD_WARMUP_ACTIVE_SCOPES: set[str] = set()
 
 
 def _word_readiness_scope_lock(scope: str) -> threading.Lock:
@@ -965,6 +967,106 @@ def assess_word_pdf_export_readiness(
         }
         _WORD_READINESS_CACHE[scope] = (time.time(), dict(payload))
         return payload
+
+
+def peek_word_pdf_export_readiness_cache(
+    *,
+    cache_scope: object | None = None,
+    cache_ttl_seconds: float = _WORD_READINESS_CACHE_TTL_SECONDS,
+) -> dict[str, object] | None:
+    scope = str(cache_scope or "global").strip() or "global"
+    now = time.time()
+    cached_entry = _WORD_READINESS_CACHE.get(scope)
+    if cached_entry and (now - cached_entry[0]) < float(cache_ttl_seconds):
+        payload = dict(cached_entry[1])
+        payload["used_cache"] = True
+        return payload
+    return None
+
+
+def checking_word_pdf_export_readiness_payload(
+    *,
+    cache_ttl_seconds: float = _WORD_READINESS_CACHE_TTL_SECONDS,
+) -> dict[str, object]:
+    ps_ok = _resolve_powershell_path() is not None
+    word_ok = _resolve_winword_path() is not None
+    launch_ok = bool(_is_windows_host() and ps_ok and word_ok)
+    launch_check = {
+        "ok": launch_ok,
+        "action": "pdf_preflight",
+        "status": "checking" if launch_ok else "unavailable",
+        "message": (
+            "Checking Microsoft Word PDF export readiness in the background..."
+            if launch_ok
+            else "Microsoft Word or PowerShell was not detected on this machine."
+        ),
+        "failure_code": "" if launch_ok else "word_unavailable",
+        "details": "",
+        "elapsed_ms": 0,
+    }
+    canary_check = {
+        "ok": False,
+        "action": "pdf_export_canary",
+        "status": "checking",
+        "message": "Word PDF export canary is warming in the background...",
+        "failure_code": "",
+        "details": "",
+        "elapsed_ms": 0,
+    }
+    return {
+        "ok": False,
+        "finalization_ready": False,
+        "status": "checking",
+        "pending": True,
+        "failure_code": "",
+        "message": canary_check["message"],
+        "details": "",
+        "elapsed_ms": 0,
+        "failure_phase": "",
+        "launch_preflight": dict(launch_check),
+        "export_canary": canary_check,
+        "preflight": dict(launch_check),
+        "last_checked_at": "",
+        "cache_ttl_seconds": int(max(1.0, float(cache_ttl_seconds))),
+        "used_cache": False,
+    }
+
+
+def warm_word_pdf_export_readiness_async(
+    *,
+    cache_scope: object | None = None,
+    launch_timeout_seconds: float = WORD_PDF_STARTUP_TIMEOUT_SECONDS,
+    export_timeout_seconds: float = 45.0,
+    cache_ttl_seconds: float = _WORD_READINESS_CACHE_TTL_SECONDS,
+    temp_root: Path | None = None,
+) -> bool:
+    scope = str(cache_scope or "global").strip() or "global"
+    if peek_word_pdf_export_readiness_cache(cache_scope=scope, cache_ttl_seconds=cache_ttl_seconds) is not None:
+        return False
+    with _WORD_WARMUP_LOCK:
+        if scope in _WORD_WARMUP_ACTIVE_SCOPES:
+            return False
+        _WORD_WARMUP_ACTIVE_SCOPES.add(scope)
+
+    def _worker() -> None:
+        try:
+            assess_word_pdf_export_readiness(
+                cache_scope=scope,
+                launch_timeout_seconds=launch_timeout_seconds,
+                export_timeout_seconds=export_timeout_seconds,
+                force_refresh=False,
+                cache_ttl_seconds=cache_ttl_seconds,
+                temp_root=temp_root,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            with _WORD_WARMUP_LOCK:
+                _WORD_WARMUP_ACTIVE_SCOPES.discard(scope)
+
+    thread = threading.Thread(target=_worker, name=f"word-readiness-warmup", daemon=True)
+    thread.start()
+    return True
 
 
 def clear_word_pdf_export_readiness_cache(*, scope_prefix: object | None = None) -> int:

@@ -58,14 +58,17 @@ function buildWordPdfToolsCard(wordState = {}) {
   const launchPreflight = wordState.launch_preflight || wordState.preflight || {};
   const exportCanary = wordState.export_canary || {};
   const ready = wordState.finalization_ready === true || wordState.ok === true;
-  const blocked = wordState.finalization_ready === false || launchPreflight.ok === false || exportCanary.ok === false;
+  const checking = wordState.status === "checking" || wordState.pending === true;
+  const blocked = !checking && (wordState.finalization_ready === false || launchPreflight.ok === false || exportCanary.ok === false);
   return {
     title: "Word/PDF tools",
     text: ready
       ? "Word and PDF tools are ready for export and reply steps."
-      : "Word or PDF tools need attention before final export steps.",
-    status: ready ? "ok" : blocked ? "warn" : "info",
-    label: ready ? "Ready" : blocked ? "Needs attention" : "Checking",
+      : checking
+        ? "Checking Word and PDF tools in the background..."
+        : "Word or PDF tools need attention before final export steps.",
+    status: ready ? "ok" : checking ? "info" : blocked ? "warn" : "info",
+    label: ready ? "Ready" : checking ? "Checking" : blocked ? "Needs attention" : "Checking",
   };
 }
 

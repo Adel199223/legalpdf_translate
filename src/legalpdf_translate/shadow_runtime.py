@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -42,6 +43,11 @@ _DARTDEV_AOT_MARKERS = (
     "Unable to find AOT snapshot for dartdev",
     "Could not find a command named",
 )
+_AUTOMATION_PREFLIGHT_CACHE_TTL_SECONDS = 300.0
+_AUTOMATION_PREFLIGHT_CACHE_LOCK = threading.Lock()
+_AUTOMATION_PREFLIGHT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_AUTOMATION_PREFLIGHT_KEY_LOCKS: dict[str, threading.Lock] = {}
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +305,9 @@ def _resolve_dart_bin() -> str | None:
     return None
 
 
+_ORIG_RESOLVE_DART_BIN = _resolve_dart_bin
+
+
 def _run_automation_preflight_command(
     *,
     command: list[str],
@@ -348,8 +357,41 @@ def _looks_like_dartdev_launcher_failure(*parts: str) -> bool:
     return any(marker.casefold() in combined.casefold() for marker in _DARTDEV_AOT_MARKERS)
 
 
+def clear_browser_automation_preflight_cache() -> int:
+    with _AUTOMATION_PREFLIGHT_CACHE_LOCK:
+        removed = len(_AUTOMATION_PREFLIGHT_CACHE)
+        _AUTOMATION_PREFLIGHT_CACHE.clear()
+        return removed
+
+
 def run_browser_automation_preflight(*, repo: Path | None = None) -> dict[str, Any]:
     repo_root = (repo or Path(__file__).resolve().parents[2]).expanduser().resolve()
+    can_cache = (
+        _resolve_dart_bin is _ORIG_RESOLVE_DART_BIN
+        and subprocess.run is _ORIG_SUBPROCESS_RUN
+    )
+    if can_cache:
+        cache_key = str(repo_root).casefold()
+        now = time.monotonic()
+        with _AUTOMATION_PREFLIGHT_CACHE_LOCK:
+            cached = _AUTOMATION_PREFLIGHT_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _AUTOMATION_PREFLIGHT_CACHE_TTL_SECONDS:
+                return dict(cached[1])
+            lock = _AUTOMATION_PREFLIGHT_KEY_LOCKS.setdefault(cache_key, threading.Lock())
+        with lock:
+            now = time.monotonic()
+            with _AUTOMATION_PREFLIGHT_CACHE_LOCK:
+                cached = _AUTOMATION_PREFLIGHT_CACHE.get(cache_key)
+                if cached is not None and (now - cached[0]) < _AUTOMATION_PREFLIGHT_CACHE_TTL_SECONDS:
+                    return dict(cached[1])
+            result = _run_browser_automation_preflight_uncached(repo_root=repo_root)
+            with _AUTOMATION_PREFLIGHT_CACHE_LOCK:
+                _AUTOMATION_PREFLIGHT_CACHE[cache_key] = (time.monotonic(), dict(result))
+            return result
+    return _run_browser_automation_preflight_uncached(repo_root=repo_root)
+
+
+def _run_browser_automation_preflight_uncached(*, repo_root: Path) -> dict[str, Any]:
     dart_bin = _resolve_dart_bin()
     if dart_bin is None:
         return _automation_preflight_error_payload(

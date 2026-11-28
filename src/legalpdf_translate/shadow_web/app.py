@@ -99,6 +99,7 @@ from legalpdf_translate.interpretation_service import (
     list_interpretation_history,
     save_interpretation_row,
 )
+from legalpdf_translate import power_tools_service as _power_tools_module
 from legalpdf_translate.power_tools_service import (
     apply_builder_suggestions,
     arm_browser_window_trace,
@@ -163,6 +164,8 @@ from legalpdf_translate.shadow_web.source_review_api import DisabledSourceReview
 _SAFE_UPLOAD_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _PREPARE_REASON_MESSAGES = {item["reason"]: item["message"] for item in extension_prepare_reason_catalog()}
 _EXTENSION_LAUNCH_SESSION_SCHEMA_VERSION = 4
+_ORIG_APP_BUILD_PROVIDER_STATE = build_browser_provider_state
+_ORIG_APP_POWER_TOOLS_BOOTSTRAP = build_power_tools_bootstrap
 
 
 @dataclass(frozen=True, slots=True)
@@ -788,20 +791,52 @@ def _shell_bridge_capability_flags(
     }
 
 
+def _call_browser_provider_state(
+    context: ShadowWebContext,
+    target: ActiveBrowserTarget,
+    *,
+    run_native_host_self_test: bool = False,
+    allow_word_canary_probe: bool = False,
+) -> Mapping[str, object]:
+    is_unpatched = (
+        build_browser_provider_state is _ORIG_APP_BUILD_PROVIDER_STATE
+        and _power_tools_module.build_browser_provider_state is _power_tools_module._ORIG_BUILD_BROWSER_PROVIDER_STATE
+    )
+    if is_unpatched:
+        return context.services.browser_provider_state(
+            settings_path=target.data_paths.settings_path,
+            run_native_host_self_test=run_native_host_self_test,
+            allow_word_canary_probe=allow_word_canary_probe,
+        )
+    return context.services.browser_provider_state(settings_path=target.data_paths.settings_path)
+
+
 def _browser_capability_flags(
     context: ShadowWebContext,
     target: ActiveBrowserTarget,
     *,
     extension_summary: Mapping[str, Any] | None = None,
+    provider_state: Mapping[str, Any] | None = None,
+    run_native_host_self_test: bool = False,
+    allow_word_canary_probe: bool = False,
 ) -> dict[str, Any]:
-    provider_state = context.services.browser_provider_state(settings_path=target.data_paths.settings_path)
+    resolved_provider_state = (
+        provider_state
+        if isinstance(provider_state, Mapping)
+        else _call_browser_provider_state(
+            context,
+            target,
+            run_native_host_self_test=run_native_host_self_test,
+            allow_word_canary_probe=allow_word_canary_probe,
+        )
+    )
     flags = context.services.browser_capability_snapshot(
         data_paths=target.data_paths,
         automation_preflight=context.automation_preflight,
-        word_pdf_preflight=provider_state.get("word_pdf_export", {}) if isinstance(provider_state, Mapping) else {},
+        word_pdf_preflight=resolved_provider_state.get("word_pdf_export", {}) if isinstance(resolved_provider_state, Mapping) else {},
         extension_summary=extension_summary,
     )
-    native_host_state = provider_state.get("native_host", {}) if isinstance(provider_state, Mapping) else {}
+    native_host_state = resolved_provider_state.get("native_host", {}) if isinstance(resolved_provider_state, Mapping) else {}
     if str(native_host_state.get("status", "") or "") == "not_evaluated":
         flags["native_host"] = dict(native_host_state)
     else:
@@ -814,7 +849,7 @@ def _browser_capability_flags(
             "self_test_status": str(native_host_state.get("self_test_status", "") or ""),
             "wrapper_target_python": str(native_host_state.get("wrapper_target_python", "") or ""),
         }
-    document_runtime_state = provider_state.get("document_runtime", {}) if isinstance(provider_state, Mapping) else {}
+    document_runtime_state = resolved_provider_state.get("document_runtime", {}) if isinstance(resolved_provider_state, Mapping) else {}
     if str(document_runtime_state.get("status", "") or "") == "not_evaluated":
         flags["document_runtime"] = dict(document_runtime_state)
     else:
@@ -1695,12 +1730,30 @@ def create_shadow_app(
                 data_paths=target.data_paths,
                 history_limit=25,
             )
-            response["normalized_payload"].update(
-                context.services.power_tools_bootstrap(
+            shared_provider_state = _call_browser_provider_state(
+                context,
+                target,
+                run_native_host_self_test=False,
+                allow_word_canary_probe=False,
+            )
+            power_bootstrap_unpatched = (
+                build_power_tools_bootstrap is _ORIG_APP_POWER_TOOLS_BOOTSTRAP
+                and _power_tools_module.build_power_tools_bootstrap is _power_tools_module._ORIG_BUILD_POWER_TOOLS_BOOTSTRAP
+            )
+            if power_bootstrap_unpatched:
+                power_tools_payload = context.services.power_tools_bootstrap(
+                    data_paths=target.data_paths,
+                    runtime_metadata_path=context.server_runtime_paths.runtime_metadata_path,
+                    provider_state=dict(shared_provider_state),
+                    run_native_host_self_test=False,
+                    allow_word_canary_probe=False,
+                )
+            else:
+                power_tools_payload = context.services.power_tools_bootstrap(
                     data_paths=target.data_paths,
                     runtime_metadata_path=context.server_runtime_paths.runtime_metadata_path,
                 )
-            )
+            response["normalized_payload"].update(power_tools_payload)
             translation_bootstrap = context.services.translation_bootstrap(
                 settings_path=target.data_paths.settings_path,
                 job_log_db_path=target.data_paths.job_log_db_path,
@@ -1735,6 +1788,7 @@ def create_shadow_app(
                 context,
                 target,
                 extension_summary=extension_payload if isinstance(extension_payload, dict) else None,
+                provider_state=shared_provider_state,
             )
             response["normalized_payload"]["shell"] = {
                 "extension_launch_session_schema_version": _EXTENSION_LAUNCH_SESSION_SCHEMA_VERSION,
@@ -1786,63 +1840,67 @@ def create_shadow_app(
     async def api_bootstrap_shell(request: Request) -> JSONResponse:
         context = _context(request)
         target = _active_target(request)
-        gmail_bootstrap = context.services.gmail_bootstrap(
-            manager=context.gmail_sessions,
-            runtime_mode=target.mode,
-            workspace_id=target.workspace_id,
-            settings_path=target.data_paths.settings_path,
-            outputs_dir=target.data_paths.outputs_dir,
-            runtime_state_root=target.data_paths.app_data_dir,
-            build_sha=context.build_identity.head_sha,
-            asset_version=context.asset_version,
-        )
-        current_mode_bridge = context.services.shell_bridge_state(
-            target=target,
-            build_identity=context.build_identity,
-        )
-        document_runtime_state = context.services.document_runtime_state()
-        native_host_state = context.services.native_host_state(
-            base_dir=target.data_paths.app_data_dir,
-            preferred_python_executable=Path(sys.executable),
-            runtime_path=Path(sys.executable),
-            run_self_test=False,
-        )
-        response = {
-            "status": "ok",
-            "normalized_payload": {
-                "shell": {
-                    "ready": bool(current_mode_bridge.get("ready")),
-                    "native_host_ready": bool(native_host_state.get("ready")),
-                    "asset_version": context.asset_version,
-                    "extension_launch_session_schema_version": _EXTENSION_LAUNCH_SESSION_SCHEMA_VERSION,
-                    "extension_source_hash": _extension_background_source_hash(context.repo_root),
-                    "build_identity": runtime_build_identity_payload(context.build_identity),
-                    "runtime_mode": target.mode,
-                    "workspace_id": target.workspace_id,
-                    "owner_kind": current_mode_bridge.get("owner_kind", "none"),
-                    "runtime_state_root": str(target.data_paths.app_data_dir),
+
+        def _build_shell_sync() -> dict[str, Any]:
+            gmail_bootstrap = context.services.gmail_bootstrap(
+                manager=context.gmail_sessions,
+                runtime_mode=target.mode,
+                workspace_id=target.workspace_id,
+                settings_path=target.data_paths.settings_path,
+                outputs_dir=target.data_paths.outputs_dir,
+                runtime_state_root=target.data_paths.app_data_dir,
+                build_sha=context.build_identity.head_sha,
+                asset_version=context.asset_version,
+            )
+            current_mode_bridge = context.services.shell_bridge_state(
+                target=target,
+                build_identity=context.build_identity,
+            )
+            document_runtime_state = context.services.document_runtime_state()
+            native_host_state = context.services.native_host_state(
+                base_dir=target.data_paths.app_data_dir,
+                preferred_python_executable=Path(sys.executable),
+                runtime_path=Path(sys.executable),
+                run_self_test=False,
+            )
+            response = {
+                "status": "ok",
+                "normalized_payload": {
+                    "shell": {
+                        "ready": bool(current_mode_bridge.get("ready")),
+                        "native_host_ready": bool(native_host_state.get("ready")),
+                        "asset_version": context.asset_version,
+                        "extension_launch_session_schema_version": _EXTENSION_LAUNCH_SESSION_SCHEMA_VERSION,
+                        "extension_source_hash": _extension_background_source_hash(context.repo_root),
+                        "build_identity": runtime_build_identity_payload(context.build_identity),
+                        "runtime_mode": target.mode,
+                        "workspace_id": target.workspace_id,
+                        "owner_kind": current_mode_bridge.get("owner_kind", "none"),
+                        "runtime_state_root": str(target.data_paths.app_data_dir),
+                    },
+                    "gmail": gmail_bootstrap["normalized_payload"],
+                    "document_runtime": document_runtime_state,
+                    "native_host": native_host_state,
+                    "extension_lab": {
+                        "prepare_response": current_mode_bridge["prepare_response"],
+                    },
                 },
-                "gmail": gmail_bootstrap["normalized_payload"],
-                "document_runtime": document_runtime_state,
-                "native_host": native_host_state,
-                "extension_lab": {
-                    "prepare_response": current_mode_bridge["prepare_response"],
+                "diagnostics": {
+                    "gmail_bridge_sync": asdict(context.live_gmail_bridge.last_result),
+                    "document_runtime": document_runtime_state,
+                    "native_host": native_host_state,
                 },
-            },
-            "diagnostics": {
-                "gmail_bridge_sync": asdict(context.live_gmail_bridge.last_result),
-                "document_runtime": document_runtime_state,
-                "native_host": native_host_state,
-            },
-            "capability_flags": _shell_bridge_capability_flags(
-                context,
-                target,
-                current_mode_bridge=current_mode_bridge,
-                native_host_state=native_host_state,
-                document_runtime_state=document_runtime_state,
-            ),
-        }
-        payload = JSONResponse(_merge_response(context, target, response))
+                "capability_flags": _shell_bridge_capability_flags(
+                    context,
+                    target,
+                    current_mode_bridge=current_mode_bridge,
+                    native_host_state=native_host_state,
+                    document_runtime_state=document_runtime_state,
+                ),
+            }
+            return _merge_response(context, target, response)
+
+        payload = JSONResponse(await run_in_threadpool(_build_shell_sync))
         payload.headers["Cache-Control"] = "no-store"
         return payload
 
@@ -1907,15 +1965,18 @@ def create_shadow_app(
     async def api_capabilities(request: Request) -> JSONResponse:
         context = _context(request)
         target = _active_target(request)
-        extension_payload = context.services.extension_summary(data_paths=target.data_paths)
-        extension_payload["prepare_reason_catalog"] = extension_prepare_reason_catalog()
-        capability_flags = _browser_capability_flags(
-            context,
-            target,
-            extension_summary=extension_payload,
-        )
-        return JSONResponse(
-            _merge_response(
+
+        def _build_capabilities_sync() -> dict[str, Any]:
+            extension_payload = context.services.extension_summary(data_paths=target.data_paths)
+            extension_payload["prepare_reason_catalog"] = extension_prepare_reason_catalog()
+            capability_flags = _browser_capability_flags(
+                context,
+                target,
+                extension_summary=extension_payload,
+                run_native_host_self_test=False,
+                allow_word_canary_probe=False,
+            )
+            return _merge_response(
                 context,
                 target,
                 {
@@ -1930,7 +1991,8 @@ def create_shadow_app(
                     "capability_flags": capability_flags,
                 },
             )
-        )
+
+        return JSONResponse(await run_in_threadpool(_build_capabilities_sync))
 
     @app.get("/api/runtime-mode")
     async def api_runtime_mode(request: Request) -> JSONResponse:
@@ -2051,15 +2113,50 @@ def create_shadow_app(
     async def api_settings_admin(request: Request) -> JSONResponse:
         context = _context(request)
         target = _active_target(request)
-        response = {
-            "status": "ok",
-            "normalized_payload": context.services.power_tools_bootstrap(
-                data_paths=target.data_paths,
-                runtime_metadata_path=context.server_runtime_paths.runtime_metadata_path,
-            )["settings_admin"],
-            "diagnostics": {},
-        }
-        return JSONResponse(_merge_response(context, target, response))
+
+        def _build_settings_admin_sync() -> dict[str, Any]:
+            shared_provider_state = _call_browser_provider_state(
+                context,
+                target,
+                run_native_host_self_test=False,
+                allow_word_canary_probe=False,
+            )
+            power_bootstrap_unpatched = (
+                build_power_tools_bootstrap is _ORIG_APP_POWER_TOOLS_BOOTSTRAP
+                and _power_tools_module.build_power_tools_bootstrap is _power_tools_module._ORIG_BUILD_POWER_TOOLS_BOOTSTRAP
+            )
+            if power_bootstrap_unpatched:
+                power_payload = context.services.power_tools_bootstrap(
+                    data_paths=target.data_paths,
+                    runtime_metadata_path=context.server_runtime_paths.runtime_metadata_path,
+                    provider_state=dict(shared_provider_state),
+                    run_native_host_self_test=False,
+                    allow_word_canary_probe=False,
+                )
+            else:
+                power_payload = context.services.power_tools_bootstrap(
+                    data_paths=target.data_paths,
+                    runtime_metadata_path=context.server_runtime_paths.runtime_metadata_path,
+                )
+            settings_admin = power_payload["settings_admin"]
+            resolved_provider_state = settings_admin.get("provider_state") or shared_provider_state
+            capability_flags = _browser_capability_flags(
+                context,
+                target,
+                provider_state=resolved_provider_state if isinstance(resolved_provider_state, Mapping) else shared_provider_state,
+            )
+            return _merge_response(
+                context,
+                target,
+                {
+                    "status": "ok",
+                    "normalized_payload": settings_admin,
+                    "diagnostics": {},
+                    "capability_flags": capability_flags,
+                },
+            )
+
+        return JSONResponse(await run_in_threadpool(_build_settings_admin_sync))
 
     @app.post("/api/settings/save")
     async def api_settings_save(request: Request) -> JSONResponse:
@@ -2070,16 +2167,39 @@ def create_shadow_app(
             mode_override=payload.get("mode"),
             workspace_override=payload.get("workspace_id"),
         )
-        try:
+
+        def _save_and_merge_sync() -> dict[str, Any]:
             response = save_browser_settings(
                 settings_path=target.data_paths.settings_path,
                 values=dict(payload.get("form_values", {})),
             )
+            diagnostics = response.get("diagnostics")
+            gmail_bridge_changed = bool(
+                isinstance(diagnostics, Mapping) and diagnostics.get("gmail_bridge_changed")
+            )
+            if target.mode == RUNTIME_MODE_LIVE and context.enable_live_gmail_bridge:
+                if gmail_bridge_changed or context.live_gmail_bridge.last_result.reason == "not_synced":
+                    context.live_gmail_bridge.sync()
+            saved_provider_state = (
+                diagnostics.get("provider_state")
+                if isinstance(diagnostics, Mapping) and isinstance(diagnostics.get("provider_state"), Mapping)
+                else None
+            )
+            if response.get("capability_flags") is None:
+                response["capability_flags"] = _browser_capability_flags(
+                    context,
+                    target,
+                    provider_state=saved_provider_state,
+                    run_native_host_self_test=False,
+                    allow_word_canary_probe=False,
+                )
+            return _merge_response(context, target, response)
+
+        try:
+            merged = await run_in_threadpool(_save_and_merge_sync)
         except ValueError as exc:
             return _validation_error_response(context, target, message=str(exc))
-        if target.mode == RUNTIME_MODE_LIVE and context.enable_live_gmail_bridge:
-            context.live_gmail_bridge.sync()
-        return JSONResponse(_merge_response(context, target, response))
+        return JSONResponse(merged)
 
     @app.post("/api/settings/preflight")
     async def api_settings_preflight(request: Request) -> JSONResponse:
