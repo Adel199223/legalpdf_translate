@@ -15,12 +15,13 @@ from pathlib import Path
 from shutil import which
 from typing import Any, Literal, Protocol
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from google import genai
 from openai import OpenAI
 
+from .accounting_policy import default_helper_memory_accounting
 from .config import DEFAULT_OCR_API_TIMEOUT_SECONDS, DEFAULT_GEMINI_HELPER_THINKING_LEVEL
 from .gemini_client import (
     _accounted_gemini_interaction_create,
@@ -792,12 +793,41 @@ class GeminiRequestError(RuntimeError):
         self.status_code = status_code
 
 
+def _trusted_gemini_rest_billing_scope(base_url: str | None, limits: dict[str, Any]) -> str | None:
+    scope = limits.get("billing_scope")
+    allowed = limits.get("allowed_base_urls")
+    if not isinstance(scope, str) or not isinstance(allowed, (list, tuple)):
+        return None
+    root = (base_url or GEMINI_OCR_DEFAULT_BASE_URL).strip().rstrip("/")
+    parsed = urlsplit(root)
+    origin = f"{parsed.scheme}://{parsed.netloc}".lower() if parsed.scheme and parsed.netloc else root.lower()
+    allowed_norm = {str(item).strip().rstrip("/").lower() for item in allowed}
+    return scope if (root.lower() in allowed_norm or origin in allowed_norm) else None
+
+
+def _is_gemini_recitation_error(exc: Exception) -> bool:
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            code_val = str(err.get("code") or err.get("status") or "").strip().lower()
+            msg_val = str(err.get("message") or "").strip().lower()
+            if "recitation" in code_val or "recitation" in msg_val:
+                return True
+        if "recitation" in json.dumps(body, ensure_ascii=False).lower():
+            return True
+    return "recitation" in str(exc).lower()
+
+
 def _accounted_gemini_post_json(
     *, accountant: Any, purpose: str, api_key: str, model: str,
     base_url: str | None, payload: dict[str, Any],
 ) -> dict[str, Any]:
     active = _active_accountant(accountant)
     purpose, limits = _dispatch_limits(active, provider="gemini", purpose=purpose, model=model)
+    billing_scope = _trusted_gemini_rest_billing_scope(base_url, limits)
+    currency = str(limits.get("currency") or "USD")
+    requested_tier = limits.get("requested_service_tier") or "default"
     request = deepcopy(payload)
     maximum = limits.get("max_output_tokens")
     if maximum is not None:
@@ -816,9 +846,7 @@ def _accounted_gemini_post_json(
     observed = {"input_bytes": len(json.dumps(text_request, ensure_ascii=False).encode("utf-8")) + 64,
                 "image_count": image_count}
     _validate_dispatch_input_bound(active, limits, observed)
-    # This route has no approved billing-tier policy in the ordinary snapshot.
-    # Preserve OCR usage, but never infer standard OpenAI pricing for Gemini.
-    if active.hard_budget:
+    if active.hard_budget and billing_scope is None:
         raise ValueError("Gemini hard-budget billing scope is not verified.")
     verifier = getattr(active, "verify_dispatch", None)
     if callable(verifier):
@@ -826,6 +854,7 @@ def _accounted_gemini_post_json(
                  route="models.generateContent", base_url=base_url)
     ticket = active.begin(provider="gemini", requested_model=model, purpose=purpose,
                           request_hash=hashlib.sha256(encoded).hexdigest(), bounds={**limits, **observed}, attempt=1,
+                          requested_service_tier=requested_tier, billing_scope=billing_scope, currency=currency,
                           route="models.generateContent", base_url=base_url)
     try:
         response = _gemini_post_json(api_key=api_key, model=model, base_url=base_url, payload=request)
@@ -835,10 +864,13 @@ def _accounted_gemini_post_json(
             evidence = {}
         active.finish(ticket, outcome="timeout" if isinstance(exc, TimeoutError) else "failed",
                       usage=evidence.get("usageMetadata"), response_id=evidence.get("responseId"),
-                      actual_model=evidence.get("modelVersion"), error_code=type(exc).__name__)
+                      actual_model=evidence.get("modelVersion"), actual_service_tier=requested_tier,
+                      actual_billing_scope=billing_scope, currency=currency,
+                      error_code=type(exc).__name__)
         raise
     active.finish(ticket, outcome="succeeded", usage=response.get("usageMetadata"),
-                  response_id=response.get("responseId"), actual_model=response.get("modelVersion"))
+                  response_id=response.get("responseId"), actual_model=response.get("modelVersion"),
+                  actual_service_tier=requested_tier, actual_billing_scope=billing_scope, currency=currency)
     return response
 
 
@@ -865,7 +897,7 @@ class GeminiApiOcrEngine:
             helper_thinking_level,
             default=DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
         )
-        self._dispatch_accounting = MemoryDispatchAccounting()
+        self._dispatch_accounting = default_helper_memory_accounting("gemini")
         self._sdk_client: genai.Client | None = None
         self._text_transport_policy = text_transport_policy
         if text_transport_policy is not None:
@@ -972,7 +1004,29 @@ class GeminiApiOcrEngine:
                 )
                 text = _gemini_extract_output_text(parsed)
             except Exception as exc:  # noqa: BLE001
-                return OcrResult(text="", engine="api", failed_reason=f"api OCR request failed: {exc}", chars=0)
+                recitation_blocked = _is_gemini_recitation_error(exc)
+                return OcrResult(
+                    text="",
+                    engine="api",
+                    failed_reason=(
+                        f"api OCR blocked by provider recitation filter: {exc}"
+                        if recitation_blocked
+                        else f"api OCR request failed: {exc}"
+                    ),
+                    chars=0,
+                    selected_pass="gemini_single_pass",
+                    attempts=[
+                        {
+                            "pass": "gemini_single_pass",
+                            "lang": _source_profile_from_hint(lang_hint),
+                            "psm": 0,
+                            "status": "blocked_recitation" if recitation_blocked else "error",
+                            "reason": "provider_recitation_blocked" if recitation_blocked else type(exc).__name__,
+                            "chars": 0,
+                            "score": 0.0,
+                        }
+                    ],
+                )
         else:
             request = _build_gemini_page_request(
                 instructions="Extract all visible text. Preserve line breaks. No commentary. Return plain text only.",
@@ -991,7 +1045,29 @@ class GeminiApiOcrEngine:
                 )
                 text = _extract_gemini_output_text(response)
             except Exception as exc:  # noqa: BLE001
-                return OcrResult(text="", engine="api", failed_reason=f"api OCR request failed: {exc}", chars=0)
+                recitation_blocked = _is_gemini_recitation_error(exc)
+                return OcrResult(
+                    text="",
+                    engine="api",
+                    failed_reason=(
+                        f"api OCR blocked by provider recitation filter: {exc}"
+                        if recitation_blocked
+                        else f"api OCR request failed: {exc}"
+                    ),
+                    chars=0,
+                    selected_pass="gemini_single_pass",
+                    attempts=[
+                        {
+                            "pass": "gemini_single_pass",
+                            "lang": _source_profile_from_hint(lang_hint),
+                            "psm": 0,
+                            "status": "blocked_recitation" if recitation_blocked else "error",
+                            "reason": "provider_recitation_blocked" if recitation_blocked else type(exc).__name__,
+                            "chars": 0,
+                            "score": 0.0,
+                        }
+                    ],
+                )
 
         if not text:
             return OcrResult(text="", engine="api", failed_reason="api OCR returned empty output", chars=0)

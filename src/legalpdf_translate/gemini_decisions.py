@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence
 
 from google import genai
 
+from .accounting_policy import default_helper_memory_accounting
 from .config import GEMINI_DECISIONS_MODEL
 from .gemini_client import (
     _extract_gemini_base_url,
@@ -22,10 +23,9 @@ from .gemini_client import (
     resolve_gemini_key_with_source,
 )
 from .openai_client import _active_accountant, _dispatch_limits, _field
-from .usage_accounting import MemoryDispatchAccounting
 
 DEFAULT_DECISIONS_ABSTAIN_THRESHOLD = 0.70
-_DECISIONS_DEFAULT_ACCOUNTING = MemoryDispatchAccounting()
+_DECISIONS_DEFAULT_ACCOUNTING = default_helper_memory_accounting("gemini")
 
 
 def _decisions_request_hash(payload: Mapping[str, Any]) -> str:

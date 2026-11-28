@@ -81,6 +81,36 @@ def _prepare_structural_render_text(text: str, *, rtl: bool) -> str:
     return out
 
 
+def _materialize_nobreak_hyphens(run) -> None:
+    """Convert internal U+2011 sentinels in a run into native OOXML <w:noBreakHyphen/> elements.
+
+    Native <w:noBreakHyphen/> preserves visual non-breaking rendering inside LTR/RTL spans
+    while allowing Word, python-docx, and exported PDFs to preserve literal ASCII '-' for
+    copy/paste and exact-value text search.
+    """
+    r_el = run._r
+    children = list(r_el)
+    for child in children:
+        if child.tag != qn("w:t"):
+            continue
+        text = child.text or ""
+        if _NON_BREAKING_HYPHEN not in text:
+            continue
+        insert_idx = list(r_el).index(child)
+        r_el.remove(child)
+        segments = text.split(_NON_BREAKING_HYPHEN)
+        for seg_idx, segment in enumerate(segments):
+            if seg_idx > 0:
+                r_el.insert(insert_idx, OxmlElement("w:noBreakHyphen"))
+                insert_idx += 1
+            if segment:
+                t_el = OxmlElement("w:t")
+                t_el.set(qn("xml:space"), "preserve")
+                t_el.text = segment
+                r_el.insert(insert_idx, t_el)
+                insert_idx += 1
+
+
 @dataclass(frozen=True, slots=True)
 class StructuralPageBundle:
     """Validated per-page structural translation paired with optional source geometry/crest."""
@@ -518,6 +548,7 @@ def _render_styled_paragraph(
             )
             if pure_ltr_alnum_num_line and added.text and not added.text.startswith(_LRM):
                 added.text = f"{_LRM}{added.text.strip(_LRM)}{_LRM}"
+            _materialize_nobreak_hyphens(added)
 
 
 def _insert_word_field(
@@ -682,6 +713,7 @@ def _render_stationery_header(
                 _append_block_text(p, _prepare_structural_render_text(line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls)
                 for added in p.runs[start_idx:]:
                     _apply_run_typography(added, font_name=font_name, size_pt=7.5, color=RGBColor(0x40, 0x40, 0x40))
+                    _materialize_nobreak_hyphens(added)
 
         center_cell = table.cell(0, 1)
         center_cell.vertical_alignment = WD_ALIGN_VERTICAL.TOP
@@ -696,9 +728,10 @@ def _render_stationery_header(
             p.paragraph_format.line_spacing = 1.05
             if unwrap_internal_placeholders(line).strip():
                 start_idx = len(p.runs)
-                _append_block_text(p, line, lang=lang, strip_bidi_controls=strip_bidi_controls, bold=(idx == 0))
+                _append_block_text(p, _prepare_structural_render_text(line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls, bold=(idx == 0))
                 for added in p.runs[start_idx:]:
                     _apply_run_typography(added, font_name=font_name, size_pt=10.5 if idx == 0 else 9.5)
+                    _materialize_nobreak_hyphens(added)
         if header_spec.sub_line:
             p = center_cell.paragraphs[0] if need_first else center_cell.add_paragraph()
             _set_paragraph_bidi(p, rtl=rtl)
@@ -708,9 +741,10 @@ def _render_stationery_header(
             p.paragraph_format.line_spacing = 1.05
             if unwrap_internal_placeholders(header_spec.sub_line).strip():
                 start_idx = len(p.runs)
-                _append_block_text(p, header_spec.sub_line, lang=lang, strip_bidi_controls=strip_bidi_controls)
+                _append_block_text(p, _prepare_structural_render_text(header_spec.sub_line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls)
                 for added in p.runs[start_idx:]:
                     _apply_run_typography(added, font_name=font_name, size_pt=9.0)
+                    _materialize_nobreak_hyphens(added)
         return
 
     need_first = True
@@ -723,9 +757,10 @@ def _render_stationery_header(
         p.paragraph_format.space_after = Pt(1)
         if unwrap_internal_placeholders(line).strip():
             start_idx = len(p.runs)
-            _append_block_text(p, line, lang=lang, strip_bidi_controls=strip_bidi_controls, bold=(idx == 0))
+            _append_block_text(p, _prepare_structural_render_text(line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls, bold=(idx == 0))
             for added in p.runs[start_idx:]:
                 _apply_run_typography(added, font_name=font_name, size_pt=10.5 if idx == 0 else 9.5)
+                _materialize_nobreak_hyphens(added)
     if header_spec.sub_line:
         p = target_part.paragraphs[0] if need_first else target_part.add_paragraph()
         need_first = False
@@ -735,9 +770,10 @@ def _render_stationery_header(
         p.paragraph_format.space_after = Pt(1)
         if unwrap_internal_placeholders(header_spec.sub_line).strip():
             start_idx = len(p.runs)
-            _append_block_text(p, header_spec.sub_line, lang=lang, strip_bidi_controls=strip_bidi_controls)
+            _append_block_text(p, _prepare_structural_render_text(header_spec.sub_line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls)
             for added in p.runs[start_idx:]:
                 _apply_run_typography(added, font_name=font_name, size_pt=9.0)
+                _materialize_nobreak_hyphens(added)
     for line in header_spec.top_left_stamp_lines:
         p = target_part.paragraphs[0] if need_first else target_part.add_paragraph()
         need_first = False
@@ -750,6 +786,7 @@ def _render_stationery_header(
             _append_block_text(p, _prepare_structural_render_text(line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls)
             for added in p.runs[start_idx:]:
                 _apply_run_typography(added, font_name=font_name, size_pt=8.0, color=RGBColor(0x40, 0x40, 0x40))
+                _materialize_nobreak_hyphens(added)
 
 
 def _render_continuation_panel_header(
@@ -825,6 +862,7 @@ def _render_stationery_footer(
             _append_block_text(p, _prepare_structural_render_text(line, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls)
             for added in p.runs[start_idx:]:
                 _apply_run_typography(added, font_name=font_name, size_pt=8.0, color=RGBColor(0x40, 0x40, 0x40))
+                _materialize_nobreak_hyphens(added)
     if footer_spec.legal_note:
         p = target_part.paragraphs[0] if need_first else target_part.add_paragraph()
         need_first = False
@@ -835,9 +873,10 @@ def _render_stationery_footer(
         p.paragraph_format.line_spacing = 1.0
         if unwrap_internal_placeholders(footer_spec.legal_note).strip():
             start_idx = len(p.runs)
-            _append_block_text(p, footer_spec.legal_note, lang=lang, strip_bidi_controls=strip_bidi_controls)
+            _append_block_text(p, _prepare_structural_render_text(footer_spec.legal_note, rtl=rtl), lang=lang, strip_bidi_controls=strip_bidi_controls)
             for added in p.runs[start_idx:]:
                 _apply_run_typography(added, font_name=font_name, size_pt=7.5, color=RGBColor(0x40, 0x40, 0x40))
+                _materialize_nobreak_hyphens(added)
     counter_tpl = _normalize_footer_counter_template(footer_spec.page_counter_template)
     if counter_tpl and "{page}" in counter_tpl:
         p = target_part.paragraphs[0] if need_first else target_part.add_paragraph()

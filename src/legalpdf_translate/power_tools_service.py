@@ -889,6 +889,7 @@ def save_browser_settings(*, settings_path: Path, values: dict[str, object]) -> 
         "perf_timeout_text_seconds": int(values.get("perf_timeout_text_seconds", 180) or 180),
         "perf_timeout_image_seconds": int(values.get("perf_timeout_image_seconds", 300) or 300),
     }
+    previous_gui = load_gui_settings_from_path(settings_path)
     save_gui_settings_to_path(settings_path, gui_values)
     joblog_values = {
         "metadata_ai_enabled": bool(values.get("metadata_ai_enabled", True)),
@@ -903,7 +904,17 @@ def save_browser_settings(*, settings_path: Path, values: dict[str, object]) -> 
         "ocr_api_key_env_name": gui_values["ocr_api_key_env_name"],
     }
     save_joblog_settings_to_path(settings_path, joblog_values)
-    _clear_word_pdf_export_cache_for_settings(settings_path=settings_path)
+    word_or_gmail_changed = any(
+        previous_gui.get(key) != gui_values.get(key)
+        for key in (
+            "gmail_gog_path",
+            "gmail_account_email",
+            "gmail_intake_bridge_enabled",
+            "gmail_intake_port",
+        )
+    )
+    if word_or_gmail_changed:
+        _clear_word_pdf_export_cache_for_settings(settings_path=settings_path)
     return {
         "status": "ok",
         "normalized_payload": {

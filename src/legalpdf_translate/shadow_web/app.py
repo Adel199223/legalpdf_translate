@@ -20,6 +20,7 @@ from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.concurrency import run_in_threadpool
 
 from legalpdf_translate.browser_arabic_review import ArabicDocxReviewManager, job_requires_arabic_review
 from legalpdf_translate.browser_source_review import BrowserSourceReviewManager
@@ -1687,60 +1688,65 @@ def create_shadow_app(
     async def api_bootstrap(request: Request) -> JSONResponse:
         context = _context(request)
         target = _active_target(request)
-        response = context.services.browser_bootstrap(
-            data_paths=target.data_paths,
-            history_limit=25,
-        )
-        response["normalized_payload"].update(
-            context.services.power_tools_bootstrap(
+        google_photos_redirect = _google_photos_redirect_uri(request)
+
+        def _build_bootstrap_sync() -> dict[str, Any]:
+            response = context.services.browser_bootstrap(
                 data_paths=target.data_paths,
-                runtime_metadata_path=context.server_runtime_paths.runtime_metadata_path,
+                history_limit=25,
             )
-        )
-        translation_bootstrap = context.services.translation_bootstrap(
-            settings_path=target.data_paths.settings_path,
-            job_log_db_path=target.data_paths.job_log_db_path,
-            outputs_dir=target.data_paths.outputs_dir,
-            active_jobs=context.translation_jobs.list_jobs(runtime_mode=target.mode, workspace_id=target.workspace_id, limit=12),
-            history_limit=25,
-        )
-        response["normalized_payload"]["translation"] = translation_bootstrap["normalized_payload"]
-        gmail_bootstrap = context.services.gmail_bootstrap(
-            manager=context.gmail_sessions,
-            runtime_mode=target.mode,
-            workspace_id=target.workspace_id,
-            settings_path=target.data_paths.settings_path,
-            outputs_dir=target.data_paths.outputs_dir,
-            runtime_state_root=target.data_paths.app_data_dir,
-            build_sha=context.build_identity.head_sha,
-            asset_version=context.asset_version,
-        )
-        response["normalized_payload"]["gmail"] = gmail_bootstrap["normalized_payload"]
-        google_photos_bootstrap = context.services.google_photos_status(
-            settings_path=target.data_paths.settings_path,
-            redirect_uri=_google_photos_redirect_uri(request),
-            mode=target.mode,
-            workspace_id=target.workspace_id,
-        )
-        response["normalized_payload"]["google_photos"] = google_photos_bootstrap["normalized_payload"]["google_photos"]
-        extension_payload = response["normalized_payload"].get("extension_lab", {})
-        if isinstance(extension_payload, dict):
-            extension_payload["prepare_reason_catalog"] = extension_prepare_reason_catalog()
-            response["normalized_payload"]["extension_lab"] = extension_payload
-        response["capability_flags"] = _browser_capability_flags(
-            context,
-            target,
-            extension_summary=extension_payload if isinstance(extension_payload, dict) else None,
-        )
-        response["normalized_payload"]["shell"] = {
-            "extension_launch_session_schema_version": _EXTENSION_LAUNCH_SESSION_SCHEMA_VERSION,
-            "extension_source_hash": _extension_background_source_hash(context.repo_root),
-            "runtime_state_root": str(target.data_paths.app_data_dir),
-            "build_identity": runtime_build_identity_payload(context.build_identity),
-            "launch_session": context.services.launch_session_status(target.data_paths.app_data_dir),
-        }
-        response["normalized_payload"]["automation_preflight"] = context.automation_preflight
-        payload = JSONResponse(_merge_response(context, target, response))
+            response["normalized_payload"].update(
+                context.services.power_tools_bootstrap(
+                    data_paths=target.data_paths,
+                    runtime_metadata_path=context.server_runtime_paths.runtime_metadata_path,
+                )
+            )
+            translation_bootstrap = context.services.translation_bootstrap(
+                settings_path=target.data_paths.settings_path,
+                job_log_db_path=target.data_paths.job_log_db_path,
+                outputs_dir=target.data_paths.outputs_dir,
+                active_jobs=context.translation_jobs.list_jobs(runtime_mode=target.mode, workspace_id=target.workspace_id, limit=12),
+                history_limit=25,
+            )
+            response["normalized_payload"]["translation"] = translation_bootstrap["normalized_payload"]
+            gmail_bootstrap = context.services.gmail_bootstrap(
+                manager=context.gmail_sessions,
+                runtime_mode=target.mode,
+                workspace_id=target.workspace_id,
+                settings_path=target.data_paths.settings_path,
+                outputs_dir=target.data_paths.outputs_dir,
+                runtime_state_root=target.data_paths.app_data_dir,
+                build_sha=context.build_identity.head_sha,
+                asset_version=context.asset_version,
+            )
+            response["normalized_payload"]["gmail"] = gmail_bootstrap["normalized_payload"]
+            google_photos_bootstrap = context.services.google_photos_status(
+                settings_path=target.data_paths.settings_path,
+                redirect_uri=google_photos_redirect,
+                mode=target.mode,
+                workspace_id=target.workspace_id,
+            )
+            response["normalized_payload"]["google_photos"] = google_photos_bootstrap["normalized_payload"]["google_photos"]
+            extension_payload = response["normalized_payload"].get("extension_lab", {})
+            if isinstance(extension_payload, dict):
+                extension_payload["prepare_reason_catalog"] = extension_prepare_reason_catalog()
+                response["normalized_payload"]["extension_lab"] = extension_payload
+            response["capability_flags"] = _browser_capability_flags(
+                context,
+                target,
+                extension_summary=extension_payload if isinstance(extension_payload, dict) else None,
+            )
+            response["normalized_payload"]["shell"] = {
+                "extension_launch_session_schema_version": _EXTENSION_LAUNCH_SESSION_SCHEMA_VERSION,
+                "extension_source_hash": _extension_background_source_hash(context.repo_root),
+                "runtime_state_root": str(target.data_paths.app_data_dir),
+                "build_identity": runtime_build_identity_payload(context.build_identity),
+                "launch_session": context.services.launch_session_status(target.data_paths.app_data_dir),
+            }
+            response["normalized_payload"]["automation_preflight"] = context.automation_preflight
+            return _merge_response(context, target, response)
+
+        payload = JSONResponse(await run_in_threadpool(_build_bootstrap_sync))
         payload.headers["Cache-Control"] = "no-store"
         return payload
 

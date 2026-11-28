@@ -447,6 +447,16 @@ def execute_structural_page(
                 page_metadata=page_metadata,
             )
         except StructuralValidationError as exc:
+            if config.keep_intermediates:
+                try:
+                    failed_dir = paths.run_dir / "failed_outputs"
+                    failed_dir.mkdir(parents=True, exist_ok=True)
+                    (failed_dir / f"page_{page_number:04d}_attempt_{attempt}.structural_raw.txt").write_text(
+                        str(result.raw_output or ""),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
             page_metadata["validator_failed"] = True
             page_metadata["retry_reason"] = exc.code
             defect_detail = str(

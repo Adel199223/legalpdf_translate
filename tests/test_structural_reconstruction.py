@@ -1257,11 +1257,16 @@ def test_rtl_token_punctuation_lrm_multi_section_and_empty_body_regressions(tmp_
         for p_el in root.findall(f".//{_qn('p')}"):
             runs = p_el.findall(f".//{_qn('r')}")
             for r_el in runs:
-                txt = "".join(t.text or "" for t in r_el.findall(f".//{_qn('t')}"))
+                txt = "".join(
+                    "-" if ch.tag == _qn("noBreakHyphen") else (ch.text or "")
+                    for ch in r_el
+                    if ch.tag in {_qn("t"), _qn("noBreakHyphen")}
+                )
                 rpr = r_el.find(_qn("rPr"))
                 rtl_el = rpr.find(_qn("rtl")) if rpr is not None else None
                 rtl_val = rtl_el.attrib.get(_qn("val")) if rtl_el is not None else None
-                if "7800\u2011597 Beja" in txt:
+                if "7800-597 Beja" in txt:
+                    assert r_el.find(_qn("noBreakHyphen")) is not None
                     assert "\u200e" in txt
                     postal_lrm_ok = True
                 if txt.lstrip().startswith("،"):
@@ -1391,9 +1396,17 @@ def test_structural_audit_fixes_dirty_fields_hyphens_waw_placeholder_and_seams(t
         ftr1 = z.read("word/footer1.xml").decode("utf-8")
         assert 'w:dirty="true"' not in ftr1
         doc_xml = z.read("word/document.xml").decode("utf-8")
-        assert "1000\u2011001 Lisboa" in doc_xml
-        assert "02\u201103\u20111985" in doc_xml
-        assert "82\u2011A" in doc_xml
+        assert "\u2011" not in doc_xml
+        assert "w:noBreakHyphen" in doc_xml
+        from docx import Document as _DocxDoc
+        docx_loaded = _DocxDoc(out)
+        docx_plain = "\n".join(
+            [p.text for p in docx_loaded.paragraphs]
+            + [p.text for tbl in docx_loaded.tables for row in tbl.rows for cell in row.cells for p in cell.paragraphs]
+        )
+        assert "1000-001 Lisboa" in docx_plain
+        assert "02-03-1985" in docx_plain
+        assert "82-A" in docx_plain
         root = ET.fromstring(doc_xml)
         body_texts = [
             "".join(t.text or "" for t in p.findall(f".//{_qn('t')}")).replace("\u200e", "")
@@ -1431,10 +1444,17 @@ def test_structural_audit_fixes_dirty_fields_hyphens_waw_placeholder_and_seams(t
 def test_phase7_completeness_validators_and_summary_signals() -> None:
     import json
     from legalpdf_translate.gemini_structural_runner import summarize_structural_run
-    from legalpdf_translate.gemini_structural_schema import StructuralValidationError, parse_and_validate_structural_page
+    from legalpdf_translate.gemini_structural_schema import (
+        StructuralValidationError,
+        build_structural_retry_prompt,
+        parse_and_validate_structural_page,
+    )
 
-    # 1. Coverage floor (0.55) catches partial drop when compact source >= 300 chars
-    long_src = " ".join(["Processo penal comum com acusação integral e diligências instrutórias."] * 10)
+    # 1. Coverage floor (0.55) catches partial drop when compact source >= 300 chars and includes actionable diagnostic details
+    long_src = (
+        " ".join(["Processo penal comum com acusação integral e diligências instrutórias."] * 10)
+        + " Nos termos do art. 277.º do CPP e prescrição em 27/11/2030."
+    )
     short_raw = json.dumps(
         {
             "page_archetype": "despacho",
@@ -1446,6 +1466,18 @@ def test_phase7_completeness_validators_and_summary_signals() -> None:
     with pytest.raises(StructuralValidationError) as cov_exc:
         parse_and_validate_structural_page(short_raw, lang=TargetLang.AR, source_text=long_src)
     assert cov_exc.value.code == "incomplete_source_coverage"
+    reason_text = str(cov_exc.value.details.get("reason") or "")
+    assert "output_chars=" in reason_text and "min_required=" in reason_text
+    assert "missing_articles=277" in reason_text
+    assert "missing_ids=27/11/2030" in reason_text
+    retry_prompt = build_structural_retry_prompt(
+        original_prompt="ORIG",
+        defect_code=cov_exc.value.code,
+        defect_reason=reason_text,
+        lang=TargetLang.AR,
+    )
+    assert "missing_articles=277" in retry_prompt
+    assert "'***'" in retry_prompt and "divider" in retry_prompt
 
     # 2. Missing legal article triggers incomplete_source_identifiers
     art_raw = json.dumps(

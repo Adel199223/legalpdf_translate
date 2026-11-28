@@ -13,6 +13,7 @@ import shutil
 from shutil import which
 import subprocess
 from tempfile import mkdtemp
+import threading
 import time
 
 from docx import Document
@@ -25,6 +26,17 @@ _WORD_HELPER_OWNER = "app_owned"
 WORD_PDF_STARTUP_TIMEOUT_SECONDS = 45.0
 _WORD_READINESS_CACHE_TTL_SECONDS = 60.0
 _WORD_READINESS_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
+_WORD_READINESS_SCOPE_LOCKS_GUARD = threading.Lock()
+_WORD_READINESS_SCOPE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _word_readiness_scope_lock(scope: str) -> threading.Lock:
+    with _WORD_READINESS_SCOPE_LOCKS_GUARD:
+        lock = _WORD_READINESS_SCOPE_LOCKS.get(scope)
+        if lock is None:
+            lock = threading.Lock()
+            _WORD_READINESS_SCOPE_LOCKS[scope] = lock
+        return lock
 
 
 @dataclass(frozen=True, slots=True)
@@ -905,46 +917,54 @@ def assess_word_pdf_export_readiness(
         payload["used_cache"] = True
         return payload
 
-    launch_preflight = probe_word_pdf_export_support(timeout_seconds=float(launch_timeout_seconds))
-    if launch_preflight.ok:
-        export_canary = run_word_pdf_export_canary(
-            timeout_seconds=float(export_timeout_seconds),
-            temp_root=temp_root,
-        )
-    else:
-        export_canary = WordAutomationResult(
-            ok=False,
-            action="pdf_export_canary",
-            message="Word export canary was skipped because launch preflight failed.",
-            failure_code=launch_preflight.failure_code or "launch_preflight_failed",
-            details=launch_preflight.details,
-            elapsed_ms=launch_preflight.elapsed_ms,
-            failure_phase=launch_preflight.failure_phase,
-            helper_pid=launch_preflight.helper_pid,
-            cleanup_attempted=launch_preflight.cleanup_attempted,
-            cleanup_succeeded=launch_preflight.cleanup_succeeded,
-            cleanup_details=launch_preflight.cleanup_details,
-        )
+    with _word_readiness_scope_lock(scope):
+        now = time.time()
+        cached_entry = _WORD_READINESS_CACHE.get(scope)
+        if not force_refresh and cached_entry and (now - cached_entry[0]) < float(cache_ttl_seconds):
+            payload = dict(cached_entry[1])
+            payload["used_cache"] = True
+            return payload
 
-    finalization_ready = bool(launch_preflight.ok and export_canary.ok)
-    effective = export_canary if launch_preflight.ok else launch_preflight
-    payload = {
-        "ok": finalization_ready,
-        "finalization_ready": finalization_ready,
-        "failure_code": str(effective.failure_code or "").strip(),
-        "message": str(effective.message or "").strip(),
-        "details": str(effective.details or "").strip(),
-        "elapsed_ms": int(effective.elapsed_ms),
-        "failure_phase": str(effective.failure_phase or "").strip(),
-        "launch_preflight": serialize_word_automation_result(launch_preflight),
-        "export_canary": serialize_word_automation_result(export_canary),
-        "preflight": serialize_word_automation_result(launch_preflight),
-        "last_checked_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
-        "cache_ttl_seconds": int(max(1.0, float(cache_ttl_seconds))),
-        "used_cache": False,
-    }
-    _WORD_READINESS_CACHE[scope] = (now, dict(payload))
-    return payload
+        launch_preflight = probe_word_pdf_export_support(timeout_seconds=float(launch_timeout_seconds))
+        if launch_preflight.ok:
+            export_canary = run_word_pdf_export_canary(
+                timeout_seconds=float(export_timeout_seconds),
+                temp_root=temp_root,
+            )
+        else:
+            export_canary = WordAutomationResult(
+                ok=False,
+                action="pdf_export_canary",
+                message="Word export canary was skipped because launch preflight failed.",
+                failure_code=launch_preflight.failure_code or "launch_preflight_failed",
+                details=launch_preflight.details,
+                elapsed_ms=launch_preflight.elapsed_ms,
+                failure_phase=launch_preflight.failure_phase,
+                helper_pid=launch_preflight.helper_pid,
+                cleanup_attempted=launch_preflight.cleanup_attempted,
+                cleanup_succeeded=launch_preflight.cleanup_succeeded,
+                cleanup_details=launch_preflight.cleanup_details,
+            )
+
+        finalization_ready = bool(launch_preflight.ok and export_canary.ok)
+        effective = export_canary if launch_preflight.ok else launch_preflight
+        payload = {
+            "ok": finalization_ready,
+            "finalization_ready": finalization_ready,
+            "failure_code": str(effective.failure_code or "").strip(),
+            "message": str(effective.message or "").strip(),
+            "details": str(effective.details or "").strip(),
+            "elapsed_ms": int(effective.elapsed_ms),
+            "failure_phase": str(effective.failure_phase or "").strip(),
+            "launch_preflight": serialize_word_automation_result(launch_preflight),
+            "export_canary": serialize_word_automation_result(export_canary),
+            "preflight": serialize_word_automation_result(launch_preflight),
+            "last_checked_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
+            "cache_ttl_seconds": int(max(1.0, float(cache_ttl_seconds))),
+            "used_cache": False,
+        }
+        _WORD_READINESS_CACHE[scope] = (time.time(), dict(payload))
+        return payload
 
 
 def clear_word_pdf_export_readiness_cache(*, scope_prefix: object | None = None) -> int:

@@ -485,9 +485,17 @@ def build_structural_retry_prompt(
         )
         if tokens:
             hints.append("Required tokens to preserve: " + " | ".join(f"[[{t}]]" for t in tokens[:60]))
-    elif defect_code in {"incomplete_source_coverage", "incomplete_source_identifiers", "empty_structural_body"}:
+    elif defect_code in {
+        "incomplete_source_coverage",
+        "incomplete_source_identifiers",
+        "incomplete_visual_page_coverage",
+        "empty_structural_body",
+    }:
         hints.append(
-            "CRITICAL COMPLETENESS RULE: Include ALL body paragraphs, numbered items, table rows, headings, sections after '*' dividers, closing signature blocks, addresses, and numeric/case identifiers from the page."
+            "CRITICAL COMPLETENESS RULE: Include ALL body paragraphs, numbered items, table rows, headings, "
+            "EVERY section before and after every '*' / '***' / '* * *' divider (including notification orders, "
+            "circular/prescription notices, and closing signature blocks), addresses, and all missing legal "
+            "articles/identifiers listed above."
         )
     return "\n".join(hints)
 
@@ -747,11 +755,36 @@ def parse_and_validate_structural_page(
     src_compact = "".join(source_text.split())
     out_compact = "".join(unwrapped_flat.split())
     min_ratio = 0.55 if len(src_compact) >= 300 else 0.18
-    if len(src_compact) >= 120 and len(out_compact) < max(30, int(min_ratio * len(src_compact))):
+    min_chars = max(30, int(min_ratio * len(src_compact)))
+    if len(src_compact) >= 120 and len(out_compact) < min_chars:
+        missing_exact = find_missing_exact_identifiers(source_text, unwrapped_flat)
+        missing_articles = find_missing_legal_articles(source_text, unwrapped_flat)
+        reason_parts = [
+            f"output_chars={len(out_compact)} < min_required={min_chars} (source_chars={len(src_compact)})"
+        ]
+        if missing_articles:
+            reason_parts.append("missing_articles=" + ",".join(missing_articles[:12]))
+        if missing_exact:
+            missing_vals: list[str] = []
+            for vals in missing_exact.values():
+                for val in vals:
+                    if val not in missing_vals:
+                        missing_vals.append(val)
+                    if len(missing_vals) >= 8:
+                        break
+                if len(missing_vals) >= 8:
+                    break
+            if missing_vals:
+                reason_parts.append("missing_ids=" + ",".join(missing_vals))
         raise StructuralValidationError(
             "incomplete_source_coverage",
             retry_kind="completeness",
-            details={"source_chars": len(src_compact), "output_chars": len(out_compact)},
+            details={
+                "source_chars": len(src_compact),
+                "output_chars": len(out_compact),
+                "min_required_chars": min_chars,
+                "reason": "; ".join(reason_parts),
+            },
         )
 
     body_compact_len = len("".join(body_only.split()))

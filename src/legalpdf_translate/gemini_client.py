@@ -726,7 +726,9 @@ class GeminiInteractionsClient:
         self._pre_call_jitter_seconds = max(0.0, pre_call_jitter_seconds)
         self._request_timeout_seconds = max(5.0, request_timeout_seconds)
         self._logger = logger
-        self._dispatch_accounting = MemoryDispatchAccounting()
+        from .accounting_policy import default_helper_memory_accounting
+
+        self._dispatch_accounting = default_helper_memory_accounting("gemini")
 
     @property
     def model(self) -> str:

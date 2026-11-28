@@ -359,3 +359,160 @@ def test_response_billing_evidence_still_requires_id_for_openai_and_non_interact
         policy=POLICY,
     )
     assert oa_res["status"] == "missing_response_identity"
+
+
+def test_stateless_gemini_helper_accounting_and_incomplete_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    from legalpdf_translate import lemma_normalizer, metadata_autofill, ocr_engine
+    from legalpdf_translate.lemma_normalizer import LemmaCache
+    from legalpdf_translate.metadata_autofill import MetadataAutofillConfig
+
+    fake_ocr_resp = _make_fake_interaction(
+        response_id="ocr-resp-1",
+        model="gemini-4-neon",
+        text="Extracted source line",
+        input_tokens=1000,
+        output_tokens=200,
+        thought_tokens=50,
+        cached_tokens=0,
+        service_tier="default",
+    )
+    ocr = ocr_engine.GeminiApiOcrEngine(api_key="gem-key", model="gemini-4-neon")
+    ocr._sdk_client = SimpleNamespace(
+        base_url="https://generativelanguage.googleapis.com",
+        interactions=SimpleNamespace(create=lambda **_kw: fake_ocr_resp),
+    )
+    ocr_res = ocr.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert ocr_res.chars > 0
+    ocr_sum = ocr._dispatch_accounting.summary()
+    assert ocr_sum["coverage_status"] == "complete"
+    assert ocr_sum["billing_identity_incomplete_count"] == 0
+    assert ocr_sum["unknown_cost_count"] == 0
+    assert ocr_sum["cost_usd"] is not None and ocr_sum["cost_usd"] > 0.0
+
+    # Custom/proxy endpoint cannot claim standard billing scope -> cost stays unknown (never 0.0)
+    custom_ocr = ocr_engine.GeminiApiOcrEngine(
+        api_key="gem-key",
+        model="gemini-4-neon",
+        base_url="https://proxy.example.invalid/v1beta",
+    )
+    monkeypatch.setattr(
+        ocr_engine,
+        "_gemini_post_json",
+        lambda **_kw: {
+            "responseId": "rest-1",
+            "modelVersion": "gemini-4-neon",
+            "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 100, "totalTokenCount": 600},
+            "candidates": [{"content": {"parts": [{"text": "Rest line"}]}}],
+        },
+    )
+    custom_res = custom_ocr.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert custom_res.chars > 0
+    custom_sum = custom_ocr._dispatch_accounting.summary()
+    assert custom_sum["coverage_status"] == "incomplete"
+    assert custom_sum["unknown_cost_count"] == 1
+    assert custom_sum["cost_usd"] is None
+
+    # Glossary/lemma helper binds glossary_lemma purpose with complete accounting
+    fake_client = gemini_client.GeminiInteractionsClient(
+        api_key="gem-key",
+        model="gemini-4-neon",
+        sdk_client=SimpleNamespace(
+            base_url="https://generativelanguage.googleapis.com",
+            interactions=SimpleNamespace(
+                create=lambda **_kw: _make_fake_interaction(
+                    response_id="lem-1",
+                    model="gemini-4-neon",
+                    text="arguido\ninquérito",
+                    input_tokens=400,
+                    output_tokens=100,
+                    thought_tokens=20,
+                    cached_tokens=0,
+                    service_tier="default",
+                )
+            ),
+        ),
+    )
+    lem = lemma_normalizer.batch_normalize_lemmas(
+        ["arguida", "inquéritos"],
+        client=fake_client,
+        cache=LemmaCache(),
+    )
+    assert lem.failures == 0
+    lem_sum = fake_client._dispatch_accounting.summary()
+    assert lem_sum["coverage_status"] == "complete"
+    assert lem_sum["unknown_cost_count"] == 0
+    assert "glossary_lemma" in lem_sum["by_purpose"]
+    assert lem_sum["cost_usd"] is not None and lem_sum["cost_usd"] > 0.0
+
+    # Metadata autofill helper preserves clean null and records complete accounting when client is used
+    monkeypatch.setattr(metadata_autofill, "resolve_ocr_api_key", lambda _cfg: "gem-key")
+    created_clients: list[gemini_client.GeminiInteractionsClient] = []
+
+    class _FakeMetaClient(gemini_client.GeminiInteractionsClient):
+        def __init__(self, **kwargs):
+            super().__init__(
+                sdk_client=SimpleNamespace(
+                    base_url="https://generativelanguage.googleapis.com",
+                    interactions=SimpleNamespace(
+                        create=lambda **_kw: _make_fake_interaction(
+                            response_id="meta-1",
+                            model="gemini-4-neon",
+                            text='{"case_number": null, "case_entity": "Tribunal de Lisboa"}',
+                            input_tokens=600,
+                            output_tokens=50,
+                            thought_tokens=0,
+                            cached_tokens=0,
+                            service_tier="default",
+                        )
+                    ),
+                ),
+                **kwargs,
+            )
+            created_clients.append(self)
+
+    from legalpdf_translate.types import OcrApiProvider
+    monkeypatch.setattr(metadata_autofill, "GeminiInteractionsClient", _FakeMetaClient)
+    extracted = metadata_autofill._ai_extract_json(
+        "extract",
+        config=MetadataAutofillConfig(ocr_api_provider=OcrApiProvider.GEMINI),
+    )
+    assert extracted == {"case_number": "", "case_entity": "Tribunal de Lisboa"}
+    assert len(created_clients) == 1
+    meta_sum = created_clients[0]._dispatch_accounting.summary()
+    assert meta_sum["coverage_status"] == "complete"
+    assert "metadata_autofill" in meta_sum["by_purpose"]
+    assert meta_sum["cost_usd"] is not None and meta_sum["cost_usd"] > 0.0
+
+
+def test_gemini_ocr_recitation_block_reports_cleanly_without_blind_retry() -> None:
+    from legalpdf_translate import ocr_engine
+    from legalpdf_translate.workflow import _ocr_failure_category
+
+    calls = {"count": 0}
+
+    class _RecitationError(RuntimeError):
+        status_code = 400
+        body = {
+            "error": {
+                "message": "Request blocked due to copyright/recitation content.",
+                "code": "recitation",
+            }
+        }
+
+    def _raise_recitation(**_kwargs):
+        calls["count"] += 1
+        raise _RecitationError("Error code: 400 - recitation")
+
+    engine = ocr_engine.GeminiApiOcrEngine(api_key="gem-key", model="gemini-4-neon")
+    engine._sdk_client = SimpleNamespace(
+        base_url="https://generativelanguage.googleapis.com",
+        interactions=SimpleNamespace(create=_raise_recitation),
+    )
+    res = engine.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert calls["count"] == 1
+    assert res.chars == 0
+    assert res.text == ""
+    assert res.failed_reason is not None and "recitation" in res.failed_reason.lower()
+    assert res.attempts and res.attempts[0]["status"] == "blocked_recitation"
+    assert res.attempts[0]["reason"] == "provider_recitation_blocked"
+    assert _ocr_failure_category(res.failed_reason) == "provider_recitation_blocked"
