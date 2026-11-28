@@ -1766,13 +1766,12 @@ def inspect_edge_native_host(
     current_runtime = _absolute_path_noresolve(runtime_path or Path(sys.executable))
     current_runtime_python = str(current_runtime) if current_runtime else ""
 
-    can_cache = (
-        not force_refresh
-        and read_registry_value is _ORIG_READ_REGISTRY_VALUE
+    cacheable_runtime = (
+        read_registry_value is _ORIG_READ_REGISTRY_VALUE
         and _run_edge_native_host_self_test is _ORIG_RUN_EDGE_NATIVE_HOST_SELF_TEST
         and _host_executable_supports_self_test is _ORIG_SUPPORTS_SELF_TEST
     )
-    if can_cache:
+    if cacheable_runtime:
         prefix = _native_host_cache_key_prefix(
             manifest_dir=manifest_dir,
             registered_manifest_path=registered_manifest_path,
@@ -1784,17 +1783,7 @@ def inspect_edge_native_host(
         richer_key = (*prefix, True)
         now = time.monotonic()
         with _NATIVE_HOST_CACHE_LOCK:
-            richer = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(richer_key)
-            if richer is not None and (now - richer[0]) < richer[1]:
-                return dict(richer[2])
-            if not run_self_test:
-                cached = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(cache_key)
-                if cached is not None and (now - cached[0]) < cached[1]:
-                    return dict(cached[2])
-            key_lock = _NATIVE_HOST_KEY_LOCKS.setdefault(cache_key, threading.Lock())
-        with key_lock:
-            now = time.monotonic()
-            with _NATIVE_HOST_CACHE_LOCK:
+            if not force_refresh:
                 richer = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(richer_key)
                 if richer is not None and (now - richer[0]) < richer[1]:
                     return dict(richer[2])
@@ -1802,6 +1791,18 @@ def inspect_edge_native_host(
                     cached = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(cache_key)
                     if cached is not None and (now - cached[0]) < cached[1]:
                         return dict(cached[2])
+            key_lock = _NATIVE_HOST_KEY_LOCKS.setdefault(cache_key, threading.Lock())
+        with key_lock:
+            now = time.monotonic()
+            with _NATIVE_HOST_CACHE_LOCK:
+                if not force_refresh:
+                    richer = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(richer_key)
+                    if richer is not None and (now - richer[0]) < richer[1]:
+                        return dict(richer[2])
+                    if not run_self_test:
+                        cached = _NATIVE_HOST_DIAGNOSTICS_CACHE.get(cache_key)
+                        if cached is not None and (now - cached[0]) < cached[1]:
+                            return dict(cached[2])
             result = _inspect_edge_native_host_uncached(
                 manifest_dir=manifest_dir,
                 expected_manifest_path=expected_manifest_path,
@@ -1821,6 +1822,8 @@ def inspect_edge_native_host(
                 else _NATIVE_HOST_FAILED_CACHE_TTL_SECONDS
             )
             with _NATIVE_HOST_CACHE_LOCK:
+                if force_refresh and not run_self_test:
+                    _NATIVE_HOST_DIAGNOSTICS_CACHE.pop(richer_key, None)
                 _NATIVE_HOST_DIAGNOSTICS_CACHE[cache_key] = (time.monotonic(), ttl, dict(result))
             return result
 

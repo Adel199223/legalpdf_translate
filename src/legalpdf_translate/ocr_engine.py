@@ -45,7 +45,7 @@ from .openai_client import (
     _validate_dispatch_input_bound,
 )
 from .types import OcrApiProvider, OcrEnginePolicy, RunConfig, TargetLang
-from .usage_accounting import MemoryDispatchAccounting
+from .usage_accounting import DispatchAccountingError, MemoryDispatchAccounting
 
 _PROVIDER_TEST_ACCOUNTING = MemoryDispatchAccounting()
 
@@ -103,6 +103,7 @@ class OcrResult:
     structure_metadata: dict[str, Any] | None = None
     local_evidence: LocalOcrEvidence | None = field(default=None, repr=False)
     text_transport_evidence: dict[str, Any] | None = field(default=None, repr=False)
+    fatal_stop: bool = False
 
 
 class OCREngine(Protocol):
@@ -825,7 +826,13 @@ class ApiOcrEngine:
             )
             text = _extract_output_text(response)
         except Exception as exc:  # noqa: BLE001
-            return OcrResult(text="", engine="api", failed_reason=f"api OCR request failed: {exc}", chars=0)
+            return OcrResult(
+                text="",
+                engine="api",
+                failed_reason=f"api OCR request failed: {exc}",
+                chars=0,
+                fatal_stop=_is_ocr_non_retryable_stop_error(exc),
+            )
 
         if not text:
             return OcrResult(text="", engine="api", failed_reason="api OCR returned empty output", chars=0)
@@ -929,6 +936,37 @@ def _trusted_gemini_rest_billing_scope(base_url: str | None, limits: dict[str, A
     origin = f"{parsed.scheme}://{parsed.netloc}".lower() if parsed.scheme and parsed.netloc else root.lower()
     allowed_norm = {str(item).strip().rstrip("/").lower() for item in allowed}
     return scope if (root.lower() in allowed_norm or origin in allowed_norm) else None
+
+
+def _is_ocr_non_retryable_stop_error(exc: Exception) -> bool:
+    """Return True when an OCR error is a hard auth/config/budget stop that must not fall back."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        status_code = getattr(cur, "status_code", None)
+        if (
+            isinstance(cur, (ValueError, DispatchAccountingError))
+            or type(cur).__name__
+            in {
+                "BudgetExceededError",
+                "BudgetError",
+                "AcceptanceBudgetError",
+                "DispatchAccountingError",
+                "AuthenticationError",
+                "PermissionDeniedError",
+            }
+            or is_gemini_auth_failure(
+                exception_class=type(cur).__name__,
+                status_code=status_code if isinstance(status_code, int) else None,
+                message=str(cur),
+            )
+            or "invalid_api_key" in str(cur).lower()
+            or "unauthorized" in str(cur).lower()
+        ):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def _is_gemini_recitation_error(exc: Exception) -> bool:
@@ -1115,16 +1153,7 @@ class GeminiApiOcrEngine:
                 text = _gemini_extract_output_text(parsed)
             except Exception as exc:  # noqa: BLE001
                 recitation_blocked = _is_gemini_recitation_error(exc)
-                status_code = getattr(exc, "status_code", None)
-                fatal_stop = (
-                    isinstance(exc, ValueError)
-                    or type(exc).__name__ == "BudgetExceededError"
-                    or is_gemini_auth_failure(
-                        exception_class=type(exc).__name__,
-                        status_code=status_code if isinstance(status_code, int) else None,
-                        message=str(exc),
-                    )
-                )
+                fatal_stop = _is_ocr_non_retryable_stop_error(exc)
                 return (
                     OcrResult(
                         text="",
@@ -1150,6 +1179,7 @@ class GeminiApiOcrEngine:
                                 "score": 0.0,
                             }
                         ],
+                        fatal_stop=fatal_stop,
                     ),
                     fatal_stop,
                 )
@@ -1173,16 +1203,7 @@ class GeminiApiOcrEngine:
                 text = _extract_gemini_output_text(response)
             except Exception as exc:  # noqa: BLE001
                 recitation_blocked = _is_gemini_recitation_error(exc)
-                status_code = getattr(exc, "status_code", None)
-                fatal_stop = (
-                    isinstance(exc, ValueError)
-                    or type(exc).__name__ == "BudgetExceededError"
-                    or is_gemini_auth_failure(
-                        exception_class=type(exc).__name__,
-                        status_code=status_code if isinstance(status_code, int) else None,
-                        message=str(exc),
-                    )
-                )
+                fatal_stop = _is_ocr_non_retryable_stop_error(exc)
                 return (
                     OcrResult(
                         text="",
@@ -1208,6 +1229,7 @@ class GeminiApiOcrEngine:
                                 "score": 0.0,
                             }
                         ],
+                        fatal_stop=fatal_stop,
                     ),
                     fatal_stop,
                 )
@@ -1326,6 +1348,7 @@ class GeminiApiOcrEngine:
 
         attempts: list[dict[str, Any]] = []
         failure_reasons: list[str] = []
+        stopped_fatally = False
         for idx, model_name in enumerate(candidate_models):
             result, fatal_stop = self._ocr_single_model(
                 model=model_name,
@@ -1347,6 +1370,7 @@ class GeminiApiOcrEngine:
             if result.failed_reason:
                 failure_reasons.append(f"[{model_name}] {result.failed_reason}" if len(candidate_models) > 1 else result.failed_reason)
             if fatal_stop:
+                stopped_fatally = True
                 break
 
         return OcrResult(
@@ -1356,6 +1380,7 @@ class GeminiApiOcrEngine:
             chars=0,
             selected_pass="gemini_single_pass",
             attempts=attempts or None,
+            fatal_stop=stopped_fatally,
         )
 
 
@@ -1396,6 +1421,7 @@ class LocalThenApiEngine:
         if local_result.failed_reason:
             failure_reasons.append(local_result.failed_reason)
 
+        api_fatal_stop = False
         if self.api_engine is not None:
             api_result = invoke_ocr_image(
                 self.api_engine,
@@ -1409,6 +1435,7 @@ class LocalThenApiEngine:
                 if attempts:
                     api_result.attempts = attempts
                 return api_result
+            api_fatal_stop = bool(getattr(api_result, "fatal_stop", False))
             if api_result.failed_reason:
                 failure_reasons.append(api_result.failed_reason)
         elif self.local_fallback_engine is None:
@@ -1420,7 +1447,7 @@ class LocalThenApiEngine:
                 attempts=attempts or None,
             )
 
-        if self.local_fallback_engine is not None:
+        if self.local_fallback_engine is not None and not api_fatal_stop:
             fallback_local_result = invoke_ocr_image(
                 self.local_fallback_engine,
                 image_bytes,
@@ -1441,6 +1468,7 @@ class LocalThenApiEngine:
             failed_reason="; ".join(failure_reasons) if failure_reasons else "OCR failed",
             chars=0,
             attempts=attempts or None,
+            fatal_stop=api_fatal_stop,
         )
 
 

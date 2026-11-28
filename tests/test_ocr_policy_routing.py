@@ -382,3 +382,150 @@ def test_local_windows_ocr_engine_and_fallback_when_api_blocked(monkeypatch: pyt
     assert fallback_res.engine == "local"
     assert fallback_res.chars > 0
     assert [a["status"] for a in (fallback_res.attempts or [])] == ["blocked_recitation", "ok"]
+
+
+def test_gemini_ocr_fallback_matrix_recitation_ordinary_auth_and_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from legalpdf_translate import ordinary_windows_ocr_worker
+    from legalpdf_translate.budget_reservations import BudgetError
+    from legalpdf_translate.usage_accounting import DispatchAccountingError
+
+    monkeypatch.setattr(ocr_engine, "get_ocr_key", lambda: None)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(ocr_engine, "windows_local_ocr_available", lambda: True)
+    monkeypatch.setattr(
+        ordinary_windows_ocr_worker,
+        "recognize_png",
+        lambda _png, *, language="pt-PT": ({"text": "Tribunal Judicial da Comarca de Beja", "words": []},),
+    )
+
+    class _LocalMissing:
+        def ocr_image(self, image_bytes: bytes, lang_hint: str | None = None, **_kwargs) -> OcrResult:
+            _ = image_bytes, lang_hint
+            return OcrResult(text="", engine="local", failed_reason="tesseract missing", chars=0)
+
+    class _RecitationError(RuntimeError):
+        status_code = 400
+        body = {"error": {"message": "Request blocked due to recitation.", "code": "recitation"}}
+
+    class _AuthError(RuntimeError):
+        status_code = 401
+        body = {"error": {"message": "API_KEY_INVALID", "status": "UNAUTHENTICATED"}}
+
+    # 1. Recitation rejection on primary falls back within Gemini only (3.5 -> 3.8), then Windows OCR if all fail
+    seen_models: list[str] = []
+
+    def _recitation_then_success(**kwargs: object):
+        model = str(kwargs.get("model") or "")
+        seen_models.append(model)
+        if model == "gemini-3.5-flash-lite":
+            raise _RecitationError("Error code: 400 - recitation")
+        return SimpleNamespace(
+            id="int-2",
+            model=model,
+            status="completed",
+            output_text="Texto extraído por fallback Gemini",
+            usage=None,
+        )
+
+    config = OcrEngineConfig(
+        policy=OcrEnginePolicy.LOCAL_THEN_API,
+        api_provider=OcrApiProvider.GEMINI,
+        api_model="gemini-3.5-flash-lite",
+        api_key_env_name="GEMINI_API_KEY",
+    )
+    routed = build_ocr_engine(config)
+    assert isinstance(routed, LocalThenApiEngine)
+    assert isinstance(routed.api_engine, GeminiApiOcrEngine)
+    routed.local_engine = _LocalMissing()  # type: ignore[assignment]
+    routed.api_engine._sdk_client = SimpleNamespace(
+        base_url="https://generativelanguage.googleapis.com",
+        interactions=SimpleNamespace(create=_recitation_then_success),
+    )
+    rec_res = routed.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert rec_res.engine == "api"
+    assert rec_res.selected_pass == "gemini_fallback:gemini-3.8-flash"
+    assert seen_models == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+
+    # 2. Ordinary extraction error retries Gemini fallback, then local Windows OCR if all Gemini models fail
+    ordinary_models: list[str] = []
+
+    def _ordinary_fail(**kwargs: object):
+        ordinary_models.append(str(kwargs.get("model") or ""))
+        raise RuntimeError("gemini temporary 500 error")
+
+    routed.api_engine._sdk_client = SimpleNamespace(
+        base_url="https://generativelanguage.googleapis.com",
+        interactions=SimpleNamespace(create=_ordinary_fail),
+    )
+    ord_res = routed.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert ordinary_models == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    assert ord_res.engine == "local"
+    assert ord_res.selected_pass == "windows_ocr_pt_pt"
+    assert ord_res.chars > 0
+
+    # 3. Authentication failure stops immediately: no Gemini fallback model and no local fallback
+    auth_models: list[str] = []
+
+    def _auth_fail(**kwargs: object):
+        auth_models.append(str(kwargs.get("model") or ""))
+        raise _AuthError("API key not valid")
+
+    routed.api_engine._sdk_client = SimpleNamespace(
+        base_url="https://generativelanguage.googleapis.com",
+        interactions=SimpleNamespace(create=_auth_fail),
+    )
+    auth_res = routed.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert auth_models == ["gemini-3.5-flash-lite"]
+    assert auth_res.chars == 0
+    assert auth_res.fatal_stop is True
+
+    # 4. Hard budget / DispatchAccountingError stops immediately: no fallback models and no local fallback
+    budget_models: list[str] = []
+
+    def _budget_fail(**kwargs: object):
+        budget_models.append(str(kwargs.get("model") or ""))
+        try:
+            raise BudgetError("hard cap exceeded")
+        except BudgetError as inner:
+            raise DispatchAccountingError("Hard-budget reservation failed.") from inner
+
+    routed.api_engine._sdk_client = SimpleNamespace(
+        base_url="https://generativelanguage.googleapis.com",
+        interactions=SimpleNamespace(create=_budget_fail),
+    )
+    budget_res = routed.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert budget_models == ["gemini-3.5-flash-lite"]
+    assert budget_res.chars == 0
+    assert budget_res.fatal_stop is True
+
+
+def test_openai_ocr_fatal_stop_on_budget_and_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    from legalpdf_translate import ordinary_windows_ocr_worker
+    from legalpdf_translate.usage_accounting import DispatchAccountingError
+
+    monkeypatch.setattr(ocr_engine, "windows_local_ocr_available", lambda: True)
+    monkeypatch.setattr(
+        ordinary_windows_ocr_worker,
+        "recognize_png",
+        lambda _png, *, language="pt-PT": ({"text": "Should not fall back", "words": []},),
+    )
+
+    class _LocalMissing:
+        def ocr_image(self, image_bytes: bytes, lang_hint: str | None = None, **_kwargs) -> OcrResult:
+            _ = image_bytes, lang_hint
+            return OcrResult(text="", engine="local", failed_reason="tesseract missing", chars=0)
+
+    def _budget_openai(**_kwargs):
+        raise DispatchAccountingError("Hard-budget reservation failed.")
+
+    monkeypatch.setattr(ocr_engine, "_accounted_openai_create", _budget_openai)
+    api = ApiOcrEngine(api_key="test-key", model="gpt-4o-mini")
+    routed = LocalThenApiEngine(
+        local_engine=_LocalMissing(),  # type: ignore[arg-type]
+        api_engine=api,
+        local_fallback_engine=ocr_engine.LocalWindowsOcrEngine(),
+    )
+    res = routed.ocr_image(b"\x89PNG\r\n\x1a\nfakepng", lang_hint="PT")
+    assert res.chars == 0
+    assert res.fatal_stop is True
+    assert res.engine == "api"
