@@ -798,11 +798,20 @@ def test_word_pdf_readiness_peek_and_checking_payload(monkeypatch) -> None:
     word_automation.clear_word_pdf_export_readiness_cache()
     assert word_automation.peek_word_pdf_export_readiness_cache(cache_scope=scope) is None
 
+    monkeypatch.setattr(word_automation, "_is_windows_host", lambda: True)
+    monkeypatch.setattr(word_automation, "_resolve_powershell_path", lambda: Path("powershell.exe"))
+    monkeypatch.setattr(word_automation, "_resolve_winword_path", lambda: Path("WINWORD.EXE"))
+
     checking = word_automation.checking_word_pdf_export_readiness_payload()
     assert checking["status"] == "checking"
     assert checking["pending"] is True
     assert checking["finalization_ready"] is False
     assert checking["launch_preflight"]["status"] == "checking"
+
+    monkeypatch.setattr(word_automation, "_resolve_winword_path", lambda: None)
+    unavailable = word_automation.checking_word_pdf_export_readiness_payload()
+    assert unavailable["status"] == "checking"
+    assert unavailable["launch_preflight"]["status"] == "unavailable"
 
     monkeypatch.setattr(
         word_automation,
