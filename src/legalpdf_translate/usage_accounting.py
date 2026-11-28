@@ -837,7 +837,7 @@ class MemoryDispatchAccounting:
         self._events: list[dict[str, Any]] = []
         self._lock = threading.RLock()
 
-    def request_limits(self, provider: str, purpose: str, requested_model: str) -> Mapping[str, Any]:
+    def _lookup_limits(self, provider: str, purpose: str, requested_model: str) -> Mapping[str, Any]:
         if not self.dispatch_limits:
             return MappingProxyType({})
         provider_id = _identifier(provider, "provider").lower()
@@ -856,6 +856,9 @@ class MemoryDispatchAccounting:
             None,
         )
         return MappingProxyType(_json_copy(dict(limits))) if limits is not None else MappingProxyType({})
+
+    def request_limits(self, provider: str, purpose: str, requested_model: str) -> Mapping[str, Any]:
+        return self._lookup_limits(provider, purpose, requested_model)
 
     def verify_dispatch(self, **kwargs: Any) -> None:
         del kwargs
@@ -914,7 +917,11 @@ class MemoryDispatchAccounting:
             existing = _find_finish(self._events, ticket.call_id)
             if existing is not None:
                 return _json_copy(existing)
-            limits = self.request_limits(ticket.provider, ticket.purpose, ticket.requested_model)
+            limits = (
+                self._lookup_limits(ticket.provider, ticket.purpose, ticket.requested_model)
+                if self.pricing_snapshot is not None
+                else MappingProxyType({})
+            )
             actual_model = kwargs.get("actual_model")
             actual_service_tier = kwargs.get("actual_service_tier")
             billing_scope = begin_event.get("billing_scope")
