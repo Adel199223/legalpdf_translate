@@ -828,15 +828,37 @@ class MemoryDispatchAccounting:
         self,
         *,
         pricing_snapshot: PricingSnapshot | Mapping[str, Any] | None = None,
+        dispatch_limits: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self.pricing_snapshot = _coerce_snapshot(pricing_snapshot)
+        self.dispatch_limits = _normalize_limits(dispatch_limits) if dispatch_limits else {}
         self._records = DispatchAccounting.__new__(DispatchAccounting)
+        self._records.pricing_snapshot = self.pricing_snapshot
         self._events: list[dict[str, Any]] = []
         self._lock = threading.RLock()
 
+    def _lookup_limits(self, provider: str, purpose: str, requested_model: str) -> Mapping[str, Any]:
+        if not self.dispatch_limits:
+            return MappingProxyType({})
+        provider_id = _identifier(provider, "provider").lower()
+        purpose_id = _identifier(purpose, "purpose")
+        key = f"{provider_id}:{purpose_id}"
+        limits = next(
+            (
+                self.dispatch_limits[candidate]
+                for candidate in (
+                    f"{key}:{requested_model}",
+                    f"{provider_id}:*:{requested_model}",
+                    key,
+                )
+                if candidate in self.dispatch_limits
+            ),
+            None,
+        )
+        return MappingProxyType(_json_copy(dict(limits))) if limits is not None else MappingProxyType({})
+
     def request_limits(self, provider: str, purpose: str, requested_model: str) -> Mapping[str, Any]:
-        del provider, purpose, requested_model
-        return MappingProxyType({})
+        return self._lookup_limits(provider, purpose, requested_model)
 
     def verify_dispatch(self, **kwargs: Any) -> None:
         del kwargs
@@ -883,36 +905,67 @@ class MemoryDispatchAccounting:
         return ticket
 
     def finish(self, ticket: DispatchTicket, **kwargs: Any) -> Mapping[str, Any]:
-        outcome = kwargs.get("outcome")
+        outcome = str(kwargs.get("outcome") or "unknown")
         usage = _zero_usage() if outcome == "not_dispatched" else normalize_usage(
             kwargs.get("usage"),
             provider=ticket.provider,
         )
-        event = {
-            "event": "finish",
-            "call_id": ticket.call_id,
-            "outcome": outcome,
-            "usage": usage,
-            "response_id": kwargs.get("response_id"),
-            "actual_model": kwargs.get("actual_model"),
-            "actual_service_tier": kwargs.get("actual_service_tier"),
-            "actual_billing_scope": kwargs.get("actual_billing_scope"),
-            "currency": kwargs.get("currency"),
-            "error_code": kwargs.get("error_code"),
-            "cost_usd": None,
-            "cost_status": "not_dispatched" if outcome == "not_dispatched" else (
-                f"{usage['usage_status']}_usage"
-                if usage["usage_status"] != "available"
-                else "pricing_snapshot_unavailable"
-            ),
-            "at": _now(),
-        }
         with self._lock:
-            if _find_begin(self._events, ticket.call_id) is None:
+            begin_event = _find_begin(self._events, ticket.call_id)
+            if begin_event is None:
                 raise DispatchAccountingError("Dispatch ticket is unknown.")
             existing = _find_finish(self._events, ticket.call_id)
             if existing is not None:
                 return _json_copy(existing)
+            limits = (
+                self._lookup_limits(ticket.provider, ticket.purpose, ticket.requested_model)
+                if self.pricing_snapshot is not None
+                else MappingProxyType({})
+            )
+            actual_model = kwargs.get("actual_model")
+            actual_service_tier = kwargs.get("actual_service_tier")
+            billing_scope = begin_event.get("billing_scope")
+            actual_billing_scope = kwargs.get("actual_billing_scope") or billing_scope
+            currency = begin_event.get("currency") or "USD"
+            actual_currency = kwargs.get("currency") or currency
+            if self.pricing_snapshot is not None:
+                cost, cost_status = self._records._price_usage(
+                    usage,
+                    provider=ticket.provider,
+                    requested_model=ticket.requested_model,
+                    actual_model=str(actual_model) if actual_model else None,
+                    outcome=outcome,
+                    allowed_actual_models=limits.get("allowed_actual_models", []),
+                    requested_service_tier=begin_event.get("requested_service_tier"),
+                    actual_service_tier=str(actual_service_tier) if actual_service_tier else None,
+                    billing_scope=str(billing_scope) if billing_scope else None,
+                    actual_billing_scope=str(actual_billing_scope) if actual_billing_scope else None,
+                    currency=str(currency),
+                    actual_currency=str(actual_currency) if kwargs.get("currency") is not None else None,
+                    allowed_actual_service_tiers=limits.get("allowed_actual_service_tiers", []),
+                )
+            else:
+                cost = None
+                cost_status = "not_dispatched" if outcome == "not_dispatched" else (
+                    f"{usage['usage_status']}_usage"
+                    if usage["usage_status"] != "available"
+                    else "pricing_snapshot_unavailable"
+                )
+            event = {
+                "event": "finish",
+                "call_id": ticket.call_id,
+                "outcome": outcome,
+                "usage": usage,
+                "response_id": kwargs.get("response_id"),
+                "actual_model": actual_model,
+                "actual_service_tier": actual_service_tier,
+                "actual_billing_scope": actual_billing_scope,
+                "currency": actual_currency,
+                "error_code": kwargs.get("error_code"),
+                "cost_usd": _decimal_text(cost) if cost is not None else None,
+                "cost_status": cost_status,
+                "at": _now(),
+            }
             self._events.append(event)
         return _json_copy(event)
 

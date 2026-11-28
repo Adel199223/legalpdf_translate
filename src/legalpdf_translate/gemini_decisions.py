@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence
 
 from google import genai
 
+from .accounting_policy import default_helper_memory_accounting
 from .config import GEMINI_DECISIONS_MODEL
 from .gemini_client import (
     _extract_gemini_base_url,
@@ -22,10 +23,9 @@ from .gemini_client import (
     resolve_gemini_key_with_source,
 )
 from .openai_client import _active_accountant, _dispatch_limits, _field
-from .usage_accounting import MemoryDispatchAccounting
 
 DEFAULT_DECISIONS_ABSTAIN_THRESHOLD = 0.70
-_DECISIONS_DEFAULT_ACCOUNTING = MemoryDispatchAccounting()
+_DECISIONS_DEFAULT_ACCOUNTING = default_helper_memory_accounting("gemini")
 
 
 def _decisions_request_hash(payload: Mapping[str, Any]) -> str:
@@ -311,20 +311,21 @@ def evaluate_visual_qa_advisory(
         choice = str(_field(choice_ans, "choice") or "").strip() or None if choice_ans is not None else None
         choice_conf = float(_field(choice_ans, "confidence") or 0.0) if choice_ans is not None else 0.0
         probabilities = dict(_field(choice_ans, "probabilities") or {}) if choice_ans is not None else {}
-        best_conf = max(noul_conf, choice_conf)
-        abstained = best_conf < float(abstain_threshold) or choice is None
+        choice_abstained = choice_conf < float(abstain_threshold) or choice is None
+        reported_conf = choice_conf if choice is not None else noul_conf
         return {
             "enabled": True,
-            "status": "abstained" if abstained else "ok",
+            "status": "abstained" if choice_abstained else "ok",
             "model": model,
             "advisory_only": True,
             "overrides_deterministic": False,
             "abstain_threshold": float(abstain_threshold),
-            "confidence": round(best_conf, 4),
+            "confidence": round(reported_conf, 4),
+            "choice_confidence": round(choice_conf, 4),
             "noul": round(noul_val, 4) if noul_val is not None else None,
             "noul_confidence": round(noul_conf, 4),
             "raw_choice": choice,
-            "triage": None if abstained else choice,
+            "triage": None if choice_abstained else choice,
             "probabilities": probabilities,
         }
     except Exception as exc:  # noqa: BLE001
@@ -418,19 +419,21 @@ def evaluate_structural_parity_advisory(
         noul_conf = float(_field(noul_ans, "confidence") or 0.0) if noul_ans is not None else 0.0
         choice = str(_field(choice_ans, "choice") or "").strip() or None if choice_ans is not None else None
         choice_conf = float(_field(choice_ans, "confidence") or 0.0) if choice_ans is not None else 0.0
-        best_conf = max(noul_conf, choice_conf)
-        abstained = best_conf < float(abstain_threshold) or choice is None
+        choice_abstained = choice_conf < float(abstain_threshold) or choice is None
+        reported_conf = choice_conf if choice is not None else noul_conf
         return {
             "enabled": True,
-            "status": "abstained" if abstained else "ok",
+            "status": "abstained" if choice_abstained else "ok",
             "model": model,
             "advisory_only": True,
             "overrides_deterministic": False,
             "abstain_threshold": float(abstain_threshold),
-            "confidence": round(best_conf, 4),
+            "confidence": round(reported_conf, 4),
+            "choice_confidence": round(choice_conf, 4),
             "noul": round(noul_val, 4) if noul_val is not None else None,
+            "noul_confidence": round(noul_conf, 4),
             "raw_choice": choice,
-            "parity_triage": None if abstained else choice,
+            "parity_triage": None if choice_abstained else choice,
         }
     except Exception as exc:  # noqa: BLE001
         return {

@@ -1000,13 +1000,24 @@ def translate_term_for_lang(
         source_text=phrase,
         context_text=None,
     )
-    result = local_client.create_page_response(
-        instructions=instructions,
-        prompt_text=prompt_text,
-        effort=effort,
-        image_data_url=None,
-        timeout_seconds=max(5.0, timeout_seconds),
+    from contextlib import nullcontext
+    from .usage_accounting import accounting_context, current_accounting_binding
+
+    binding = current_accounting_binding()
+    fallback_acct = getattr(local_client, "_dispatch_accounting", None)
+    ctx = (
+        nullcontext()
+        if (binding is not None and binding.purpose) or fallback_acct is None
+        else accounting_context(fallback_acct, purpose="glossary_lemma")
     )
+    with ctx:
+        result = local_client.create_page_response(
+            instructions=instructions,
+            prompt_text=prompt_text,
+            effort=effort,
+            image_data_url=None,
+            timeout_seconds=max(5.0, timeout_seconds),
+        )
     return _evaluate_term_output(result.raw_output, lang=lang)
 
 

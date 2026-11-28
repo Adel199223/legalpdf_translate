@@ -156,3 +156,37 @@ def test_decisions_visual_qa_attaches_additive_only_metadata() -> None:
     assert risk["decisions_advisory"]["status"] == "ok"
     assert risk["decisions_advisory"]["triage"] == "spot_check"
     assert risk["decisions_advisory"]["overrides_deterministic"] is False
+
+
+def test_decisions_abstains_when_choice_confidence_low_even_with_high_noul_confidence() -> None:
+    sdk_qa = SimpleNamespace(
+        decisions=SimpleNamespace(create=lambda **kw: _make_qa_response(0.96, 0.96, "spot_check", 0.45))
+    )
+    qa_res = gemini_decisions.evaluate_visual_qa_advisory(
+        qa_summary={"quality_risk_score": 0.2},
+        enabled=True,
+        sdk_client=sdk_qa,
+    )
+    assert qa_res["status"] == "abstained"
+    assert qa_res["triage"] is None
+    assert qa_res["choice_confidence"] == pytest.approx(0.45)
+
+    sdk_par = SimpleNamespace(
+        decisions=SimpleNamespace(
+            create=lambda **kw: SimpleNamespace(
+                usage=SimpleNamespace(total_input_tokens=100, total_tokens=100),
+                answers=[
+                    SimpleNamespace(noul=0.05, confidence=0.95),
+                    SimpleNamespace(choice="minor_differences", confidence=0.52),
+                ],
+            )
+        )
+    )
+    par_res = gemini_decisions.evaluate_structural_parity_advisory(
+        structural_summary={"page_count": 2},
+        enabled=True,
+        sdk_client=sdk_par,
+    )
+    assert par_res["status"] == "abstained"
+    assert par_res["parity_triage"] is None
+    assert par_res["choice_confidence"] == pytest.approx(0.52)

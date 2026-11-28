@@ -52,6 +52,8 @@ GENERIC_CASE_ENTITIES = {
     "nao aplicavel",
     "not specified",
     "unspecified",
+    "none",
+    "null",
 }
 GENERIC_CASE_ENTITY_PREFIXES = (
     "ministerio publico de ",
@@ -962,6 +964,9 @@ def _ai_extract_json(
         model = (config.ocr_api_model or "").strip() or GEMINI_OCR_DEFAULT_MODEL
         timeout_val = max(0.1, float(config.metadata_ai_timeout_seconds))
         try:
+            from contextlib import nullcontext
+            from .usage_accounting import accounting_context, current_accounting_binding
+
             gemini_client = GeminiInteractionsClient(
                 api_key=key,
                 model=model,
@@ -969,18 +974,25 @@ def _ai_extract_json(
                 pre_call_jitter_seconds=0.0,
                 request_timeout_seconds=timeout_val,
             )
-            result = gemini_client.create_page_response(
-                instructions="Extract structured court metadata fields as a single JSON object. Return valid JSON only.",
-                prompt_text=prompt,
-                effort=config.helper_thinking_level,
-                timeout_seconds=timeout_val,
+            binding = current_accounting_binding()
+            ctx = (
+                nullcontext()
+                if binding is not None and binding.purpose
+                else accounting_context(gemini_client._dispatch_accounting, purpose="metadata_autofill")
             )
+            with ctx:
+                result = gemini_client.create_page_response(
+                    instructions="Extract structured court metadata fields as a single JSON object. Return valid JSON only.",
+                    prompt_text=prompt,
+                    effort=config.helper_thinking_level,
+                    timeout_seconds=timeout_val,
+                )
         except Exception:
             return None
         payload = _parse_json_object(result.raw_output)
         if payload is None:
             return None
-        return {str(k): str(v).strip() for k, v in payload.items()}
+        return {str(k): ("" if v is None else str(v).strip()) for k, v in payload.items()}
 
     client = _resolve_api_client(config)
     if client is None:

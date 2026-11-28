@@ -43,6 +43,25 @@ def default_translation_model(provider: TranslationApiProvider | str) -> str:
     return GEMINI_MODEL if resolved == TranslationApiProvider.GEMINI else OPENAI_MODEL
 
 
+def resolve_provider_translation_model(
+    provider: TranslationApiProvider | str,
+    requested_model: object = None,
+) -> str:
+    """Resolve a provider-compatible translation model when switching between Gemini and OpenAI."""
+    resolved_provider = normalize_translation_provider(provider)
+    candidate = str(requested_model or "").strip()
+    if not candidate:
+        return default_translation_model(resolved_provider)
+    lowered = candidate.lower()
+    if resolved_provider == TranslationApiProvider.GEMINI:
+        if lowered.startswith(("gpt-", "o1", "o3", "o4")):
+            return GEMINI_MODEL
+        return candidate
+    if lowered.startswith("gemini-"):
+        return OPENAI_MODEL
+    return candidate
+
+
 def provider_display_name(provider: TranslationApiProvider | str) -> str:
     resolved = normalize_translation_provider(provider)
     return "Gemini" if resolved == TranslationApiProvider.GEMINI else "OpenAI"
@@ -77,7 +96,7 @@ def create_translation_client(
     logger: Callable[[str], None] | None = None,
 ) -> TranslationClient:
     resolved_provider = normalize_translation_provider(provider)
-    resolved_model = (model or "").strip() or default_translation_model(resolved_provider)
+    resolved_model = resolve_provider_translation_model(resolved_provider, model)
     if resolved_provider == TranslationApiProvider.GEMINI:
         return GeminiInteractionsClient(
             api_key=api_key,

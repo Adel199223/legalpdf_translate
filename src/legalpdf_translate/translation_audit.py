@@ -1,0 +1,257 @@
+"""Deterministic exact-value, sequence, and cross-page parity audit utilities."""
+
+from __future__ import annotations
+
+from collections import Counter
+import re
+from typing import Any, Mapping, Sequence
+
+from .docx_writer import sanitize_bidi_controls, unwrap_internal_placeholders
+
+_NON_BREAKING_HYPHEN = "\u2011"
+
+_CASE_NUMBER_RE = re.compile(r"\b\d{1,6}/\d{2}\.\d[A-Za-z0-9]{2,}\b")
+_EXACT_DATE_RE = re.compile(r"\b(?:\d{2}-\d{2}-\d{4}|\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4})\b")
+_POSTAL_CODE_RE = re.compile(r"\b\d{4}-\d{3}\b")
+_EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", re.IGNORECASE)
+_CITIUS_PLACEHOLDER_RE = re.compile(r"![A-Za-zÀ-ÿ0-9_]+!")
+_MONETARY_AMOUNT_RE = re.compile(r"\b\d+(?:[.\s]\d{3})*(?:,\d{1,2})?\s?(?:€|EUR)\b")
+_HYPHEN_ARTICLE_RE = re.compile(r"\b(\d{1,4})(?:\s*\.\s*[ºª°]|\s*[ºª°])?-\s*([A-Za-z])\b")
+_LEGAL_ARTICLE_SPAN_RE = re.compile(
+    r"\bart(?:igos?|s?)\.?\s*[º°]?\s*\d{1,4}(?:\s*\.?\s*[º°])?"
+    r"(?:\s*(?:,|e)\s*(?!n\.?\s*[º°])\d{1,4}(?:\s*\.?\s*[º°])?)*",
+    re.IGNORECASE,
+)
+_ARTICLE_NUM_IN_SPAN_RE = re.compile(r"\b(\d{1,4})\b")
+
+_NUMBERED_ITEM_HEAD_RE = re.compile(r"^\s*(\d{1,4})\.\s+\S")
+_TERMINAL_PUNCT_RE = re.compile(r"[.:;؛?؟!…»\"”]$")
+_LIST_OR_HEADING_PREFIX_RE = re.compile(
+    r"^\s*(?:\d{1,4}[.)]\s+|[IVXLCDM]{1,5}\.\s+|(?:أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|ثامناً|تاسعاً|عاشراً)\.|[-•▪*]\s+)"
+)
+_ARABIC_ORDINAL_HEADING_RE = re.compile(
+    r"^\s*(?:أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|ثامناً|تاسعاً|عاشراً)\."
+)
+_ROMAN_HEADING_RE = re.compile(r"^\s*[IVXLCDM]{1,5}\.\s+\S")
+_GLUED_WAW_LATIN_RE = re.compile(r"(?:^|[\s،,؛;(«\"])و(?:[\u2066\u2067\u2068\[\]]*)[A-Za-zÀ-ÖØ-öø-ÿ]")
+
+
+def normalize_audit_text(text: str) -> str:
+    """Normalize bidi controls, [[...]] locks, non-breaking hyphens, and whitespace for audit comparisons."""
+    cleaned = sanitize_bidi_controls(unwrap_internal_placeholders(str(text or "")))
+    cleaned = cleaned.replace(_NON_BREAKING_HYPHEN, "-")
+    return " ".join(cleaned.split())
+
+
+def extract_exact_identifiers(text: str) -> dict[str, Counter[str]]:
+    """Extract deterministic exact-value categories that should survive translation intact."""
+    norm = normalize_audit_text(text)
+    if not norm:
+        return {}
+    raw_categories: dict[str, list[str]] = {
+        "case_numbers": _CASE_NUMBER_RE.findall(norm),
+        "dates": _EXACT_DATE_RE.findall(norm),
+        "postal_codes": _POSTAL_CODE_RE.findall(norm),
+        "emails": [m.lower() for m in _EMAIL_RE.findall(norm)],
+        "citius_placeholders": _CITIUS_PLACEHOLDER_RE.findall(norm),
+        "monetary_amounts": [" ".join(m.split()) for m in _MONETARY_AMOUNT_RE.findall(norm)],
+        "hyphenated_articles": [f"{digits}-{letter.upper()}" for digits, letter in _HYPHEN_ARTICLE_RE.findall(norm)],
+    }
+    return {key: Counter(vals) for key, vals in raw_categories.items() if vals}
+
+
+def find_missing_exact_identifiers(source_text: str, target_text: str) -> dict[str, list[str]]:
+    """Return exact identifier occurrences present in source_text but missing from target_text."""
+    src_cats = extract_exact_identifiers(source_text)
+    if not src_cats:
+        return {}
+    tgt_cats = extract_exact_identifiers(target_text)
+    tgt_norm = normalize_audit_text(target_text)
+    tgt_lower = tgt_norm.lower()
+
+    missing: dict[str, list[str]] = {}
+    for cat, src_counts in src_cats.items():
+        tgt_counts = tgt_cats.get(cat, Counter())
+        cat_missing: list[str] = []
+        for token, expected_count in src_counts.items():
+            actual_count = tgt_counts.get(token, 0)
+            if actual_count >= expected_count:
+                continue
+            # Also accept direct substring presence at least once when punctuation slightly alters regex boundaries
+            if actual_count == 0:
+                haystack = tgt_lower if cat == "emails" else tgt_norm
+                needle = token.lower() if cat == "emails" else token
+                if needle in haystack:
+                    continue
+            for _ in range(expected_count - max(actual_count, 0)):
+                cat_missing.append(token)
+        if cat_missing:
+            missing[cat] = cat_missing
+    return missing
+
+
+def extract_legal_article_numbers(text: str) -> list[str]:
+    """Return unique article numbers cited in Portuguese legal text (e.g. `artigos 196.º e 312.º` -> `['196', '312']`)."""
+    norm = normalize_audit_text(text)
+    if not norm:
+        return []
+    seen: list[str] = []
+    for span_match in _LEGAL_ARTICLE_SPAN_RE.finditer(norm):
+        for num in _ARTICLE_NUM_IN_SPAN_RE.findall(span_match.group(0)):
+            if num not in seen:
+                seen.append(num)
+    return seen
+
+
+def find_missing_legal_articles(source_text: str, target_text: str) -> list[str]:
+    """Return source legal article numbers absent from normalized target text."""
+    articles = extract_legal_article_numbers(source_text)
+    if not articles:
+        return []
+    norm_target = normalize_audit_text(target_text)
+    if not norm_target:
+        return articles
+    return [num for num in articles if not re.search(rf"(?<!\d){re.escape(num)}(?!\d)", norm_target)]
+
+
+def find_numbered_sequence_gaps(lines: Sequence[str]) -> list[tuple[int, int, list[int]]]:
+    """Find internal gaps in consecutive top-level `N.` numbered runs of length >= 3."""
+    nums: list[int] = []
+    for line in lines:
+        clean = normalize_audit_text(line)
+        m = _NUMBERED_ITEM_HEAD_RE.match(clean)
+        if m:
+            nums.append(int(m.group(1)))
+    if len(nums) < 3:
+        return []
+    runs: list[list[int]] = [[nums[0]]]
+    for num in nums[1:]:
+        prev = runs[-1][-1]
+        if prev < num <= prev + 5:
+            runs[-1].append(num)
+        elif num <= prev:
+            runs.append([num])
+        else:
+            runs.append([num])
+    gaps: list[tuple[int, int, list[int]]] = []
+    for run in runs:
+        if len(run) < 3:
+            continue
+        expected = set(range(run[0], run[-1] + 1))
+        missing = sorted(expected - set(run))
+        if missing:
+            gaps.append((run[0], run[-1], missing))
+    return gaps
+
+
+def audit_structural_bundles(
+    bundles: Sequence[Any],
+    *,
+    source_pages_text: Mapping[int, str] | None = None,
+) -> dict[str, Any]:
+    """Audit assembled structural page bundles for parity, continuity, and typography regressions."""
+    all_lines: list[str] = []
+    header_footer_lines: list[str] = []
+    arabic_ordinal_headings = 0
+    roman_headings = 0
+    glued_waw_hits = 0
+    split_seam_count = 0
+
+    prev_tail_para_text = ""
+    for idx, bundle in enumerate(bundles):
+        doc = bundle.document
+        first_body_para_text = ""
+        last_body_para_text = ""
+        page_lines: list[str] = []
+
+        hdr = getattr(doc, "header_stationery", None)
+        if getattr(hdr, "present", False):
+            for raw_hf in (
+                list(getattr(hdr, "top_left_stamp_lines", []) or [])
+                + list(getattr(hdr, "center_institution_lines", []) or [])
+                + ([getattr(hdr, "sub_line", "")] if getattr(hdr, "sub_line", "") else [])
+            ):
+                norm_hf = normalize_audit_text(raw_hf)
+                if norm_hf:
+                    header_footer_lines.append(norm_hf)
+        ftr = getattr(doc, "footer_stationery", None)
+        if getattr(ftr, "present", False):
+            for raw_hf in (
+                list(getattr(ftr, "court_contact_lines", []) or [])
+                + ([getattr(ftr, "legal_note", "")] if getattr(ftr, "legal_note", "") else [])
+            ):
+                norm_hf = normalize_audit_text(raw_hf)
+                if norm_hf:
+                    header_footer_lines.append(norm_hf)
+
+        for region in doc.regions:
+            paras = []
+            if region.kind == "flow_block":
+                paras = list(region.flow_items)
+            elif region.kind == "two_col_panel":
+                paras = list(region.left_items) + list(region.right_items)
+            elif region.kind == "metadata_rule_band":
+                paras = [p for c in region.metadata_cells for p in c.paragraphs]
+            elif region.kind == "table":
+                paras = [p for r in region.table_rows for c in r.cells for p in c.paragraphs]
+
+            for para in paras:
+                if para.item_type in {"divider_stars", "horizontal_rule"}:
+                    continue
+                txt = normalize_audit_text(para.plain_text())
+                if not txt:
+                    continue
+                page_lines.append(txt)
+                all_lines.append(txt)
+                if para.item_type in {"heading_1", "heading_2"} or _ARABIC_ORDINAL_HEADING_RE.match(txt) or _ROMAN_HEADING_RE.match(txt):
+                    if _ARABIC_ORDINAL_HEADING_RE.match(txt):
+                        arabic_ordinal_headings += 1
+                    elif _ROMAN_HEADING_RE.match(txt):
+                        roman_headings += 1
+                if _GLUED_WAW_LATIN_RE.search(unwrap_internal_placeholders(para.plain_text())):
+                    glued_waw_hits += 1
+                if region.kind == "flow_block" and para.item_type == "paragraph":
+                    if not first_body_para_text:
+                        first_body_para_text = txt
+                    last_body_para_text = txt
+
+        if (
+            idx > 0
+            and doc.continuation_from_previous
+            and prev_tail_para_text
+            and first_body_para_text
+            and not _TERMINAL_PUNCT_RE.search(prev_tail_para_text)
+            and not _LIST_OR_HEADING_PREFIX_RE.match(first_body_para_text)
+        ):
+            split_seam_count += 1
+        prev_tail_para_text = last_body_para_text if last_body_para_text else ""
+
+    source_joined = "\n".join(str(source_pages_text[k] or "") for k in sorted(source_pages_text or {}))
+    target_joined = "\n".join(all_lines + header_footer_lines)
+    missing_identifiers = (
+        find_missing_exact_identifiers(source_joined, target_joined)
+        if source_joined.strip()
+        else {}
+    )
+    missing_articles = (
+        find_missing_legal_articles(source_joined, target_joined)
+        if source_joined.strip()
+        else []
+    )
+    sequence_gaps = find_numbered_sequence_gaps(all_lines)
+    mixed_heading_systems = arabic_ordinal_headings > 0 and roman_headings > 0
+
+    return {
+        "page_count": len(bundles),
+        "missing_identifiers": missing_identifiers,
+        "missing_identifier_count": sum(len(v) for v in missing_identifiers.values()),
+        "missing_legal_articles": missing_articles,
+        "missing_legal_article_count": len(missing_articles),
+        "sequence_gaps": sequence_gaps,
+        "sequence_gap_count": len(sequence_gaps),
+        "mixed_heading_systems": mixed_heading_systems,
+        "arabic_ordinal_headings": arabic_ordinal_headings,
+        "roman_headings": roman_headings,
+        "glued_waw_latin_hits": glued_waw_hits,
+        "raw_split_sentence_seams": split_seam_count,
+    }

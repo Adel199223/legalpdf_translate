@@ -1,0 +1,170 @@
+"""Tests for deterministic legal translation exact-value, sequence, and structural parity checks."""
+
+from __future__ import annotations
+
+import pytest
+
+from legalpdf_translate.gemini_structural_schema import (
+    PageStructuralDocument,
+    StructuralValidationError,
+    parse_and_validate_structural_page,
+)
+from legalpdf_translate.structural_docx_assembler import StructuralPageBundle
+from legalpdf_translate.translation_audit import (
+    audit_structural_bundles,
+    extract_exact_identifiers,
+    find_missing_exact_identifiers,
+    find_numbered_sequence_gaps,
+)
+from legalpdf_translate.types import TargetLang
+
+
+def test_exact_identifier_extraction_and_mismatch_detection() -> None:
+    src = (
+        "Processo n.º 99/25.0ZZTST - Ofício Ref. 98765432\n"
+        "Data: 14-11-2025 | Nascido em 02-03-1985 | CP: 1000-001 Lisboa\n"
+        "Email: user.court@tribunais.org.pt | !IntervenienteNIF!\n"
+        "Conjugado com o artigo 82.º-A do Código de Processo Penal e quantia 1.250,00 EUR."
+    )
+    ids = extract_exact_identifiers(src)
+    assert ids["case_numbers"]["99/25.0ZZTST"] == 1
+    assert ids["dates"]["14-11-2025"] == 1
+    assert ids["dates"]["02-03-1985"] == 1
+    assert ids["postal_codes"]["1000-001"] == 1
+    assert ids["emails"]["user.court@tribunais.org.pt"] == 1
+    assert ids["citius_placeholders"]["!IntervenienteNIF!"] == 1
+    assert ids["hyphenated_articles"]["82-A"] == 1
+    assert ids["monetary_amounts"]["1.250,00 EUR"] == 1
+
+    # Complete target with U+2011 hyphens and unwrapped placeholders passes with zero missing items
+    good_tgt = (
+        "القضية 99/25.0ZZTST بتاريخ 14\u201111\u20112025 والمولود بتاريخ 02\u201103\u20111985 "
+        "والرمز البريدي 1000\u2011001 والبريد user.court@tribunais.org.pt "
+        "و!IntervenienteNIF! والمادة 82\u2011A ومبلغ 1.250,00 EUR."
+    )
+    assert find_missing_exact_identifiers(src, good_tgt) == {}
+
+    # Dropped article 82-A and wrong date fail cleanly
+    bad_tgt = good_tgt.replace("82\u2011A", "82").replace("02\u201103\u20111985", "02\u201104\u20111985")
+    missing = find_missing_exact_identifiers(src, bad_tgt)
+    assert missing["dates"] == ["02-03-1985"]
+    assert missing["hyphenated_articles"] == ["82-A"]
+
+
+def test_numbered_sequence_gap_and_structural_bundle_audit() -> None:
+    lines = ["1. الأول.", "2. الثاني.", "4. الرابع."]
+    gaps = find_numbered_sequence_gaps(lines)
+    assert gaps == [(1, 4, [3])]
+
+    b1 = StructuralPageBundle(
+        1,
+        PageStructuralDocument.model_validate(
+            {
+                "page_archetype": "despacho",
+                "document_starts_here": True,
+                "regions": [
+                    {
+                        "kind": "flow_block",
+                        "flow_items": [
+                            {"item_type": "heading_1", "text": "أولاً. التمهيد:"},
+                            {"item_type": "paragraph", "text": "ابن [[Karim]] و[[Samira]] من جنسية"},
+                        ],
+                    }
+                ],
+            }
+        ),
+    )
+    b2 = StructuralPageBundle(
+        2,
+        PageStructuralDocument.model_validate(
+            {
+                "page_archetype": "despacho",
+                "document_starts_here": False,
+                "continuation_from_previous": True,
+                "regions": [
+                    {
+                        "kind": "flow_block",
+                        "flow_items": [
+                            {"item_type": "paragraph", "text": "مغربية."},
+                            {"item_type": "heading_1", "text": "IV. بشأن التعيين:"},
+                        ],
+                    }
+                ],
+            }
+        ),
+    )
+    report = audit_structural_bundles(
+        [b1, b2],
+        source_pages_text={1: "Processo 99/25.0ZZTST em 02-03-1985.", 2: ""},
+    )
+    assert report["mixed_heading_systems"] is True
+    assert report["glued_waw_latin_hits"] == 1
+    assert report["raw_split_sentence_seams"] == 1
+    assert report["missing_identifier_count"] >= 2
+
+
+def test_parse_structural_page_rejects_dropped_exact_identifier() -> None:
+    import json
+
+    raw = json.dumps(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": True,
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [{"text": "القرار في القضية [[99/25.0ZZTST]] فقط."}],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    with pytest.raises(StructuralValidationError) as exc_info:
+        parse_and_validate_structural_page(
+            raw,
+            lang=TargetLang.AR,
+            source_text="Processo 99/25.0ZZTST data 08-01-2026 art. 82.º-A.",
+            expected_ar_tokens=["99/25.0ZZTST", "08-01-2026", "82-A"],
+        )
+    assert exc_info.value.code == "incomplete_source_identifiers"
+
+
+def test_audit_structural_bundles_includes_header_footer_and_missing_legal_articles() -> None:
+    from legalpdf_translate.gemini_structural_schema import PageStructuralDocument
+    from legalpdf_translate.structural_docx_assembler import StructuralPageBundle
+    from legalpdf_translate.translation_audit import audit_structural_bundles, find_missing_legal_articles
+
+    assert find_missing_legal_articles(
+        "Nos termos dos arts. 196.º e 312.º do CPP.",
+        "وفقاً لأحكام المادة [[196]] من قانون الإجراءات الجنائية.",
+    ) == ["312"]
+
+    doc = PageStructuralDocument.model_validate(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": True,
+            "header_stationery": {
+                "present": True,
+                "top_left_stamp_lines": ["موقّع بتاريخ [[27-10-2026]]"],
+            },
+            "footer_stationery": {
+                "present": True,
+                "court_contact_lines": ["[[7050-101]] Montemor-o-Novo | [[montnovo.judicial@tribunais.org.pt]]"],
+            },
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [{"text": "عملاً بالمادة [[196]] من قانون الإجراءات الجنائية."}],
+                }
+            ],
+        }
+    )
+    report = audit_structural_bundles(
+        [StructuralPageBundle(1, doc)],
+        source_pages_text={
+            1: "Assinado em 27-10-2026\nNos termos dos artigos 196.º e 312.º.\n7050-101 montnovo.judicial@tribunais.org.pt"
+        },
+    )
+    assert report["missing_identifier_count"] == 0
+    assert report["missing_legal_articles"] == ["312"]
+    assert report["missing_legal_article_count"] == 1

@@ -422,7 +422,7 @@ function Test-OwnedProcessExited {
             # PID reuse proves the recorded original has exited; touch neither.
             return $true
         }
-        return $remainingProcess.WaitForExit(2000)
+        return $remainingProcess.WaitForExit(10000)
     } catch [ArgumentException] {
         return $true
     } catch {
@@ -580,7 +580,7 @@ namespace LegalPdfWord {
     }
     $state.process_identity_verified = $true
     Save-State
-    for ($bindingAttempt = 0; $bindingAttempt -lt 40; $bindingAttempt++) {
+    for ($bindingAttempt = 0; $bindingAttempt -lt 180; $bindingAttempt++) {
         Assert-StartedProcess 'find_word_window'
         $handles = @([LegalPdfWord.NativeWindow]::FindDocumentWindows([int]$state.word_pid))
         if ($handles.Count -gt 0) {

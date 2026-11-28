@@ -13,6 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from .arabic_pre_tokenize import extract_locked_tokens
 from .docx_writer import sanitize_bidi_controls, unwrap_internal_placeholders
 from .output_normalize import normalize_output_text_with_stats
+from .translation_audit import (
+    find_missing_exact_identifiers,
+    find_missing_legal_articles,
+    find_numbered_sequence_gaps,
+)
 from .translation_fidelity import FIDELITY_GUIDANCE
 from .types import TargetLang
 from .validators import validate_ar, validate_enfr
@@ -377,9 +382,14 @@ _LANG_STRUCTURAL_GUIDANCE = {
     "AR": (
         "Translate into Modern Standard Arabic while following strict literal wrapping rules: "
         "keep every supplied [[...]] locked token unchanged inside its InlineRun/header/footer string with exact spelling and occurrence counts. "
-        "Preserve all digits (0-9), personal names, postal street names, emails, URLs, barcodes, and case/reference numbers inside [[...]] wrappers without alteration. "
+        "Preserve all digits (0-9), personal names, postal street names, emails, URLs, barcodes, fractional indicators (e.g. [[1/3]]), hyphenated articles (e.g. [[82-A]]), and case/reference numbers inside [[...]] wrappers without alteration. "
         "Do NOT leave unwrapped Latin letters or ASCII digits outside [[...]]. Translate all Portuguese legal terms, court names, headings, months, and table labels into formal legal Arabic. "
-        "Use 'arial_12_5' or 'arial_11_5' for font_preference and align='right' or align='justify' on Arabic prose."
+        "CRITICAL CONSISTENCY & LAYOUT RULES: "
+        "(a) When source sections use Roman/ordinal numerals (I., II., III., IV., V., VI., VII., ...), use consistent Arabic ordinals (أولاً., ثانياً., ثالثاً., رابعاً., خامساً., سادساً., سابعاً., ...) on EVERY page — NEVER mix Arabic ordinals with raw Roman numerals like IV./V./VI. "
+        "(b) Keep core Portuguese legal terms identical across all pages (e.g. 'Código de Processo Penal' -> 'قانون الإجراءات الجنائية', 'Código Penal' -> 'قانون العقوبات', 'Ministério Público' -> 'النيابة العامة', 'fls.' -> 'الأوراق'/'الورقة'); accurately distinguish 'arguido' ('المتهم') vs 'suspeito' ('المشتبه فيه'), and preserve procedural force of 'promove-se' ('يُلتمس') vs 'determino' ('آمر'/'أقرر'). "
+        "(c) Always place a space between Arabic conjunction 'و' and a following Latin/token span ('و [[Name]]'), never gluing them together. "
+        "(d) On narrow or bordered identification boxes containing long unbreakable tokens/placeholders (such as '!Interveniente...!'), use align='right' instead of 'justify'. "
+        "Use 'arial_12_5' or 'arial_11_5' for font_preference and align='right' or align='justify' on running Arabic prose."
     ),
 }
 
@@ -397,7 +407,7 @@ def build_structural_system_instructions(lang: TargetLang | str) -> str:
         "   - 'citius_notification': Two-column notification/letter headers & Legal Aid sidebars -> put 2-column bands in regions of kind='two_col_panel' (left_items + right_items, accurate left_width_pct, border_style='left_shaded_panel' if shaded panel, vertical_divider=true if separated). Full-width horizontal divider bars go as horizontal_rule or border='top_bottom'. Put page-bottom court notes and page counter in footer_stationery with page_counter_template='Page {page}' (or translated equivalent using literal {page}/{total}, NEVER wrap {page} or counter digits in [[...]]).\n"
         "   - 'despacho': Repeating top text stationery (agency title, top-left electronic signature stamp; always center_crest_present=false with no logo/crest images) goes in header_stationery (NOT repeated inside flow body!). Repeating bottom address/page counter goes in footer_stationery with page_counter_template='Page {page} of {total}' (or translated equivalent with {page}/{total}). The full-width 1x3 (or 1x2) case/proceeding/reference band directly under header goes in kind='metadata_rule_band' with border_style='top_bottom_only' or 'top_bottom_inside_v'. Main narrative prose uses item_type='paragraph', align='justify', indent_style='first_line', first_line_indent_cm=1.25. Numbered/bulleted items use list_number/list_bullet with indent_style='hanging'. Section dividers like '* * *' use item_type='divider_stars'. Use font_preference='times_12' for EN/FR.\n"
         "   - 'form_record': Structured police/agency records -> bordered tables use kind='table' with border_style='full_grid' (or 'none' when source rows are borderless), accurate col_widths_pct, row cells with bold labels + values. Section headers with underlines/rules use heading_1/heading_2 with border='bottom'. Top agency text masthead belongs in header_stationery ONLY on page 1 of the form (always center_crest_present=false; never transfer logos or emblems), and continuation running top headers (e.g. 'NPP/NUIPC... | Polícia...') must go in header_stationery (NOT inside regions!). Put page footer notes and counter using literal {page}/{total} in footer_stationery.\n"
-        "3. Multi-document PDFs: set document_starts_here=true ONLY on page 1 OR when a brand-new legal document begins on this page (e.g. a Dispatch starts after a 2-page Citius Notification). Set continuation_from_previous=true when continuing running prose/form from the previous page; ALWAYS include every opening split-sentence continuation line at the top of the page AND never stop early at a '*' / '* * *' divider (translate all following paragraphs and closing signature blocks), while omitting duplicate body metadata_rule_band headers or duplicate top running page headers from regions.\n"
+        "3. Multi-document PDFs & page seams: set document_starts_here=true ONLY on page 1 OR when a brand-new legal document begins on this page (e.g. a Dispatch starts after a 2-page Citius Notification). Set continuation_from_previous=true when continuing running prose/form from the previous page; ALWAYS include every opening split-sentence continuation line at the top of the page AND never stop early at a '*' / '* * *' divider (translate all following paragraphs and closing signature blocks), while omitting duplicate body metadata_rule_band headers or duplicate top running page headers from regions. If 'adjacent_page_seam_context' is provided in source_geometry_hints, use it ONLY as read-only grammar/gender/terminology/numbering context for split sentences across page boundaries — NEVER copy or duplicate adjacent-page lines into this page.\n"
         "4. KEEP JSON COMPACT: omit optional defaulted fields and empty arrays! Put uniform paragraph text in `text` (plus `bold`/`italic`/`underline` when uniform), and use `runs` ONLY when bold/italic/underline changes mid-paragraph.\n\n"
         + lang_rules
         + "\n\n"
@@ -415,12 +425,18 @@ def build_structural_page_prompt(
     context_text: str | None = None,
     glossary_prompt: str | None = None,
     prompt_addendum: str | None = None,
+    seam_context: Mapping[str, Any] | None = None,
 ) -> str:
+    hints_payload = dict(geometry_hints)
+    if seam_context:
+        cleaned_seam = {k: v for k, v in seam_context.items() if v}
+        if cleaned_seam:
+            hints_payload["adjacent_page_seam_context"] = cleaned_seam
     payload: dict[str, Any] = {
         "target_lang": lang.value,
         "page_number": page_number,
         "total_pages": total_pages,
-        "source_geometry_hints": dict(geometry_hints),
+        "source_geometry_hints": hints_payload,
     }
     if context_text and context_text.strip():
         payload["user_context_not_to_copy_verbatim_into_source"] = context_text.strip()
@@ -469,9 +485,17 @@ def build_structural_retry_prompt(
         )
         if tokens:
             hints.append("Required tokens to preserve: " + " | ".join(f"[[{t}]]" for t in tokens[:60]))
-    elif defect_code in {"incomplete_source_coverage", "incomplete_source_identifiers", "empty_structural_body"}:
+    elif defect_code in {
+        "incomplete_source_coverage",
+        "incomplete_source_identifiers",
+        "incomplete_visual_page_coverage",
+        "empty_structural_body",
+    }:
         hints.append(
-            "CRITICAL COMPLETENESS RULE: Include ALL body paragraphs, numbered items, table rows, headings, sections after '*' dividers, closing signature blocks, addresses, and numeric/case identifiers from the page."
+            "CRITICAL COMPLETENESS RULE: Include ALL body paragraphs, numbered items, table rows, headings, "
+            "EVERY section before and after every '*' / '***' / '* * *' divider (including notification orders, "
+            "circular/prescription notices, and closing signature blocks), addresses, and all missing legal "
+            "articles/identifiers listed above."
         )
     return "\n".join(hints)
 
@@ -667,6 +691,7 @@ def parse_and_validate_structural_page(
     lang: TargetLang,
     source_text: str = "",
     expected_ar_tokens: Sequence[str] = (),
+    visual_ink_row_ratio: float | None = None,
 ) -> tuple[PageStructuralDocument, str, dict[str, Any]]:
     """Parse Gemini structural JSON, normalize leaf strings, and validate fidelity & token locks."""
     if not isinstance(raw_output, str) or len(raw_output.encode("utf-8", errors="replace")) > MAX_STRUCTURAL_RESPONSE_BYTES:
@@ -729,11 +754,50 @@ def parse_and_validate_structural_page(
     # Deterministic content completeness guard against silent drops when extracted source is substantial.
     src_compact = "".join(source_text.split())
     out_compact = "".join(unwrapped_flat.split())
-    if len(src_compact) >= 120 and len(out_compact) < max(30, int(0.18 * len(src_compact))):
+    min_ratio = 0.55 if len(src_compact) >= 300 else 0.18
+    min_chars = max(30, int(min_ratio * len(src_compact)))
+    if len(src_compact) >= 120 and len(out_compact) < min_chars:
+        missing_exact = find_missing_exact_identifiers(source_text, unwrapped_flat)
+        missing_articles = find_missing_legal_articles(source_text, unwrapped_flat)
+        reason_parts = [
+            f"output_chars={len(out_compact)} < min_required={min_chars} (source_chars={len(src_compact)})"
+        ]
+        if missing_articles:
+            reason_parts.append("missing_articles=" + ",".join(missing_articles[:12]))
+        if missing_exact:
+            missing_vals: list[str] = []
+            for vals in missing_exact.values():
+                for val in vals:
+                    if val not in missing_vals:
+                        missing_vals.append(val)
+                    if len(missing_vals) >= 8:
+                        break
+                if len(missing_vals) >= 8:
+                    break
+            if missing_vals:
+                reason_parts.append("missing_ids=" + ",".join(missing_vals))
         raise StructuralValidationError(
             "incomplete_source_coverage",
             retry_kind="completeness",
-            details={"source_chars": len(src_compact), "output_chars": len(out_compact)},
+            details={
+                "source_chars": len(src_compact),
+                "output_chars": len(out_compact),
+                "min_required_chars": min_chars,
+                "reason": "; ".join(reason_parts),
+            },
+        )
+
+    body_compact_len = len("".join(body_only.split()))
+    if (
+        not source_text.strip()
+        and visual_ink_row_ratio is not None
+        and visual_ink_row_ratio >= 0.25
+        and body_compact_len < 260
+    ):
+        raise StructuralValidationError(
+            "incomplete_visual_page_coverage",
+            retry_kind="completeness",
+            details={"visual_ink_row_ratio": round(float(visual_ink_row_ratio), 3), "body_chars": body_compact_len},
         )
 
     src_ids = Counter(_NUMBER_GROUP_RE.findall(source_text))
@@ -746,6 +810,33 @@ def parse_and_validate_structural_page(
                 retry_kind="completeness",
                 details={"source_id_count": len(src_ids), "matched_id_count": matched},
             )
+
+    if source_text.strip():
+        missing_exact = find_missing_exact_identifiers(source_text, unwrapped_flat)
+        if missing_exact:
+            raise StructuralValidationError(
+                "incomplete_source_identifiers",
+                retry_kind="completeness",
+                details={
+                    "missing_categories": sorted(missing_exact.keys()),
+                    "missing_total": sum(len(vals) for vals in missing_exact.values()),
+                },
+            )
+        missing_articles = find_missing_legal_articles(source_text, unwrapped_flat)
+        if missing_articles:
+            raise StructuralValidationError(
+                "incomplete_source_identifiers",
+                retry_kind="completeness",
+                details={"missing_legal_articles": missing_articles},
+            )
+
+    seq_gaps = find_numbered_sequence_gaps(unwrapped_flat.splitlines())
+    if seq_gaps:
+        raise StructuralValidationError(
+            "numbered_sequence_gap",
+            retry_kind="completeness",
+            details={"sequence_gaps": seq_gaps},
+        )
 
     if lang in (TargetLang.EN, TargetLang.FR):
         res = validate_enfr(flat_text, lang=lang)

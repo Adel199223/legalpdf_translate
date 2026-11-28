@@ -121,12 +121,23 @@ def _normalize_batch(
     Returns ``(lemmas, usage_dict)``.  Raises on API or parse failure.
     """
     prompt_text = "\n".join(terms)
-    result = client.create_page_response(
-        instructions=_BATCH_INSTRUCTIONS,
-        prompt_text=prompt_text,
-        effort=effort,
-        image_data_url=None,
+    from contextlib import nullcontext
+    from .usage_accounting import accounting_context, current_accounting_binding
+
+    binding = current_accounting_binding()
+    fallback_acct = getattr(client, "_dispatch_accounting", None)
+    ctx = (
+        nullcontext()
+        if (binding is not None and binding.purpose) or fallback_acct is None
+        else accounting_context(fallback_acct, purpose="glossary_lemma")
     )
+    with ctx:
+        result = client.create_page_response(
+            instructions=_BATCH_INSTRUCTIONS,
+            prompt_text=prompt_text,
+            effort=effort,
+            image_data_url=None,
+        )
     response_lines = [
         line.strip() for line in result.raw_output.strip().splitlines() if line.strip()
     ]

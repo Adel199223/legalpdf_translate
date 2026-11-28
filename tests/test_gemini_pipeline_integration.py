@@ -455,3 +455,270 @@ def test_build_translation_config_defaults_gemini_decisions_advisory_to_true_and
         settings_path=settings_file,
     )
     assert cfg_false.gemini_decisions_advisory_enabled is False
+
+
+def test_gemini_selective_adaptive_retry_escalation_respects_policy_and_flag(tmp_path: Path) -> None:
+    from legalpdf_translate.types import EffortPolicy, ReasoningEffort, RunConfig, TargetLang, TranslationApiProvider
+    from legalpdf_translate.workflow import TranslationWorkflow
+
+    wf = TranslationWorkflow(gui_settings={"translation_provider": "gemini"})
+
+    cfg_adaptive_escalate = RunConfig(
+        pdf_path=tmp_path / "dummy.pdf",
+        output_dir=tmp_path,
+        target_lang=TargetLang.AR,
+        effort=ReasoningEffort.HIGH,
+        effort_policy=EffortPolicy.ADAPTIVE,
+        allow_xhigh_escalation=True,
+        translation_provider=TranslationApiProvider.GEMINI,
+    )
+    for reason in (
+        "empty_structural_body",
+        "incomplete_source_coverage",
+        "incomplete_source_identifiers",
+        "incomplete_visual_page_coverage",
+        "numbered_sequence_gap",
+        "invalid_structural_json",
+        "invalid_structural_schema",
+    ):
+        assert (
+            wf._resolve_retry_effort(
+                config=cfg_adaptive_escalate,
+                retry_reason=reason,
+                attempt1_effort=ReasoningEffort.HIGH,
+            )
+            == ReasoningEffort.XHIGH
+        )
+    assert (
+        wf._resolve_retry_effort(
+            config=cfg_adaptive_escalate,
+            retry_reason="ar_token_violation",
+            attempt1_effort=ReasoningEffort.HIGH,
+        )
+        == ReasoningEffort.HIGH
+    )
+
+    cfg_adaptive_no_escalate = RunConfig(
+        pdf_path=tmp_path / "dummy.pdf",
+        output_dir=tmp_path,
+        target_lang=TargetLang.AR,
+        effort=ReasoningEffort.HIGH,
+        effort_policy=EffortPolicy.ADAPTIVE,
+        allow_xhigh_escalation=False,
+        translation_provider=TranslationApiProvider.GEMINI,
+    )
+    assert (
+        wf._resolve_retry_effort(
+            config=cfg_adaptive_no_escalate,
+            retry_reason="incomplete_source_coverage",
+            attempt1_effort=ReasoningEffort.HIGH,
+        )
+        == ReasoningEffort.HIGH
+    )
+
+    cfg_fixed_high = RunConfig(
+        pdf_path=tmp_path / "dummy.pdf",
+        output_dir=tmp_path,
+        target_lang=TargetLang.AR,
+        effort=ReasoningEffort.HIGH,
+        effort_policy=EffortPolicy.FIXED_HIGH,
+        allow_xhigh_escalation=True,
+        translation_provider=TranslationApiProvider.GEMINI,
+    )
+    assert (
+        wf._resolve_retry_effort(
+            config=cfg_fixed_high,
+            retry_reason="incomplete_source_coverage",
+            attempt1_effort=ReasoningEffort.HIGH,
+        )
+        == ReasoningEffort.HIGH
+    )
+
+
+def test_structural_completeness_exhaustion_fails_cleanly_without_qualified_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fitz
+    from legalpdf_translate import gemini_structural_runner
+    from legalpdf_translate.workflow import TranslationWorkflow
+    from legalpdf_translate.translation_service import _load_run_failure_context
+    from legalpdf_translate.types import (
+        BudgetExceedPolicy,
+        EffortPolicy,
+        ImageMode,
+        OcrMode,
+        ReasoningEffort,
+        RunConfig,
+        TargetLang,
+        TranslationApiProvider,
+    )
+
+    pdf_path = tmp_path / "dense_three_page.pdf"
+    doc = fitz.open()
+    for pno in range(1, 4):
+        page = doc.new_page()
+        body = (
+            f"Processo n.º 99/25.0ZZTST página {pno}. "
+            "O Ministério Público deduz acusação nos termos dos artigos 196.º e 312.º do CPP. " * 10
+        )
+        page.insert_textbox(fitz.Rect(50, 72, 540, 760), body, fontsize=10)
+    doc.save(pdf_path)
+    doc.close()
+
+    call_log: list[tuple[int, str]] = []
+
+    def _fake_interactions_create(*, input, generation_config, **_kwargs):  # noqa: A002
+        prompt_text = str(input[0]["text"])
+        effort = str((generation_config or {}).get("thinking_level", ""))
+        if "PAGE 1 OF 3" in prompt_text:
+            pno = 1
+            raw = json.dumps(
+                {
+                    "page_archetype": "despacho",
+                    "document_starts_here": True,
+                    "regions": [
+                        {
+                            "kind": "flow_block",
+                            "flow_items": [
+                                {
+                                    "item_type": "paragraph",
+                                    "text": (
+                                        "القضية [[99/25.0ZZTST]] صفحة [[1]]. "
+                                        "النيابة العامة توجه الاتهام وفق المادتين [[196]] و [[312]] من قانون الإجراءات الجنائية [[CPP]]. " * 10
+                                    ),
+                                }
+                            ],
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        elif "PAGE 2 OF 3" in prompt_text:
+            pno = 2
+            # Always truncate severely so both HIGH (attempt 1) and XHIGH (attempt 2) fail completeness
+            raw = json.dumps(
+                {
+                    "page_archetype": "despacho",
+                    "document_starts_here": False,
+                    "continuation_from_previous": True,
+                    "regions": [{"kind": "flow_block", "flow_items": [{"text": "القضية [[99/25.0ZZTST]]"}]}],
+                },
+                ensure_ascii=False,
+            )
+        else:
+            pno = 3
+            raise AssertionError("Page 3 must not be dispatched after page 2 hard completeness failure")
+        call_log.append((pno, effort))
+        return SimpleNamespace(
+            id=f"fake-{pno}-{len(call_log)}",
+            model="gemini-4-neon",
+            status="completed",
+            service_tier="default",
+            errors=[],
+            output_text=raw,
+            usage=SimpleNamespace(
+                total_input_tokens=500,
+                total_output_tokens=120,
+                total_thought_tokens=80,
+                total_cached_tokens=0,
+                total_tokens=620,
+            ),
+        )
+
+    from legalpdf_translate.gemini_client import GeminiInteractionsClient
+
+    fake_client = GeminiInteractionsClient(
+        model="gemini-4-neon",
+        sdk_client=SimpleNamespace(
+            base_url="https://generativelanguage.googleapis.com",
+            interactions=SimpleNamespace(create=_fake_interactions_create),
+        ),
+        max_transport_retries=0,
+        pre_call_jitter_seconds=0.0,
+    )
+
+    monkeypatch.setenv("LEGALPDF_TRANSLATION_PROTOCOL", "gemini_structural_v1")
+    monkeypatch.setattr(gemini_structural_runner, "_estimate_scanned_body_ink_row_ratio", lambda *_a, **_kw: None)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    wf = TranslationWorkflow(
+        client=fake_client,
+        gui_settings={"translation_provider": "gemini", "gemini_decisions_advisory_enabled": False},
+    )
+    summary = wf.run(
+        RunConfig(
+            pdf_path=pdf_path,
+            output_dir=out_dir,
+            target_lang=TargetLang.AR,
+            effort=ReasoningEffort.HIGH,
+            effort_policy=EffortPolicy.ADAPTIVE,
+            allow_xhigh_escalation=True,
+            image_mode=ImageMode.OFF,
+            ocr_mode=OcrMode.OFF,
+            workers=1,
+            resume=False,
+            page_breaks=True,
+            keep_intermediates=True,
+            translation_provider=TranslationApiProvider.GEMINI,
+            translation_model="gemini-4-neon",
+            gemini_decisions_advisory_enabled=False,
+        )
+    )
+
+    assert summary.success is False
+    assert summary.exit_code == 3
+    assert summary.error == "compliance_failure"
+    assert summary.output_docx is None
+    assert summary.failed_page == 2
+    assert summary.completed_pages == 1
+    assert summary.partial_docx is not None and summary.partial_docx.is_file()
+    assert call_log == [(1, "high"), (2, "high"), (2, "xhigh")]
+
+    assert summary.run_summary_path is not None
+    summary_payload = json.loads(summary.run_summary_path.read_text(encoding="utf-8"))
+    assert summary_payload["run_status"] == "compliance_failure"
+    assert summary_payload["failure_context"]["error"] == "compliance_failure"
+    assert summary_payload["failure_context"]["attempt2_effort"] == "xhigh"
+    assert "escalated retry" in summary_payload["failure_context"]["message"].lower()
+
+    ui_failure = _load_run_failure_context(summary.run_summary_path)
+    assert ui_failure["error"] == "compliance_failure"
+    assert ui_failure["page_number"] == 2
+    assert ui_failure["validator_defect_reason"] != ""
+    assert "escalated retry" in str(ui_failure["message"]).lower()
+
+    # Budget block check: tiny BLOCK cap halts before exceeding limit
+    out_dir_budget = tmp_path / "out_budget"
+    out_dir_budget.mkdir()
+    wf_budget = TranslationWorkflow(
+        client=fake_client,
+        gui_settings={"translation_provider": "gemini", "gemini_decisions_advisory_enabled": False},
+    )
+    budget_summary = wf_budget.run(
+        RunConfig(
+            pdf_path=pdf_path,
+            output_dir=out_dir_budget,
+            target_lang=TargetLang.AR,
+            effort=ReasoningEffort.HIGH,
+            effort_policy=EffortPolicy.ADAPTIVE,
+            allow_xhigh_escalation=True,
+            image_mode=ImageMode.OFF,
+            ocr_mode=OcrMode.OFF,
+            workers=1,
+            resume=False,
+            translation_provider=TranslationApiProvider.GEMINI,
+            translation_model="gemini-4-neon",
+            gemini_decisions_advisory_enabled=False,
+            budget_cap_usd=0.0001,
+            budget_on_exceed=BudgetExceedPolicy.BLOCK,
+        )
+    )
+    assert budget_summary.success is False
+    assert budget_summary.exit_code == 1
+    assert budget_summary.output_docx is None
+    assert budget_summary.error == "budget_cap_exceeded"
+    assert len(call_log) == 3
+    assert budget_summary.run_summary_path is not None
+    assert json.loads(budget_summary.run_summary_path.read_text(encoding="utf-8"))["run_status"] == "budget_blocked"

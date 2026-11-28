@@ -186,6 +186,18 @@ def gemini_accounting_policy() -> OrdinaryAccountingPolicy:
     return OrdinaryAccountingPolicy(policy._pricing_json, policy._limits_json, date(2026, 11, 26))
 
 
+def default_helper_memory_accounting(provider: str = "gemini") -> Any:
+    """Return a fallback MemoryDispatchAccounting seeded with the authoritative provider policy."""
+    from .usage_accounting import MemoryDispatchAccounting
+
+    policy = gemini_accounting_policy() if str(provider or "").strip().lower() == "gemini" else ordinary_accounting_policy()
+    args = policy.accounting_arguments()
+    return MemoryDispatchAccounting(
+        pricing_snapshot=args.get("pricing_snapshot"),
+        dispatch_limits=args.get("dispatch_limits"),
+    )
+
+
 def with_semantic_review_policy(policy: OrdinaryAccountingPolicy, saved_policy) -> OrdinaryAccountingPolicy:
     """Extend only a new explicit semantic role; old catalogs remain byte exact."""
     from .semantic_review_model_policy import validate_policy, MODEL, GEMINI_VERSION, GEMINI_MODEL

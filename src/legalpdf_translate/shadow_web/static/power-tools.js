@@ -386,6 +386,7 @@ async function handleSettingsSave() {
     { preserveStatus: true },
   );
   applySettingsActionPresentation(buildSettingsSaveActionPresentation(payload));
+  window.dispatchEvent(new CustomEvent("legalpdf:bootstrap-invalidated"));
 }
 
 function applySettingsActionFeedback(
@@ -705,6 +706,17 @@ export function initializePowerToolsUi() {
   ];
 
   qs("builder-source-mode")?.addEventListener("change", syncBuilderSourceMode);
+
+  qs("settings-translation-provider")?.addEventListener("change", () => {
+    const provider = String(fieldValue("settings-translation-provider") || "").trim().toLowerCase();
+    const currentModel = String(fieldValue("settings-translation-model") || "").trim();
+    const lowerModel = currentModel.toLowerCase();
+    if (provider === "gemini" && (!currentModel || lowerModel.startsWith("gpt-") || lowerModel.startsWith("o"))) {
+      setFieldValue("settings-translation-model", "gemini-4-neon");
+    } else if (provider === "openai" && (!currentModel || lowerModel.startsWith("gemini-"))) {
+      setFieldValue("settings-translation-model", "gpt-5.2");
+    }
+  });
 
   qs("settings-refresh-admin")?.addEventListener("click", async () => {
     await runWithBusy(["settings-refresh-admin"], { "settings-refresh-admin": "Refreshing..." }, async () => {

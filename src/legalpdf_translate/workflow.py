@@ -344,6 +344,8 @@ def _ocr_failure_category(reason: str | None) -> str:
         return "local_unusable"
     if "empty output" in lowered or "empty_result" in lowered:
         return "empty_result"
+    if "recitation" in lowered:
+        return "provider_recitation_blocked"
     if "api ocr request failed" in lowered:
         return "api_error"
     if "fallback" in lowered:
@@ -1032,6 +1034,7 @@ class TranslationWorkflow:
 
         state_lock = threading.Lock()
         failed_page: int | None = None
+        failed_page_metadata: dict[str, Any] = {}
         compliance_failure = False
         authentication_failure = False
         source_unavailable = False
@@ -1451,6 +1454,7 @@ class TranslationWorkflow:
                                 done_count = run_state.done_count
                             if failed_page is None:
                                 failed_page = page_number
+                                failed_page_metadata = dict(outcome.page_metadata or {})
                                 compliance_failure = outcome.error == "compliance_failure"
                                 authentication_failure = outcome.error == "authentication_failure"
                                 source_unavailable = outcome.error == "source_unavailable"
@@ -1696,15 +1700,63 @@ class TranslationWorkflow:
                 run_summary_path=run_summary_path,
             )
 
-        with state_lock:
-            run_state.run_status = (
-                "authentication_failure"
-                if authentication_failure
-                else "compliance_failure" if compliance_failure else "source_unavailable" if source_unavailable
-                else "source_image_unavailable" if source_image_unavailable else "runtime_failure"
+        failure_error = (
+            "authentication_failure"
+            if authentication_failure
+            else "compliance_failure" if compliance_failure else "source_unavailable" if source_unavailable
+            else "source_image_unavailable" if source_image_unavailable else "runtime_failure"
+        )
+        defect_reason = str(failed_page_metadata.get("validator_defect_reason", "") or "").strip()
+        retry_reason = str(failed_page_metadata.get("retry_reason", "") or "").strip()
+        attempt2_effort = str(failed_page_metadata.get("attempt2_effort", "") or "").strip()
+        if compliance_failure:
+            detail_label = defect_reason or retry_reason or "completeness_validation_failed"
+            user_failure_message = (
+                f"Translation failed completeness/validation checks on page {failed_page} "
+                f"even after escalated retry ({detail_label}). Partial output only — do not deliver as complete."
             )
+        elif source_unavailable:
+            user_failure_message = (
+                f"Source content could not be extracted for page {failed_page} "
+                "(OCR/text extraction unavailable or blocked)."
+            )
+        else:
+            user_failure_message = halt_reason or run_state.halt_reason or "hard_failure"
+
+        with state_lock:
+            run_state.run_status = failure_error
             run_state.finished_at = self._utc_now()
             run_state.halt_reason = halt_reason or run_state.halt_reason or "hard_failure"
+            if not run_state.failure_context:
+                run_state.failure_context = {
+                    "scope": "page",
+                    "page_number": failed_page,
+                    "error": failure_error,
+                    "status_code": failed_page_metadata.get("status_code"),
+                    "exception_class": str(failed_page_metadata.get("exception_class", "") or ""),
+                    "retry_reason": retry_reason,
+                    "validator_defect_reason": defect_reason,
+                    "attempt2_effort": attempt2_effort,
+                    "ar_violation_kind": str(failed_page_metadata.get("ar_violation_kind", "") or ""),
+                    "ar_violation_samples": list(failed_page_metadata.get("ar_violation_samples", []) or []),
+                    "ar_token_details": (
+                        dict(failed_page_metadata.get("ar_token_details", {}))
+                        if isinstance(failed_page_metadata.get("ar_token_details"), dict)
+                        else {}
+                    ),
+                    "request_type": str(failed_page_metadata.get("request_type", "") or ""),
+                    "request_timeout_budget_seconds": float(
+                        failed_page_metadata.get("request_timeout_budget_seconds", 0.0) or 0.0
+                    ),
+                    "request_elapsed_before_failure_seconds": float(
+                        failed_page_metadata.get("request_elapsed_before_failure_seconds", 0.0) or 0.0
+                    ),
+                    "cancel_requested_before_failure": bool(
+                        failed_page_metadata.get("cancel_requested_before_failure", False)
+                    ),
+                    "credential_source": dict(self._credential_source_payload),
+                    "message": user_failure_message,
+                }
             save_run_state_atomic(paths.run_state_path, run_state)
         self._run_stage_timings_ms["run_total"] = round((time.perf_counter() - run_started_perf) * 1000.0, 3)
         run_summary_path = self._write_run_summary(
@@ -1715,15 +1767,12 @@ class TranslationWorkflow:
         self._record_event(
             event_type="run_failed",
             stage="run",
-            error=(
-                "authentication_failure"
-                if authentication_failure
-                else "compliance_failure" if compliance_failure else "source_unavailable" if source_unavailable
-                else "source_image_unavailable" if source_image_unavailable else "runtime_failure"
-            ),
+            error=failure_error,
             details={
                 "failed_page": failed_page,
                 "completed_pages": int(completed_pages),
+                "retry_reason": retry_reason,
+                "validator_defect_reason": defect_reason,
             },
         )
         return RunSummary(
@@ -1734,12 +1783,7 @@ class TranslationWorkflow:
             run_dir=paths.run_dir,
             completed_pages=completed_pages,
             failed_page=failed_page,
-            error=(
-                "authentication_failure"
-                if authentication_failure
-                else "compliance_failure" if compliance_failure else "source_unavailable" if source_unavailable
-                else "source_image_unavailable" if source_image_unavailable else "runtime_failure"
-            ),
+            error=failure_error,
             run_summary_path=run_summary_path,
         )
 
@@ -4362,6 +4406,31 @@ class TranslationWorkflow:
     ) -> ReasoningEffort:
         policy = self._resolve_effort_policy_label(config)
         if policy == "adaptive" and config.target_lang in (TargetLang.EN, TargetLang.FR):
+            return ReasoningEffort.HIGH
+        if (
+            self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL
+            or str(getattr(getattr(config, "translation_provider", None), "value", getattr(config, "translation_provider", "")) or "").strip().lower() == "gemini"
+        ):
+            if (
+                policy == "adaptive"
+                and config.allow_xhigh_escalation
+                and attempt1_effort == ReasoningEffort.HIGH
+                and retry_reason
+                in {
+                    "empty_structural_body",
+                    "incomplete_source_coverage",
+                    "incomplete_source_identifiers",
+                    "incomplete_visual_page_coverage",
+                    "numbered_sequence_gap",
+                    "invalid_structural_json",
+                    "invalid_structural_schema",
+                }
+            ):
+                return ReasoningEffort.XHIGH
+            if attempt1_effort in (ReasoningEffort.HIGH, ReasoningEffort.XHIGH):
+                return attempt1_effort
+            if config.effort in (ReasoningEffort.HIGH, ReasoningEffort.XHIGH):
+                return config.effort
             return ReasoningEffort.HIGH
         if config.target_lang == TargetLang.AR and retry_reason == "ar_token_violation":
             if attempt1_effort in (ReasoningEffort.HIGH, ReasoningEffort.XHIGH):

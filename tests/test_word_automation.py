@@ -722,3 +722,72 @@ def test_clear_word_pdf_export_readiness_cache_supports_prefix_invalidation() ->
     assert "provider_state::b" in word_automation._WORD_READINESS_CACHE  # noqa: SLF001
 
     word_automation.clear_word_pdf_export_readiness_cache()
+
+
+def test_assess_word_pdf_export_readiness_coalesces_concurrent_calls(monkeypatch) -> None:
+    import threading
+    import time
+
+    word_automation.clear_word_pdf_export_readiness_cache()
+    calls = {"launch": 0, "canary": 0}
+
+    def _slow_launch(**_kwargs):
+        calls["launch"] += 1
+        time.sleep(0.1)
+        return word_automation.WordAutomationResult(ok=True, action="pdf_preflight", message="Launch ready")
+
+    def _slow_canary(**_kwargs):
+        calls["canary"] += 1
+        time.sleep(0.05)
+        return word_automation.WordAutomationResult(ok=True, action="pdf_export_canary", message="Canary ready")
+
+    monkeypatch.setattr(word_automation, "probe_word_pdf_export_support", _slow_launch)
+    monkeypatch.setattr(word_automation, "run_word_pdf_export_canary", _slow_canary)
+
+    results: list[dict[str, object]] = []
+    errors: list[BaseException] = []
+
+    def _worker():
+        try:
+            results.append(word_automation.assess_word_pdf_export_readiness(cache_scope="concurrent-scope"))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker)
+    t2 = threading.Thread(target=_worker)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert not errors
+    assert len(results) == 2
+    assert calls == {"launch": 1, "canary": 1}
+    assert any(r["used_cache"] is False for r in results)
+    assert any(r["used_cache"] is True for r in results)
+    word_automation.clear_word_pdf_export_readiness_cache()
+
+
+def test_save_browser_settings_preserves_word_cache_on_non_word_changes(tmp_path: Path, monkeypatch) -> None:
+    from legalpdf_translate import power_tools_service
+
+    settings_file = tmp_path / "shadow" / "settings.json"
+    cleared: list[str] = []
+    monkeypatch.setattr(
+        power_tools_service,
+        "_clear_word_pdf_export_cache_for_settings",
+        lambda *, settings_path: cleared.append(str(settings_path)) or 1,
+    )
+    monkeypatch.setattr(power_tools_service, "build_browser_provider_state", lambda **_kwargs: {})
+
+    power_tools_service.save_browser_settings(
+        settings_path=settings_file,
+        values={"default_lang": "AR", "default_effort": "high", "default_effort_policy": "adaptive"},
+    )
+    assert cleared == []
+
+    power_tools_service.save_browser_settings(
+        settings_path=settings_file,
+        values={"default_lang": "AR", "gmail_gog_path": r"C:\tools\gog.exe"},
+    )
+    assert len(cleared) == 1

@@ -233,14 +233,21 @@ def response_billing_evidence(journal_dir, evidence, *, max_output_tokens,
     response = read_response(journal_dir, evidence)
     result = usage_evidence(response.get("usage"), max_output_tokens=max_output_tokens, policy=policy)
     result["response"] = dict(evidence)
+    raw_id = response.get("id")
+    stateless_gemini = policy == GEMINI_POLICY and raw_id is None and response.get("object") == "interaction"
     if evidence["json_status"] != "available":
         result["status"] = evidence["json_status"]
-    elif (type(response.get("id")) is not str or not response["id"].strip()
-          or len(response["id"]) > 512 or response["id"].strip() != response["id"]
-          or "\n" in response["id"] or "\r" in response["id"]):
+    elif not stateless_gemini and (
+        type(raw_id) is not str
+        or not raw_id.strip()
+        or len(raw_id) > 512
+        or raw_id.strip() != raw_id
+        or "\n" in raw_id
+        or "\r" in raw_id
+    ):
         result["status"] = "missing_response_identity"
     elif (
-        response.get("id") != response_id
+        raw_id != response_id
         or response.get("model") != actual_model
         or ((response.get("service_tier") or "default") if policy == GEMINI_POLICY else response.get("service_tier")) != actual_service_tier
     ):
