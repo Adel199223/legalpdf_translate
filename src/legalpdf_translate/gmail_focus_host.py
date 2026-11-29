@@ -1291,28 +1291,167 @@ def edge_native_host_allowed_origins(*, edge_user_data_dir: Path | None = None) 
     return tuple(sorted(origins))
 
 
+_EXTENSION_SYNC_FILES: tuple[str, ...] = (
+    "manifest.json",
+    "background_v2.js",
+    "content.js",
+    "options.html",
+    "options.js",
+)
+_EDGE_DEV_MODE_DISABLE_REASON = 16777216
+
+
+def _canonical_gmail_extension_dir() -> Path | None:
+    candidate = _repo_root() / "extensions" / "gmail_intake"
+    if candidate.is_dir():
+        return candidate
+    return None
+
+
+def _extension_sync_status(loaded_path: str) -> dict[str, object]:
+    canonical_dir = _canonical_gmail_extension_dir()
+    canonical_text = str(canonical_dir) if canonical_dir is not None else ""
+    if canonical_dir is None or not loaded_path.strip():
+        return {
+            "canonical_extension_path": canonical_text,
+            "loaded_from_canonical": False,
+            "in_sync_with_canonical": False,
+            "mismatched_files": [],
+        }
+    loaded_dir = Path(loaded_path).expanduser()
+    try:
+        same_dir = _normalize_edge_extension_path(str(loaded_dir.resolve())) == _normalize_edge_extension_path(
+            str(canonical_dir.resolve())
+        )
+    except OSError:
+        same_dir = False
+    mismatched: list[str] = []
+    for filename in _EXTENSION_SYNC_FILES:
+        src = canonical_dir / filename
+        dst = loaded_dir / filename
+        if not src.exists():
+            continue
+        if not dst.exists():
+            mismatched.append(filename)
+            continue
+        try:
+            if src.read_bytes() != dst.read_bytes():
+                mismatched.append(filename)
+        except OSError:
+            mismatched.append(filename)
+    return {
+        "canonical_extension_path": canonical_text,
+        "loaded_from_canonical": same_dir,
+        "in_sync_with_canonical": len(mismatched) == 0,
+        "mismatched_files": mismatched,
+    }
+
+
 def build_edge_extension_report(*, edge_user_data_dir: Path | None = None) -> dict[str, object]:
     records = discover_edge_unpacked_gmail_extensions(edge_user_data_dir=edge_user_data_dir)
     active_ids = [record.extension_id for record in records if record.enabled]
     stale_ids = [record.extension_id for record in records if not record.enabled]
     paths = sorted({record.path for record in records if record.path})
-    return {
-        "edge_user_data_dir": str((edge_user_data_dir or _edge_user_data_dir() or Path("")).expanduser()),
-        "stable_extension_id": EDGE_EXTENSION_ID,
-        "stable_extension_origin": EDGE_EXTENSION_ORIGIN,
-        "active_extension_ids": active_ids,
-        "stale_extension_ids": stale_ids,
-        "paths": paths,
-        "records": [
+    serialized_records: list[dict[str, object]] = []
+    needs_sync = False
+    any_dev_mode_disabled = False
+    for record in records:
+        sync_info = _extension_sync_status(record.path)
+        dev_disabled = _EDGE_DEV_MODE_DISABLE_REASON in record.disable_reasons
+        if not sync_info["in_sync_with_canonical"] or not sync_info["loaded_from_canonical"]:
+            needs_sync = True
+        if dev_disabled:
+            any_dev_mode_disabled = True
+        serialized_records.append(
             {
                 "profile_name": record.profile_name,
                 "extension_id": record.extension_id,
                 "path": record.path,
                 "disable_reasons": list(record.disable_reasons),
                 "enabled": record.enabled,
+                "developer_mode_disabled": dev_disabled,
+                **sync_info,
             }
-            for record in records
-        ],
+        )
+    canonical_dir = _canonical_gmail_extension_dir()
+    return {
+        "edge_user_data_dir": str((edge_user_data_dir or _edge_user_data_dir() or Path("")).expanduser()),
+        "stable_extension_id": EDGE_EXTENSION_ID,
+        "stable_extension_origin": EDGE_EXTENSION_ORIGIN,
+        "canonical_extension_path": str(canonical_dir) if canonical_dir is not None else "",
+        "active_extension_ids": active_ids,
+        "stale_extension_ids": stale_ids,
+        "paths": paths,
+        "needs_extension_sync": needs_sync,
+        "developer_mode_disabled": any_dev_mode_disabled,
+        "records": serialized_records,
+    }
+
+
+def sync_loaded_edge_extensions(
+    *,
+    edge_user_data_dir: Path | None = None,
+    canonical_dir: Path | None = None,
+) -> dict[str, object]:
+    """Copy tracked extension files from canonical_dir into any drifted unpacked Edge targets."""
+    import shutil
+
+    source_dir = (canonical_dir or _canonical_gmail_extension_dir())
+    if source_dir is None or not source_dir.is_dir():
+        return {
+            "ok": False,
+            "reason": "canonical_extension_missing",
+            "canonical_extension_path": str(source_dir) if source_dir is not None else "",
+            "synced_paths": [],
+            "unchanged_paths": [],
+            "errors": ["Canonical extensions/gmail_intake directory was not found."],
+            "report": build_edge_extension_report(edge_user_data_dir=edge_user_data_dir),
+        }
+    report = build_edge_extension_report(edge_user_data_dir=edge_user_data_dir)
+    synced_paths: list[str] = []
+    unchanged_paths: list[str] = []
+    errors: list[str] = []
+    resolved_src = str(source_dir.resolve())
+    for raw_target in list(report.get("paths") or []):
+        target_text = str(raw_target or "").strip()
+        if not target_text:
+            continue
+        target_dir = Path(target_text).expanduser()
+        if not target_dir.is_dir():
+            continue
+        try:
+            if _normalize_edge_extension_path(str(target_dir.resolve())) == _normalize_edge_extension_path(resolved_src):
+                unchanged_paths.append(str(target_dir))
+                continue
+        except OSError:
+            pass
+        changed = False
+        try:
+            for filename in _EXTENSION_SYNC_FILES:
+                src = source_dir / filename
+                dst = target_dir / filename
+                if not src.exists():
+                    continue
+                if dst.exists() and src.read_bytes() == dst.read_bytes():
+                    continue
+                shutil.copyfile(src, dst)
+                if src.read_bytes() != dst.read_bytes():
+                    raise OSError(f"Byte verification failed after copying {filename} to {target_dir}")
+                changed = True
+            if changed:
+                synced_paths.append(str(target_dir))
+            else:
+                unchanged_paths.append(str(target_dir))
+        except OSError as exc:
+            errors.append(f"{target_dir}: {exc}")
+    updated_report = build_edge_extension_report(edge_user_data_dir=edge_user_data_dir)
+    return {
+        "ok": len(errors) == 0,
+        "canonical_extension_path": resolved_src,
+        "synced_paths": synced_paths,
+        "unchanged_paths": unchanged_paths,
+        "errors": errors,
+        "report": updated_report,
     }
 
 
@@ -2556,6 +2695,7 @@ def cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--register", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--edge-extension-report", action="store_true")
+    parser.add_argument("--sync-edge-extension", action="store_true")
     parser.add_argument("--edge-extension-report-file", type=str, default="")
     parser.add_argument("--host-executable", type=str, default="")
     parser.add_argument("--build-native-host-launcher", action="store_true")
@@ -2603,6 +2743,10 @@ def cli(argv: list[str] | None = None) -> int:
         else:
             print(report_text)
         return 0
+    if args.sync_edge_extension:
+        sync_payload = sync_loaded_edge_extensions()
+        print(json.dumps(sync_payload, ensure_ascii=False))
+        return 0 if bool(sync_payload.get("ok")) else 1
     if args.restart_browser_runtime_canonical:
         payload = _run_restart_browser_runtime_canonical(
             target_worktree=args.target_worktree,

@@ -3354,10 +3354,12 @@ async function postContext(
       if (focusNotice !== "") {
         parts.push(focusNotice);
       }
+      const keepRecoveryTab = exactWorkspaceSurfaceConfirmed
+        && (clientHydrationStatus === "ready" || clientHydrationStatus === "warming");
       await clearBrowserLaunchState(browserUrl);
       await reportBrowserOutcome("load_failed", "workspace_load_failed");
       await notifyTab(tabId, "error", parts.join(" "));
-      return withRuntimeStateRootCompatibility({ holdLock: false, outcome: "load_failed" });
+      return withRuntimeStateRootCompatibility({ holdLock: false, outcome: "load_failed", keepRecoveryTab });
     }
     if (workspaceState.warming || workspaceState.pending) {
       if (exactWorkspaceSurfaceConfirmed && (clientHydrationStatus === "ready" || clientHydrationStatus === "warming")) {
@@ -3490,6 +3492,9 @@ async function handleGmailIntakeClick(tab, { trigger = "toolbar" } = {}) {
 
   const extraction = extractionResult.response;
   if (!extraction || extraction.ok !== true || typeof extraction.context !== "object" || extraction.context === null) {
+    if (extraction?.cancelled === true) {
+      return;
+    }
     const message =
       extraction && typeof extraction.message === "string" && extraction.message.trim() !== ""
         ? extraction.message.trim()
@@ -3731,6 +3736,7 @@ async function handleGmailIntakeClick(tab, { trigger = "toolbar" } = {}) {
     if (
       bridgeContextPosted
       && !["accepted", "loaded", "warming"].includes(normalizeToken(handoffResult?.outcome))
+      && handoffResult?.keepRecoveryTab !== true
     ) {
       if (await restoreTabToSourceGmail(tab.id, sourceGmailUrl)) {
         await sleep(CLIENT_HYDRATION_POLL_MS * 2);

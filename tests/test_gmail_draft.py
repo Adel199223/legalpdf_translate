@@ -459,3 +459,276 @@ def test_create_gmail_draft_via_gog_includes_reply_to_message_id(monkeypatch, tm
     assert isinstance(cmd, list)
     assert "--reply-to-message-id" in cmd
     assert cmd[cmd.index("--reply-to-message-id") + 1] == "msg-123"
+
+
+def test_validate_gog_command_args_blocks_send_and_unrestricted_auth() -> None:
+    from legalpdf_translate.gmail_draft import (
+        build_gmail_reconnect_command,
+        validate_gog_command_args,
+    )
+
+    for bad_args in (
+        ["gmail", "send", "--to", "a@b.com"],
+        ["gmail", "drafts", "send", "draft-1"],
+        ["gmail", "drafts", "create", "--send"],
+        ["gmail", "drafts", "create", "--reply-all", "--send-now"],
+        ["drive", "list"],
+        ["auth", "add", "a@b.com", "--services", "gmail"],
+        ["auth", "add", "a@b.com", "--services", "gmail", "--gmail-scope", "full", "--gmail-no-send"],
+        ["auth", "add", "a@b.com", "--services", "gmail,drive", "--gmail-scope", "readonly", "--gmail-no-send"],
+    ):
+        with pytest.raises((ValueError, PermissionError)):
+            validate_gog_command_args(bad_args)
+
+    validate_gog_command_args(["gmail", "labels", "list", "--account", "a@b.com", "--json"])
+    validate_gog_command_args(["gmail", "drafts", "create", "--to", "a@b.com", "--account", "a@b.com"])
+    reconnect_cmd = build_gmail_reconnect_command(Path("C:/tools/gog.exe"), "adel@example.com")
+    assert "--gmail-no-send" in reconnect_cmd
+    assert reconnect_cmd[reconnect_cmd.index("--gmail-scope") + 1] == "readonly"
+
+
+def test_probe_gmail_account_auth_caches_and_classifies_expired_token(monkeypatch, tmp_path: Path) -> None:
+    from legalpdf_translate.gmail_draft import (
+        invalidate_gmail_auth_cache,
+    )
+
+    gog_path = tmp_path / "gog.exe"
+    gog_path.write_bytes(b"")
+    invalidate_gmail_auth_cache()
+    probe_calls = {"count": 0}
+    responses = [
+        subprocess.CompletedProcess(["gog"], 1, "", 'oauth2: cannot fetch token: 400 Bad Request {"error":"invalid_grant"}'),
+        subprocess.CompletedProcess(["gog"], 0, '{"labels":[]}', ""),
+    ]
+
+    def _fake_run_gog_json(_gog: Path, args: list[str]):
+        if args[:3] == ["auth", "credentials", "list"]:
+            return {"clients": [{"client": "default"}]}
+        if args[:2] == ["auth", "list"]:
+            return {"accounts": [{"email": "adel@example.com", "services": ["gmail"]}]}
+        raise AssertionError(args)
+
+    def _fake_capture(cmd: list[str], **_kwargs) -> subprocess.CompletedProcess[str]:
+        probe_calls["count"] += 1
+        return responses.pop(0)
+
+    monkeypatch.setattr("legalpdf_translate.gmail_draft._is_windows", lambda: True)
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.resolve_gog_path", lambda configured_gog_path="": gog_path)
+    monkeypatch.setattr("legalpdf_translate.gmail_draft._run_gog_json", _fake_run_gog_json)
+    monkeypatch.setattr("legalpdf_translate.gmail_draft._run_capture_with_timeout", _fake_capture)
+
+    s1 = assess_gmail_draft_prereqs(
+        configured_gog_path=str(gog_path),
+        configured_account_email="adel@example.com",
+        check_live_auth=True,
+        allow_background_probe=False,
+    )
+    assert s1.ready is False
+    assert s1.auth_state == "expired"
+    assert s1.reconnect_recommended is True
+    assert probe_calls["count"] == 1
+
+    # Second call within TTL hits cache without re-running subprocess
+    s2 = assess_gmail_draft_prereqs(
+        configured_gog_path=str(gog_path),
+        configured_account_email="adel@example.com",
+        check_live_auth=True,
+        allow_background_probe=False,
+    )
+    assert s2.ready is False
+    assert s2.auth_state == "expired"
+    assert probe_calls["count"] == 1
+
+    invalidate_gmail_auth_cache("adel@example.com")
+    s3 = assess_gmail_draft_prereqs(
+        configured_gog_path=str(gog_path),
+        configured_account_email="adel@example.com",
+        check_live_auth=True,
+        allow_background_probe=False,
+    )
+    assert s3.ready is True
+    assert s3.auth_state == "verified"
+    assert probe_calls["count"] == 2
+    invalidate_gmail_auth_cache()
+
+
+def test_gmail_reconnect_manager_starts_least_privilege_command_once(monkeypatch, tmp_path: Path) -> None:
+    from legalpdf_translate.gmail_draft import GmailReconnectManager
+
+    gog_path = tmp_path / "gog.exe"
+    gog_path.write_bytes(b"")
+    launched: list[list[str]] = []
+
+    class _FakeProc:
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    def _fake_popen(cmd, **_kwargs):
+        launched.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.subprocess.Popen", _fake_popen)
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.threading.Thread", lambda *a, **kw: type("T", (), {"start": lambda self: None})())
+
+    manager = GmailReconnectManager()
+    first = manager.start(gog_path=gog_path, account_email="adel@example.com")
+    assert first["ok"] is True
+    assert first["started"] is True
+    assert first["running"] is True
+    assert len(launched) == 1
+    assert "--gmail-no-send" in launched[0]
+    assert "--gmail-scope" in launched[0]
+
+    second = manager.start(gog_path=gog_path, account_email="adel@example.com")
+    assert second["ok"] is True
+    assert second["started"] is False
+    assert second["already_running"] is True
+    assert len(launched) == 1
+
+
+def test_gmail_reconnect_manager_handles_cancel_failure_and_success(monkeypatch, tmp_path: Path) -> None:
+    from legalpdf_translate.gmail_draft import GmailReconnectManager
+
+    gog_path = tmp_path / "gog.exe"
+    gog_path.write_bytes(b"")
+
+    class _ImmediateThread:
+        def __init__(self, target=None, **_kwargs):
+            self._target = target
+
+        def start(self) -> None:
+            if self._target is not None:
+                self._target()
+
+    # 1. Cancel running reconnect terminates process cleanly
+    class _HangingProc:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.returncode = None
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.returncode = 1
+
+        def communicate(self, timeout=None):
+            return ("", "")
+
+    proc_hang = _HangingProc()
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.subprocess.Popen", lambda *_a, **_kw: proc_hang)
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.threading.Thread", lambda *a, **kw: type("T", (), {"start": lambda self: None})())
+    mgr_cancel = GmailReconnectManager()
+    mgr_cancel.start(gog_path=gog_path, account_email="adel@example.com")
+    cancelled = mgr_cancel.cancel()
+    assert cancelled["running"] is False
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["cancelled"] is True
+    assert proc_hang.terminated is True
+
+    # 2. Failed exit code sets failed status
+    class _FailProc:
+        returncode = 2
+
+        def communicate(self, timeout=None):
+            return ("", "user cancelled")
+
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.subprocess.Popen", lambda *_a, **_kw: _FailProc())
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.threading.Thread", _ImmediateThread)
+    mgr_fail = GmailReconnectManager()
+    mgr_fail.start(gog_path=gog_path, account_email="adel@example.com")
+    snap_fail = mgr_fail.snapshot()
+    assert snap_fail["running"] is False
+    assert snap_fail["status"] == "failed"
+
+    # 3. Post-auth probe failure keeps failed status
+    class _OkProc:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ("ok", "")
+
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.subprocess.Popen", lambda *_a, **_kw: _OkProc())
+    monkeypatch.setattr(
+        "legalpdf_translate.gmail_draft.probe_gmail_account_auth",
+        lambda *_a, **_kw: (False, "Still invalid", True),
+    )
+    mgr_probe_fail = GmailReconnectManager()
+    mgr_probe_fail.start(gog_path=gog_path, account_email="adel@example.com")
+    assert mgr_probe_fail.snapshot()["status"] == "failed"
+
+    # 4. Success transitions to succeeded and invalidates auth cache
+    invalidated = {"count": 0}
+    monkeypatch.setattr(
+        "legalpdf_translate.gmail_draft.invalidate_gmail_auth_cache",
+        lambda *_a, **_kw: invalidated.__setitem__("count", invalidated["count"] + 1),
+    )
+    monkeypatch.setattr(
+        "legalpdf_translate.gmail_draft.probe_gmail_account_auth",
+        lambda *_a, **_kw: (True, "Gmail authentication verified.", False),
+    )
+    mgr_ok = GmailReconnectManager()
+    mgr_ok.start(gog_path=gog_path, account_email="adel@example.com")
+    assert mgr_ok.snapshot()["status"] == "succeeded"
+    assert invalidated["count"] >= 1
+
+
+def test_probe_gmail_account_auth_background_checking_and_cache(monkeypatch, tmp_path: Path) -> None:
+    from legalpdf_translate.gmail_draft import assess_gmail_draft_prereqs, invalidate_gmail_auth_cache
+
+    gog_path = tmp_path / "gog.exe"
+    gog_path.write_bytes(b"")
+    invalidate_gmail_auth_cache()
+    calls = {"probe": 0}
+
+    def _fake_run_gog_json(_gog: Path, args: list[str]):
+        if args[:3] == ["auth", "credentials", "list"]:
+            return {"clients": [{"client": "default"}]}
+        if args[:2] == ["auth", "list"]:
+            return {"accounts": [{"email": "adel@example.com", "services": ["gmail"]}]}
+        raise AssertionError(args)
+
+    class _SyncThread:
+        def __init__(self, target=None, **_kwargs):
+            self._target = target
+
+        def start(self) -> None:
+            # Delay execution so initial call observes non-blocking checking state; run manually later
+            pass
+
+    monkeypatch.setattr("legalpdf_translate.gmail_draft._run_gog_json", _fake_run_gog_json)
+    monkeypatch.setattr(
+        "legalpdf_translate.gmail_draft.subprocess.run",
+        lambda *_a, **_kw: (
+            calls.__setitem__("probe", calls["probe"] + 1),
+            subprocess.CompletedProcess(["gog"], 0, '{"labels":[]}', ""),
+        )[1],
+    )
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.threading.Thread", _SyncThread)
+
+    first = assess_gmail_draft_prereqs(
+        configured_gog_path=str(gog_path),
+        configured_account_email="adel@example.com",
+        check_live_auth=True,
+        allow_background_probe=True,
+    )
+    assert first.auth_state == "checking"
+    assert calls["probe"] == 0
+
+    second = assess_gmail_draft_prereqs(
+        configured_gog_path=str(gog_path),
+        configured_account_email="adel@example.com",
+        check_live_auth=True,
+        allow_background_probe=False,
+    )
+    assert second.ready is True
+    assert second.auth_state == "verified"
+    assert calls["probe"] == 1
+
+    third = assess_gmail_draft_prereqs(
+        configured_gog_path=str(gog_path),
+        configured_account_email="adel@example.com",
+        check_live_auth=True,
+        allow_background_probe=False,
+    )
+    assert third.ready is True
+    assert calls["probe"] == 1
+    invalidate_gmail_auth_cache()

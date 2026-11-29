@@ -5,6 +5,7 @@
   window.__legalPdfGmailIntakeLoaded = true;
 
   const BANNER_ID = "legalpdf-gmail-intake-banner";
+  const PICKER_ID = "legalpdf-gmail-message-picker";
   const DEBUG_TRIGGER_EVENT = "legalpdf-gmail-intake-debug-trigger";
   const DEBUG_RESULT_EVENT = "legalpdf-gmail-intake-debug-result";
 
@@ -87,18 +88,11 @@
     throw new Error("The open Gmail thread is not identifiable exactly.");
   }
 
-  function extractExactMailContext() {
-    const candidates = visibleElements("[data-message-id][data-legacy-message-id]");
-    if (candidates.length !== 1) {
-      throw new Error("Open exactly one expanded Gmail message before sending intake.");
-    }
-
-    const candidate = candidates[0];
+  function buildMailContextFromNode(candidate) {
     const messageId = candidate.getAttribute("data-legacy-message-id")?.trim() ?? "";
     if (messageId === "") {
       throw new Error("The Gmail message id is unavailable for the open message.");
     }
-
     const threadId = extractThreadId(candidate);
     const subject = document.querySelector("h2.hP")?.textContent?.trim() ?? "";
     return {
@@ -108,6 +102,130 @@
       account_email: extractAccountEmail(),
       source_gmail_url: window.location.href
     };
+  }
+
+  function summarizeCandidateNode(candidate, index) {
+    const messageId = candidate.getAttribute("data-legacy-message-id")?.trim() ?? "";
+    const senderNode = candidate.querySelector("span.gD[email], .gD");
+    const senderName = senderNode?.getAttribute("name")?.trim() || senderNode?.textContent?.trim() || "Unknown sender";
+    const senderEmail = senderNode?.getAttribute("email")?.trim() || "";
+    const senderLabel = senderEmail && senderEmail !== senderName ? `${senderName} <${senderEmail}>` : senderName;
+    const dateNode = candidate.querySelector("span.g3[title], span.g3");
+    const dateLabel = dateNode?.getAttribute("title")?.trim() || dateNode?.textContent?.trim() || "";
+    const attachmentNames = Array.from(
+      candidate.querySelectorAll("[download_url], .aZo .aV3, a[aria-label*='Download']")
+    )
+      .map((el) => (el.textContent || "").trim())
+      .filter((txt, idx, arr) => txt !== "" && !txt.startsWith("Add to Drive") && arr.indexOf(txt) === idx)
+      .slice(0, 4);
+    const bodyText = (candidate.querySelector("div.a3s")?.textContent || "").replace(/\s+/g, " ").trim();
+    const snippet = bodyText.length > 120 ? `${bodyText.slice(0, 117)}...` : bodyText;
+    return {
+      index,
+      messageId,
+      senderLabel,
+      dateLabel,
+      attachmentNames,
+      snippet,
+      context: buildMailContextFromNode(candidate)
+    };
+  }
+
+  function promptCandidatePicker(candidates, onDone) {
+    const existing = document.getElementById(PICKER_ID);
+    if (existing) {
+      existing.remove();
+    }
+    const summaries = candidates.map((node, idx) => summarizeCandidateNode(node, idx));
+    const backdrop = document.createElement("div");
+    backdrop.id = PICKER_ID;
+    backdrop.setAttribute("role", "dialog");
+    backdrop.setAttribute("aria-modal", "true");
+    backdrop.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:rgba(15,23,42,0.58);display:flex;align-items:center;justify-content:center;padding:20px;font:14px/1.4 Arial,sans-serif;";
+
+    const card = document.createElement("div");
+    card.style.cssText = "background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:14px;max-width:560px;width:100%;max-height:80vh;display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,0.45);overflow:hidden;";
+
+    const header = document.createElement("div");
+    header.style.cssText = "padding:16px 18px;border-bottom:1px solid #1e293b;display:flex;justify-content:space-between;align-items:center;gap:12px;";
+    const title = document.createElement("strong");
+    title.textContent = `Multiple expanded messages (${summaries.length}) — choose which message to import`;
+    title.style.fontSize = "15px";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.style.cssText = "background:#1e293b;color:#e2e8f0;border:1px solid #475569;border-radius:8px;padding:6px 12px;cursor:pointer;";
+    header.append(title, cancelBtn);
+
+    const list = document.createElement("div");
+    list.style.cssText = "padding:12px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;";
+
+    const cleanup = () => {
+      document.removeEventListener("keydown", onKeyDown, true);
+      backdrop.remove();
+    };
+    const finish = (result) => {
+      cleanup();
+      onDone(result);
+    };
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        finish({ ok: false, cancelled: true, message: "Gmail intake selection cancelled." });
+      }
+    };
+    cancelBtn.addEventListener("click", () => finish({ ok: false, cancelled: true, message: "Gmail intake selection cancelled." }));
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) {
+        finish({ ok: false, cancelled: true, message: "Gmail intake selection cancelled." });
+      }
+    });
+    document.addEventListener("keydown", onKeyDown, true);
+
+    summaries.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.style.cssText = "text-align:left;background:#1e293b;color:#f8fafc;border:1px solid #334155;border-radius:10px;padding:12px;cursor:pointer;display:flex;flex-direction:column;gap:4px;";
+      const topRow = document.createElement("div");
+      topRow.style.cssText = "display:flex;justify-content:space-between;gap:8px;font-weight:600;";
+      const senderSpan = document.createElement("span");
+      senderSpan.textContent = `${idx + 1}. ${item.senderLabel}`;
+      const dateSpan = document.createElement("span");
+      dateSpan.textContent = item.dateLabel;
+      dateSpan.style.cssText = "font-weight:400;color:#94a3b8;font-size:12px;white-space:nowrap;";
+      topRow.append(senderSpan, dateSpan);
+      btn.appendChild(topRow);
+
+      if (item.attachmentNames.length > 0) {
+        const attEl = document.createElement("div");
+        attEl.textContent = `Attachments (${item.attachmentNames.length}): ${item.attachmentNames.join(", ")}`;
+        attEl.style.cssText = "font-size:12px;color:#38bdf8;";
+        btn.appendChild(attEl);
+      }
+      if (item.snippet) {
+        const snipEl = document.createElement("div");
+        snipEl.textContent = item.snippet;
+        snipEl.style.cssText = "font-size:12px;color:#cbd5e1;";
+        btn.appendChild(snipEl);
+      }
+      btn.addEventListener("click", () => finish({ ok: true, context: item.context }));
+      list.appendChild(btn);
+    });
+
+    card.append(header, list);
+    backdrop.appendChild(card);
+    document.documentElement.appendChild(backdrop);
+  }
+
+  function extractExactMailContext() {
+    const candidates = visibleElements("[data-message-id][data-legacy-message-id]");
+    if (candidates.length === 0) {
+      throw new Error("Open an expanded Gmail message before sending intake.");
+    }
+    if (candidates.length > 1) {
+      throw new Error("Multiple expanded Gmail messages found.");
+    }
+    return buildMailContextFromNode(candidates[0]);
   }
 
   function dispatchDebugResult(detail) {
@@ -184,6 +302,16 @@
 
     if (message.type === "gmail-intake-extract") {
       try {
+        const candidates = visibleElements("[data-message-id][data-legacy-message-id]");
+        if (candidates.length > 1) {
+          promptCandidatePicker(candidates, (result) => {
+            if (!result.ok && !result.cancelled) {
+              showBanner(result.message || "Could not select Gmail message.", "error");
+            }
+            sendResponse(result);
+          });
+          return true;
+        }
         const context = extractExactMailContext();
         sendResponse({ ok: true, context });
       } catch (error) {
