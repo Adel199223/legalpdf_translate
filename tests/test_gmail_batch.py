@@ -1116,3 +1116,50 @@ def test_write_gmail_interpretation_session_report_persists_json(tmp_path: Path)
     payload = json.loads(report_path.read_text(encoding="utf-8"))
     assert payload["session_id"] == session.session_id
     assert payload["downloaded_notice"]["filename"] == "notice.pdf"
+
+
+def test_load_gmail_message_from_intake_flags_expired_auth_and_invalidates_cache(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    gog_path = tmp_path / "gog.exe"
+    gog_path.write_text("", encoding="utf-8")
+    monkeypatch.setattr("legalpdf_translate.gmail_batch._is_windows", lambda: True)
+    monkeypatch.setattr("legalpdf_translate.gmail_batch.resolve_gog_path", lambda configured_gog_path="": gog_path)
+
+    invalidated: list[str | None] = []
+    monkeypatch.setattr(
+        "legalpdf_translate.gmail_batch.invalidate_gmail_auth_cache",
+        lambda email=None: invalidated.append(email),
+    )
+
+    def _fake_run_gog_json(gog, args):
+        if args[:3] == ["auth", "credentials", "list"]:
+            return {"clients": [{"client": "default"}]}
+        if args[:2] == ["auth", "list"]:
+            return {"accounts": [{"email": "only@example.com", "services": ["gmail"]}]}
+        raise AssertionError(args)
+
+    monkeypatch.setattr("legalpdf_translate.gmail_batch._run_gog_json", _fake_run_gog_json)
+    monkeypatch.setattr(
+        "legalpdf_translate.gmail_batch._run_capture",
+        lambda cmd: subprocess.CompletedProcess(
+            cmd,
+            1,
+            "",
+            'oauth2: cannot fetch token: 400 Bad Request {"error":"invalid_grant","error_description":"Token has been expired or revoked."}',
+        ),
+    )
+
+    result = load_gmail_message_from_intake(
+        intake_context=InboundMailContext(
+            message_id="msg-123",
+            thread_id="thread-456",
+            subject="Urgent filing",
+        ),
+    )
+
+    assert result.ok is False
+    assert result.classification == "failed"
+    assert result.auth_expired is True
+    assert invalidated == ["only@example.com"]

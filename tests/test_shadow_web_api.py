@@ -37409,3 +37409,271 @@ def test_bootstrap_shares_single_provider_state_and_unrelated_save_skips_bridge_
         )
         assert save_resp.status_code == 200
         assert bridge_sync_calls["count"] == 0
+
+
+def test_gmail_auth_status_and_reconnect_endpoints_enforce_mode_and_delegate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preflight_calls: list[bool] = []
+    reconnect_calls: list[str] = []
+
+    monkeypatch.setattr(
+        shadow_app_module,
+        "run_gmail_draft_preflight",
+        lambda *, settings_path, force_refresh=False: (
+            preflight_calls.append(force_refresh),
+            {
+                "status": "ok",
+                "normalized_payload": {
+                    "ready": True,
+                    "auth_state": "ready",
+                    "reconnect_recommended": False,
+                    "auth_checked_at": "2026-11-29T11:00:00Z",
+                    "account_email": "adel@example.com",
+                    "reconnect": {"status": "idle", "running": False, "message": ""},
+                },
+                "diagnostics": {},
+            },
+        )[1],
+    )
+    monkeypatch.setattr(
+        shadow_app_module,
+        "start_gmail_oauth_reconnect",
+        lambda *, settings_path, account_email="": (
+            reconnect_calls.append(account_email),
+            {
+                "status": "ok",
+                "normalized_payload": {"started": True, "running": True, "account_email": account_email or "adel@example.com"},
+                "diagnostics": {},
+            },
+        )[1],
+    )
+
+    with _build_app(tmp_path, monkeypatch) as client:
+        shadow_auth = client.get("/api/gmail/auth-status?mode=shadow")
+        assert shadow_auth.status_code == 200
+        assert shadow_auth.json()["normalized_payload"]["auth_state"] == "unconfigured"
+        assert preflight_calls == []
+
+        shadow_reconnect = client.post("/api/gmail/reconnect", json={"mode": "shadow", "workspace_id": "ws-1"})
+        assert shadow_reconnect.status_code == 422
+        assert "live mode" in str(shadow_reconnect.json()).lower()
+
+        live_auth = client.get("/api/gmail/auth-status?mode=live&refresh=1")
+        assert live_auth.status_code == 200
+        assert live_auth.json()["normalized_payload"]["auth_state"] == "ready"
+        assert preflight_calls == [True]
+
+        # Non-canonical build in live mode is blocked
+        noncanonical_reconnect = client.post("/api/gmail/reconnect", json={"mode": "live", "workspace_id": "gmail-intake"})
+        assert noncanonical_reconnect.status_code == 409
+        assert reconnect_calls == []
+
+        # Canonical build in live mode delegates
+        context = client.app.state.shadow_context
+        monkeypatch.setattr(
+            client.app.state,
+            "shadow_context",
+            replace(context, build_identity=_canonical_identity()),
+        )
+        canonical_reconnect = client.post(
+            "/api/gmail/reconnect",
+            json={"mode": "live", "workspace_id": "gmail-intake", "account_email": "adel@example.com"},
+        )
+        assert canonical_reconnect.status_code == 200
+        assert canonical_reconnect.json()["normalized_payload"]["started"] is True
+        assert reconnect_calls == ["adel@example.com"]
+
+
+def test_render_gmail_context_defaults_overrides_bootstrap_default_target_lang() -> None:
+    script = """
+const ui = await import(__GMAIL_CONTEXT_UI_MODULE_URL__);
+const presentation = await import(__GMAIL_CONTEXT_PRESENTATION_MODULE_URL__);
+
+function makeSelect(value, bootstrapDefault) {
+  return { value, dataset: { bootstrapDefault } };
+}
+function makeField(value = "") {
+  return { value };
+}
+
+const bootNodes = {
+  messageId: makeField(),
+  threadId: makeField(),
+  subject: makeField(),
+  accountEmail: makeField(),
+  outputDir: makeField(),
+  targetLang: makeSelect("EN", "true"),
+};
+ui.renderGmailContextDefaultsInto(bootNodes, presentation.buildGmailContextDefaultsPresentation({
+  defaults: { target_lang: "AR", default_output_dir: "C:/Out" },
+}));
+
+const userNodes = {
+  messageId: makeField(),
+  threadId: makeField(),
+  subject: makeField(),
+  accountEmail: makeField(),
+  outputDir: makeField(),
+  targetLang: makeSelect("FR", "false"),
+};
+ui.renderGmailContextDefaultsInto(userNodes, presentation.buildGmailContextDefaultsPresentation({
+  defaults: { target_lang: "AR" },
+}));
+
+console.log(JSON.stringify({
+  bootLang: bootNodes.targetLang.value,
+  bootFlag: bootNodes.targetLang.dataset.bootstrapDefault,
+  userLang: userNodes.targetLang.value,
+  userFlag: userNodes.targetLang.dataset.bootstrapDefault,
+}));
+"""
+    results = run_browser_esm_json_probe(
+        script,
+        {
+            "__GMAIL_CONTEXT_UI_MODULE_URL__": "gmail_context_ui.js",
+            "__GMAIL_CONTEXT_PRESENTATION_MODULE_URL__": "gmail_context_presentation.js",
+        },
+        timeout_seconds=30,
+    )
+    assert results == {
+        "bootLang": "AR",
+        "bootFlag": "false",
+        "userLang": "FR",
+        "userFlag": "false",
+    }
+
+
+def test_gmail_reconnect_cancel_extension_sync_and_preview_reply_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancel_calls = {"count": 0}
+    monkeypatch.setattr(
+        shadow_app_module,
+        "cancel_gmail_oauth_reconnect",
+        lambda: (
+            cancel_calls.__setitem__("count", cancel_calls["count"] + 1),
+            {"status": "ok", "normalized_payload": {"ok": True, "running": False, "status": "cancelled"}, "diagnostics": {}},
+        )[1],
+    )
+    monkeypatch.setattr(
+        shadow_app_module,
+        "sync_loaded_edge_extensions",
+        lambda: {"ok": True, "synced_targets": ["C:/EdgeTarget"], "skipped_targets": [], "reason": "synced"},
+    )
+
+    with _build_app(tmp_path, monkeypatch) as client:
+        shadow_cancel = client.post("/api/gmail/reconnect/cancel", json={"mode": "shadow", "workspace_id": "ws-1"})
+        assert shadow_cancel.status_code == 422
+
+        noncanonical_cancel = client.post("/api/gmail/reconnect/cancel", json={"mode": "live", "workspace_id": "gmail-intake"})
+        assert noncanonical_cancel.status_code == 409
+
+        context = client.app.state.shadow_context
+        monkeypatch.setattr(
+            client.app.state,
+            "shadow_context",
+            replace(context, build_identity=_canonical_identity()),
+        )
+        canonical_cancel = client.post("/api/gmail/reconnect/cancel", json={"mode": "live", "workspace_id": "gmail-intake"})
+        assert canonical_cancel.status_code == 200
+        assert canonical_cancel.json()["normalized_payload"]["status"] == "cancelled"
+        assert cancel_calls["count"] == 1
+
+        ext_sync = client.post("/api/gmail/extension-sync", json={"mode": "shadow", "workspace_id": "ws-1"})
+        assert ext_sync.status_code == 200
+        assert ext_sync.json()["normalized_payload"]["synced_targets"] == ["C:/EdgeTarget"]
+
+        monkeypatch.setattr(
+            client.app.state.shadow_context.gmail_sessions,
+            "preview_batch_reply",
+            lambda **_kw: {
+                "status": "ok",
+                "normalized_payload": {
+                    "unsent_draft_only": True,
+                    "to_email": "cuba.judicial@tribunais.org.pt",
+                    "subject": "Pedido de tradução",
+                    "attachments": ["traduzir_AR.docx", "Requerimento_Honorarios.pdf"],
+                    "body": "Bom dia,\n\nEnvio em anexo a tradução solicitada e o requerimento de honorários.",
+                },
+                "diagnostics": {},
+            },
+        )
+        preview_resp = client.post("/api/gmail/batch/preview-reply", json={"mode": "shadow", "workspace_id": "ws-1"})
+        assert preview_resp.status_code == 200
+        assert preview_resp.json()["normalized_payload"]["unsent_draft_only"] is True
+        assert preview_resp.json()["normalized_payload"]["to_email"] == "cuba.judicial@tribunais.org.pt"
+
+
+def test_save_translation_row_deduplicates_matching_run_id_and_target_lang(tmp_path: Path) -> None:
+    from legalpdf_translate import translation_service
+
+    settings_path = tmp_path / "settings.json"
+    db_path = tmp_path / "job_log.sqlite3"
+    seed = {
+        "case_number": "154/26.6GACUB",
+        "case_entity": "Cuba Court",
+        "case_city": "Cuba",
+        "court_email": "cuba.judicial@tribunais.org.pt",
+        "translation_date": "2026-11-29",
+        "run_id": "run-dedup-001",
+        "target_lang": "AR",
+        "lang": "AR",
+        "pages": 5,
+        "word_count": 1000,
+        "rate_per_word": 0.027,
+        "expected_total": 27.0,
+    }
+    first = translation_service.save_translation_row(
+        settings_path=settings_path,
+        job_log_db_path=db_path,
+        form_values=dict(seed),
+        seed_payload=dict(seed),
+        row_id=None,
+    )
+    second_values = dict(seed)
+    second_values["word_count"] = 1253
+    second = translation_service.save_translation_row(
+        settings_path=settings_path,
+        job_log_db_path=db_path,
+        form_values=second_values,
+        seed_payload=dict(seed),
+        row_id=None,
+    )
+    assert first["saved_result"]["row_id"] == second["saved_result"]["row_id"]
+    rows = translation_service.list_translation_history(db_path=db_path)
+    assert len(rows) == 1
+    assert int(rows[0]["row"]["word_count"]) == 1253
+
+
+def test_ux_controls_present_and_safe_dom_in_html_and_js() -> None:
+    root = Path(__file__).resolve().parents[1] / "src" / "legalpdf_translate" / "shadow_web"
+    html = (root / "templates" / "index.html").read_text(encoding="utf-8")
+    gmail_js = (root / "static" / "gmail.js").read_text(encoding="utf-8")
+    translation_js = (root / "static" / "translation.js").read_text(encoding="utf-8")
+    power_tools_js = (root / "static" / "power-tools.js").read_text(encoding="utf-8")
+
+    for element_id in (
+        "translation-active-progress-bar",
+        "gmail-reconnect-cancel-btn",
+        "settings-gmail-reconnect-cancel",
+        "settings-sync-edge-extension",
+        "gmail-review-start-scope",
+        "gmail-preview-page-scope",
+        "gmail-preview-reset-start-page",
+        "gmail-confirm-review-panel",
+        "translation-save-fee-summary",
+        "translation-expand-fee-details",
+        "gmail-batch-draft-preview",
+    ):
+        assert f'id="{element_id}"' in html
+
+    assert "refreshBatchDraftPreview" in gmail_js
+    assert "syncGmailConfirmReviewPanel" in gmail_js
+    assert "renderStickyTranslationProgressBar" in translation_js
+    assert "handleEdgeExtensionSync" in power_tools_js
+    assert "innerHTML" not in gmail_js
+    assert "innerHTML" not in translation_js
+    assert "innerHTML" not in power_tools_js

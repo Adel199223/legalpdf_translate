@@ -290,11 +290,19 @@ export function buildGmailSelectionStateMap({
 
   for (const attachment of normalizedAttachments) {
     const id = gmailAttachmentId(attachment);
+    const hasExplicitSelection = existingSelectionState instanceof Map
+      ? existingSelectionState.has(id)
+      : Boolean(
+          existingSelectionState
+          && typeof existingSelectionState === "object"
+          && Object.prototype.hasOwnProperty.call(existingSelectionState, id),
+        );
     const existing = selectionStateFrom(existingSelectionState, id);
     const editable = deriveGmailAttachmentStartEditable({ workflowKind, attachment });
     const pageCount = existing.pageCount;
+    const autoSelectSingle = normalizedAttachments.length === 1 && !activeSession && !hasExplicitSelection;
     next.set(id, {
-      selected: existing.selected,
+      selected: hasExplicitSelection ? existing.selected : (existing.selected || autoSelectSingle),
       startPage: clampGmailAttachmentStartPage({
         editable,
         rawValue: existing.startPage,

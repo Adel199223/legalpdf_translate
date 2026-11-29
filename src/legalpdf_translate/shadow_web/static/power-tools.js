@@ -607,6 +607,50 @@ async function handleGmailPrereqs() {
   applySettingsActionPresentation(buildSettingsGmailPrereqsActionPresentation(payload));
 }
 
+async function handleGmailReconnect() {
+  const accountEmail = fieldValue("settings-gmail-account-email").trim();
+  const payload = await fetchJson("/api/gmail/reconnect", appState, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ account_email: accountEmail }),
+  });
+  const np = payload?.normalized_payload || {};
+  setPanelStatus("settings", np.ok ? "ok" : "warn", String(np.message || "Google sign-in launched."));
+  qs("settings-gmail-reconnect-cancel")?.classList.toggle("hidden", !np.running);
+}
+
+async function handleGmailReconnectCancel() {
+  const payload = await fetchJson("/api/gmail/reconnect/cancel", appState, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  const np = payload?.normalized_payload || {};
+  setPanelStatus("settings", "warn", String(np.message || "Google OAuth reconnect cancelled."));
+  qs("settings-gmail-reconnect-cancel")?.classList.add("hidden");
+}
+
+async function handleEdgeExtensionSync() {
+  const payload = await fetchJson("/api/gmail/extension-sync", appState, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  const np = payload?.normalized_payload || {};
+  const syncedCount = Array.isArray(np.synced_paths) ? np.synced_paths.length : 0;
+  const unchangedCount = Array.isArray(np.unchanged_paths) ? np.unchanged_paths.length : 0;
+  const errorCount = Array.isArray(np.errors) ? np.errors.length : 0;
+  const summary = np.ok
+    ? (syncedCount > 0
+      ? `Synced Edge extension files across ${syncedCount} Edge target(s). Reload extension in edge://extensions if Edge was open.`
+      : (unchangedCount > 0
+        ? `Edge extension targets (${unchangedCount}) are already in sync with canonical main.`
+        : "Edge extension targets are already in sync with canonical main."))
+    : `Edge extension sync did not complete (${errorCount ? String(np.errors[0]) : String(np.reason || "failed")}).`;
+  setPanelStatus("settings", np.ok ? "ok" : "warn", summary);
+  setDiagnostics("settings-test", payload, { hint: summary, open: !np.ok });
+}
+
 async function handleGlossarySave() {
   const body = collectGlossaryPayload();
   const payload = await fetchJson("/api/power-tools/glossary/save", appState, {
@@ -974,6 +1018,60 @@ export function initializePowerToolsUi() {
             panelSlot: "settings",
             diagnosticsSlot: "settings-test",
             fallback: "Gmail prerequisite check failed.",
+          });
+        }
+      },
+    );
+  });
+
+  qs("settings-reconnect-gmail")?.addEventListener("click", async () => {
+    await runWithBusy(
+      [...settingsActionButtons, "settings-reconnect-gmail"],
+      { "settings-reconnect-gmail": "Connecting..." },
+      async () => {
+        try {
+          await handleGmailReconnect();
+        } catch (error) {
+          applyActionFailureFeedback(error, {
+            panelSlot: "settings",
+            diagnosticsSlot: "settings-test",
+            fallback: "Gmail reconnect launch failed.",
+          });
+        }
+      },
+    );
+  });
+
+  qs("settings-gmail-reconnect-cancel")?.addEventListener("click", async () => {
+    await runWithBusy(
+      [...settingsActionButtons, "settings-gmail-reconnect-cancel"],
+      { "settings-gmail-reconnect-cancel": "Cancelling..." },
+      async () => {
+        try {
+          await handleGmailReconnectCancel();
+        } catch (error) {
+          applyActionFailureFeedback(error, {
+            panelSlot: "settings",
+            diagnosticsSlot: "settings-test",
+            fallback: "Failed to cancel Gmail reconnect.",
+          });
+        }
+      },
+    );
+  });
+
+  qs("settings-sync-edge-extension")?.addEventListener("click", async () => {
+    await runWithBusy(
+      [...settingsActionButtons, "settings-sync-edge-extension"],
+      { "settings-sync-edge-extension": "Syncing..." },
+      async () => {
+        try {
+          await handleEdgeExtensionSync();
+        } catch (error) {
+          applyActionFailureFeedback(error, {
+            panelSlot: "settings",
+            diagnosticsSlot: "settings-test",
+            fallback: "Edge extension sync failed.",
           });
         }
       },

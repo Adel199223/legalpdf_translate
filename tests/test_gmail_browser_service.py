@@ -1832,3 +1832,118 @@ def test_finalize_interpretation_propagates_structured_validation_errors(tmp_pat
         assert exc.city == "Beja"
     else:
         raise AssertionError("Expected structured interpretation validation error")
+
+
+def test_confirm_current_batch_translation_duplicate_retry_is_idempotent_and_preview_reply_is_side_effect_free(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from .test_translation_completion_metrics import completion_job, completion_seed, write_docx
+    from legalpdf_translate import translation_service
+    import legalpdf_translate.gmail_browser_service as gmail_service
+
+    monkeypatch.setattr(translation_service, "build_translation_capability_flags", lambda **_: {})
+    monkeypatch.setattr(gmail_service, "build_gmail_browser_capability_flags", lambda **_: {})
+    loaded = _load_result(
+        message_id="msg-idem",
+        thread_id="thread-idem",
+        subject="Pedido de tradução",
+        account_email="adel@example.com",
+        attachment_ids=("att-1",),
+    )
+    source = tmp_path / "traduzir.pdf"
+    source.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    attachment = DownloadedGmailAttachment(
+        candidate=loaded.message.attachments[0],
+        saved_path=source,
+        start_page=1,
+        page_count=1,
+    )
+    session = GmailBatchSession(
+        intake_context=loaded.intake_context,
+        message=loaded.message,
+        gog_path=loaded.gog_path,
+        account_email=loaded.account_email,
+        downloaded_attachments=(attachment,),
+        download_dir=tmp_path,
+        effective_output_dir=tmp_path / "out",
+        selected_target_lang="AR",
+    )
+    manager = GmailBrowserSessionManager()
+    manager._store_loaded_result(runtime_mode="shadow", workspace_id="idem", result=loaded)
+    manager._workspace(runtime_mode="shadow", workspace_id="idem").batch_session = session
+
+    docx = tmp_path / "traduzir_AR.docx"
+    write_docx(docx, 120)
+    job = completion_job(docx)
+    job["config"] = {"source_path": str(source), "start_page": 1}
+    seed = completion_seed(docx)
+    seed["case_number"] = "154/26.6GACUB"
+    seed["case_entity"] = "Juízo de Competência Genérica de Cuba"
+    seed["case_city"] = "Cuba"
+    seed["court_email"] = "cuba.judicial@tribunais.org.pt"
+
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(
+        json.dumps(
+            {
+                "gmail_account_email": "adel@example.com",
+                "profiles": [
+                    {
+                        "id": "p1",
+                        "first_name": "Adel",
+                        "last_name": "Belghali",
+                        "email": "adel@example.com",
+                        "document_name": "Adel Belghali",
+                        "document_name_pt": "Adel Belghali",
+                        "nif": "123456789",
+                        "iban": "PT50000000000000000000000",
+                        "postal_address": "Rua Exemplo, Beja",
+                        "city": "Beja",
+                    }
+                ],
+                "primary_profile_id": "p1",
+            }
+        ),
+        encoding="utf-8",
+    )
+    database = tmp_path / "job_log.sqlite3"
+
+    first = manager.confirm_current_batch_translation(
+        runtime_mode="shadow",
+        workspace_id="idem",
+        settings_path=settings_path,
+        job_log_db_path=database,
+        translation_jobs=SimpleNamespace(get_job=lambda _: job),
+        job_id="job-1",
+        form_values=seed,
+    )
+    second = manager.confirm_current_batch_translation(
+        runtime_mode="shadow",
+        workspace_id="idem",
+        settings_path=settings_path,
+        job_log_db_path=database,
+        translation_jobs=SimpleNamespace(get_job=lambda _: job),
+        job_id="job-1",
+        form_values=seed,
+    )
+    assert second["normalized_payload"].get("already_confirmed") is True
+    assert len(session.confirmed_items) == 1
+    assert len(translation_service.list_translation_history(db_path=database)) == 1
+    assert first["normalized_payload"]["saved_result"]["row_id"] == second["normalized_payload"]["saved_result"]["row_id"]
+
+    monkeypatch.setattr("legalpdf_translate.gmail_draft.subprocess.run", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("preview must not invoke gog")))
+    preview = manager.preview_batch_reply(
+        runtime_mode="shadow",
+        workspace_id="idem",
+        settings_path=settings_path,
+        profile_id="p1",
+        include_translator_declaration=False,
+    )
+    np = preview["normalized_payload"]
+    assert np["unsent_draft_only"] is True
+    assert np["to_email"] == "cuba.judicial@tribunais.org.pt"
+    assert np["subject"] == "Pedido de tradução"
+    assert len(np["attachments"]) == 2
+    assert np["honorarios_pdf_filename"].endswith(".pdf")
+    assert "Envio em anexo" in np["body"]

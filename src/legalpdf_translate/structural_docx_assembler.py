@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import io
+import math
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
@@ -59,6 +60,129 @@ _TERMINAL_PUNCT_RE = re.compile(r"[.:;؛?؟!…»\"”]$")
 _CONTINUATION_LIST_OR_HEADING_RE = re.compile(
     r"^\s*(?:\d{1,4}[.)]\s+|[IVXLCDM]{1,5}\.\s+|(?:أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|ثامناً|تاسعاً|عاشراً)\.|[-•▪*]\s+)"
 )
+
+
+def _xml_element_plain_text(el) -> str:
+    parts: list[str] = []
+    t_tag = qn("w:t")
+    hyph_tag = qn("w:noBreakHyphen")
+    tab_tag = qn("w:tab")
+    for node in el.iter():
+        if node.tag == t_tag and node.text:
+            parts.append(node.text)
+        elif node.tag == hyph_tag:
+            parts.append("-")
+        elif node.tag == tab_tag:
+            parts.append("\t")
+    return "".join(parts)
+
+
+def _estimate_paragraph_height_pt(p_el, *, width_pt: float, default_sz: float = 10.5) -> float:
+    p_pr = p_el.find(qn("w:pPr"))
+    before = 0.0
+    after = 0.0
+    line_mult = 1.15
+    ind_pt = 0.0
+    if p_pr is not None:
+        spacing = p_pr.find(qn("w:spacing"))
+        if spacing is not None:
+            before = int(spacing.get(qn("w:before"), "0") or 0) / 20.0
+            after = int(spacing.get(qn("w:after"), "0") or 0) / 20.0
+            ln = spacing.get(qn("w:line"))
+            rule = spacing.get(qn("w:lineRule"), "auto")
+            if ln:
+                if rule == "auto":
+                    line_mult = max(0.8, int(ln) / 240.0)
+                else:
+                    line_mult = max(0.8, (int(ln) / 20.0) / default_sz)
+        ind = p_pr.find(qn("w:ind"))
+        if ind is not None:
+            ind_pt = (
+                int(ind.get(qn("w:left"), "0") or 0) + int(ind.get(qn("w:right"), "0") or 0)
+            ) / 20.0
+    sz_vals = [
+        int(node.get(qn("w:val"), "0") or 0) / 2.0
+        for node in p_el.findall(f".//{qn('w:rPr')}/{qn('w:sz')}")
+    ]
+    sz = max(sz_vals) if sz_vals else default_sz
+    txt = _xml_element_plain_text(p_el).strip()
+    if not txt:
+        return before + after + sz * line_mult * 0.5
+    rtl_count = sum(1 for ch in txt if "\u0600" <= ch <= "\u06ff" or "\u0590" <= ch <= "\u05ff")
+    alpha_count = sum(1 for ch in txt if not ch.isspace())
+    rtl_dominant = alpha_count > 0 and (rtl_count / alpha_count) >= 0.35
+    avg_char_w = sz * (0.39 if rtl_dominant else 0.48)
+    avail_w = max(60.0, width_pt - ind_pt)
+    chars_per_line = max(10.0, avail_w / max(1.0, avg_char_w))
+    lines = max(1, math.ceil(len(txt) / chars_per_line))
+    return before + after + lines * sz * line_mult
+
+
+def _paragraph_has_explicit_page_break(p_el) -> bool:
+    p_pr = p_el.find(qn("w:pPr"))
+    if p_pr is not None and p_pr.find(qn("w:pageBreakBefore")) is not None:
+        return True
+    br_type_attr = qn("w:type")
+    for br in p_el.iter(qn("w:br")):
+        if br.get(br_type_attr) == "page":
+            return True
+    return False
+
+
+def _estimate_generated_section_pages(
+    body_elements: Sequence[Any],
+    *,
+    usable_width_pt: float,
+    usable_height_pt: float,
+) -> int:
+    effective_h = max(120.0, usable_height_pt)
+    effective_w = max(120.0, usable_width_pt)
+    p_tag = qn("w:p")
+    tbl_tag = qn("w:tbl")
+    tr_tag = qn("w:tr")
+    tc_tag = qn("w:tc")
+    tc_pr_tag = qn("w:tcPr")
+    tc_w_tag = qn("w:tcW")
+    w_attr = qn("w:w")
+    type_attr = qn("w:type")
+
+    spans: list[list[Any]] = [[]]
+    for el in body_elements:
+        if el.tag == p_tag and _paragraph_has_explicit_page_break(el):
+            if spans[-1]:
+                spans.append([])
+            if _xml_element_plain_text(el).strip():
+                spans[-1].append(el)
+            continue
+        spans[-1].append(el)
+
+    total_pages = 0
+    for span in spans:
+        if not span:
+            continue
+        span_h = 0.0
+        for el in span:
+            if el.tag == p_tag:
+                span_h += _estimate_paragraph_height_pt(el, width_pt=effective_w)
+            elif el.tag == tbl_tag:
+                for tr in el.findall(tr_tag):
+                    tcs = tr.findall(tc_tag)
+                    row_h = 0.0
+                    for tc in tcs:
+                        tc_pr = tc.find(tc_pr_tag)
+                        tc_w = tc_pr.find(tc_w_tag) if tc_pr is not None else None
+                        if tc_w is not None and tc_w.get(type_attr, "dxa") == "dxa":
+                            cw = int(tc_w.get(w_attr, "0") or 0) / 20.0
+                        else:
+                            cw = effective_w / max(1, len(tcs))
+                        ch = sum(
+                            _estimate_paragraph_height_pt(p, width_pt=max(60.0, cw - 8.0), default_sz=9.5)
+                            for p in tc.findall(p_tag)
+                        )
+                        row_h = max(row_h, ch + 4.0)
+                    span_h += row_h
+        total_pages += max(1, math.ceil(span_h / effective_h))
+    return max(1, total_pages)
 
 
 def _protect_atomic_hyphens(text: str) -> str:
@@ -517,7 +641,33 @@ def _render_styled_paragraph(
 
     runs_list = spec.effective_runs()
     for run_idx, run_spec in enumerate(runs_list):
-        if not unwrap_internal_placeholders(run_spec.text).strip():
+        plain_run = unwrap_internal_placeholders(run_spec.text)
+        if not plain_run.strip():
+            if (
+                rtl
+                and plain_run
+                and 0 < run_idx < len(runs_list) - 1
+                and unwrap_internal_placeholders(runs_list[run_idx - 1].text).strip()
+                and unwrap_internal_placeholders(runs_list[run_idx + 1].text).strip()
+                and not unwrap_internal_placeholders(runs_list[run_idx - 1].text)[-1].isspace()
+                and not unwrap_internal_placeholders(runs_list[run_idx + 1].text)[0].isspace()
+            ):
+                start_idx = len(paragraph.runs)
+                _append_block_text(
+                    paragraph,
+                    " ",
+                    lang=lang,
+                    strip_bidi_controls=strip_bidi_controls,
+                    bold=run_spec.bold or spec.item_type in {"title", "heading_1"},
+                    italic=run_spec.italic,
+                )
+                for added in paragraph.runs[start_idx:]:
+                    _apply_run_typography(
+                        added,
+                        font_name=font_name,
+                        size_pt=size_pt,
+                        underline=run_spec.underline,
+                    )
             continue
         token_text = _prepare_structural_render_text(_cap_signature_underscores(run_spec.text), rtl=rtl)
         if (
@@ -530,25 +680,54 @@ def _render_styled_paragraph(
             next_plain = unwrap_internal_placeholders(runs_list[run_idx + 1].text).lstrip()
             if next_plain and re.match(r"^[A-Za-zÀ-ÖØ-öø-ÿ]", next_plain):
                 token_text = f"{token_text} "
-        start_idx = len(paragraph.runs)
-        _append_block_text(
-            paragraph,
-            token_text,
-            lang=lang,
-            strip_bidi_controls=strip_bidi_controls,
-            bold=run_spec.bold or spec.item_type in {"title", "heading_1"},
-            italic=run_spec.italic,
-        )
-        for added in paragraph.runs[start_idx:]:
-            _apply_run_typography(
-                added,
-                font_name=font_name,
-                size_pt=size_pt,
-                underline=run_spec.underline,
+        segments_to_emit: list[tuple[str, bool]] = [(token_text, False)]
+        if rtl:
+            lead_len = len(token_text) - len(token_text.lstrip(" \t\u00a0"))
+            trail_len = len(token_text) - len(token_text.rstrip(" \t\u00a0"))
+            if (lead_len or trail_len) and lead_len + trail_len < len(token_text):
+                lead_ws = token_text[:lead_len]
+                trail_ws = token_text[len(token_text) - trail_len :] if trail_len else ""
+                core_text = token_text[lead_len : len(token_text) - trail_len] if trail_len else token_text[lead_len:]
+                core_plain = unwrap_internal_placeholders(core_text)
+                first_dir = next(
+                    (c for c in (_classify_directional_char(ch) for ch in core_plain) if c in {"rtl", "ltr"}),
+                    "",
+                )
+                last_dir = next(
+                    (c for c in (_classify_directional_char(ch) for ch in reversed(core_plain)) if c in {"rtl", "ltr"}),
+                    "",
+                )
+                split_lead = lead_ws if (lead_ws and first_dir == "ltr") else ""
+                split_trail = trail_ws if (trail_ws and last_dir == "ltr") else ""
+                if split_lead or split_trail:
+                    middle = f"{'' if split_lead else lead_ws}{core_text}{'' if split_trail else trail_ws}"
+                    segments_to_emit = []
+                    if split_lead:
+                        segments_to_emit.append((split_lead, True))
+                    segments_to_emit.append((middle, False))
+                    if split_trail:
+                        segments_to_emit.append((split_trail, True))
+        for seg_text, is_boundary_ws in segments_to_emit:
+            start_idx = len(paragraph.runs)
+            _append_block_text(
+                paragraph,
+                seg_text,
+                lang=lang,
+                strip_bidi_controls=strip_bidi_controls,
+                bold=run_spec.bold or spec.item_type in {"title", "heading_1"},
+                italic=run_spec.italic,
             )
-            if pure_ltr_alnum_num_line and added.text and not added.text.startswith(_LRM):
-                added.text = f"{_LRM}{added.text.strip(_LRM)}{_LRM}"
-            _materialize_nobreak_hyphens(added)
+            for added in paragraph.runs[start_idx:]:
+                _apply_run_typography(
+                    added,
+                    font_name=font_name,
+                    size_pt=size_pt,
+                    underline=run_spec.underline,
+                )
+                if not is_boundary_ws and pure_ltr_alnum_num_line and added.text and not added.text.startswith(_LRM):
+                    added.text = f"{_LRM}{added.text.strip(_LRM)}{_LRM}"
+                if not is_boundary_ws:
+                    _materialize_nobreak_hyphens(added)
 
 
 def _insert_word_field(
@@ -558,6 +737,7 @@ def _insert_word_field(
     font_name: str,
     size_pt: float,
     ltr_run: bool = False,
+    initial_text: str = "1",
 ) -> None:
     begin = OxmlElement("w:fldChar")
     begin.set(qn("w:fldCharType"), "begin")
@@ -576,7 +756,7 @@ def _insert_word_field(
         r = paragraph.add_run("")
         _apply_run_typography(r, font_name=font_name, size_pt=size_pt)
         r._r.append(child)
-    val_run = paragraph.add_run("1")
+    val_run = paragraph.add_run(str(initial_text or "1"))
     _apply_run_typography(val_run, font_name=font_name, size_pt=size_pt)
     if ltr_run:
         _set_ltr_run_props(val_run)
@@ -599,6 +779,7 @@ def _add_footer_page_counter(
     font_name: str,
     size_pt: float,
     use_section_pages: bool = False,
+    total_initial_text: str = "1",
 ) -> None:
     rtl = _is_rtl_target_lang(lang)
     force_ltr_slash = rtl and _is_pure_ltr_slash_counter(template)
@@ -615,7 +796,14 @@ def _add_footer_page_counter(
         sub_parts = part.split("{total}")
         for t_idx, sub in enumerate(sub_parts):
             if t_idx > 0:
-                _insert_word_field(paragraph, total_field, font_name=font_name, size_pt=size_pt, ltr_run=force_ltr_slash)
+                _insert_word_field(
+                    paragraph,
+                    total_field,
+                    font_name=font_name,
+                    size_pt=size_pt,
+                    ltr_run=force_ltr_slash,
+                    initial_text=total_initial_text,
+                )
             if force_ltr_slash and sub:
                 r = paragraph.add_run(unwrap_internal_placeholders(sub))
                 _apply_run_typography(r, font_name=font_name, size_pt=size_pt, color=RGBColor(0x40, 0x40, 0x40))
@@ -841,6 +1029,7 @@ def _render_stationery_footer(
     font_name: str,
     footer_part=None,
     use_section_pages: bool = False,
+    total_initial_text: str = "1",
 ) -> None:
     target_part = section.footer if footer_part is None else footer_part
     _clear_header_footer_part(target_part)
@@ -892,6 +1081,7 @@ def _render_stationery_footer(
             font_name=font_name,
             size_pt=8.0,
             use_section_pages=use_section_pages,
+            total_initial_text=total_initial_text,
         )
 
 
@@ -941,7 +1131,7 @@ def _configure_structural_section(
             or doc.header_stationery.top_left_stamp_lines
             or doc.header_stationery.sub_line
         ):
-            top_pt = max(72.0, min(116.0, max(doc.margins_pt.top, 76.0)))
+            top_pt = max(72.0, min(116.0, max(doc.margins_pt.top, 88.0 if doc.header_stationery.top_left_stamp_lines else 76.0)))
         else:
             top_pt = max(46.0, min(78.0, doc.margins_pt.top))
 
@@ -1376,6 +1566,60 @@ def assemble_structural_docx(
             restart_page_numbering=(sec_idx > 0),
         )
 
+        prev_body_element_ids = {id(child) for child in document._element.body}
+        seen_meta_signatures: set[str] = set()
+        _normalize_section_page_seams(group, stripped_regions_by_member)
+        for member_idx, bundle in enumerate(group):
+            if member_idx > 0 and page_breaks:
+                prev_doc = group[member_idx - 1].document
+                cur_doc = bundle.document
+                # Allow running prose/forms with continuation_from_previous=True to flow smoothly
+                # across Word page boundaries unless archetype switches or explicit fresh sub-page starts.
+                should_break = (
+                    not cur_doc.continuation_from_previous
+                    or cur_doc.page_archetype != prev_doc.page_archetype
+                )
+                if should_break:
+                    document.add_page_break()
+            regions_for_member = stripped_regions_by_member.get(member_idx, bundle.document.regions)
+            for region in regions_for_member:
+                if region.kind == "metadata_rule_band":
+                    sig = "|".join(
+                        " ".join(p.plain_text().split())
+                        for c in region.metadata_cells
+                        for p in c.paragraphs
+                    )
+                    if sig and member_idx > 0 and bundle.document.continuation_from_previous and sig in seen_meta_signatures:
+                        continue
+                    if sig:
+                        seen_meta_signatures.add(sig)
+                _render_region(
+                    document,
+                    region,
+                    usable_twips=usable_twips,
+                    lang=lang,
+                    strip_bidi_controls=strip_bidi_controls,
+                    font_name=font_name,
+                    sizes_map=sizes_map,
+                    top_left_crest_asset=None,
+                    compact=(bundle.document.page_archetype in {"citius_notification", "form_record"}),
+                )
+
+        section_body_elements = [
+            child
+            for child in document._element.body
+            if child.tag != qn("w:sectPr") and id(child) not in prev_body_element_ids
+        ]
+        estimated_section_pages = _estimate_generated_section_pages(
+            section_body_elements,
+            usable_width_pt=usable_twips / _MARGIN_TWIPS_PER_PT,
+            usable_height_pt=max(
+                120.0,
+                float(section.page_height.pt) - float(section.top_margin.pt) - float(section.bottom_margin.pt),
+            ),
+        )
+        total_initial_text = str(estimated_section_pages)
+
         if different_first_page:
             _render_stationery_header(
                 section,
@@ -1418,6 +1662,7 @@ def assemble_structural_docx(
                 font_name=font_name,
                 footer_part=section.first_page_footer,
                 use_section_pages=use_section_pages,
+                total_initial_text=total_initial_text,
             )
             _render_stationery_footer(
                 section,
@@ -1427,6 +1672,7 @@ def assemble_structural_docx(
                 font_name=font_name,
                 footer_part=section.footer,
                 use_section_pages=use_section_pages,
+                total_initial_text=total_initial_text,
             )
         else:
             _render_stationery_header(
@@ -1445,45 +1691,8 @@ def assemble_structural_docx(
                 strip_bidi_controls=strip_bidi_controls,
                 font_name=font_name,
                 use_section_pages=use_section_pages,
+                total_initial_text=total_initial_text,
             )
-
-        seen_meta_signatures: set[str] = set()
-        _normalize_section_page_seams(group, stripped_regions_by_member)
-        for member_idx, bundle in enumerate(group):
-            if member_idx > 0 and page_breaks:
-                prev_doc = group[member_idx - 1].document
-                cur_doc = bundle.document
-                # Allow running prose/forms with continuation_from_previous=True to flow smoothly
-                # across Word page boundaries unless archetype switches or explicit fresh sub-page starts.
-                should_break = (
-                    not cur_doc.continuation_from_previous
-                    or cur_doc.page_archetype != prev_doc.page_archetype
-                )
-                if should_break:
-                    document.add_page_break()
-            regions_for_member = stripped_regions_by_member.get(member_idx, bundle.document.regions)
-            for region in regions_for_member:
-                if region.kind == "metadata_rule_band":
-                    sig = "|".join(
-                        " ".join(p.plain_text().split())
-                        for c in region.metadata_cells
-                        for p in c.paragraphs
-                    )
-                    if sig and member_idx > 0 and bundle.document.continuation_from_previous and sig in seen_meta_signatures:
-                        continue
-                    if sig:
-                        seen_meta_signatures.add(sig)
-                _render_region(
-                    document,
-                    region,
-                    usable_twips=usable_twips,
-                    lang=lang,
-                    strip_bidi_controls=strip_bidi_controls,
-                    font_name=font_name,
-                    sizes_map=sizes_map,
-                    top_left_crest_asset=None,
-                    compact=(bundle.document.page_archetype in {"citius_notification", "form_record"}),
-                )
 
     body_paragraphs = list(document._element.body.iter(qn("w:p")))
     visible_paragraphs = sum(

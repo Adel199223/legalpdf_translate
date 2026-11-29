@@ -1263,3 +1263,38 @@ console.log(JSON.stringify({
         "review_event_id": f"evt-{malicious}",
         "message_signature": f"sig-{malicious}",
     }
+
+
+def test_build_gmail_selection_state_single_attachment_auto_selects_and_respects_explicit_uncheck() -> None:
+    script = """
+const reviewModule = await import(__GMAIL_REVIEW_MODULE_URL__);
+const singleAtt = {{ attachment_id: "att-single", mime_type: "application/pdf", filename: "traduzir.pdf" }};
+const freshSingle = Object.fromEntries(reviewModule.buildGmailSelectionStateMap({{
+  attachments: [singleAtt],
+  existingSelectionState: new Map(),
+  workflowKind: "translation",
+}}).entries());
+const uncheckedSingle = Object.fromEntries(reviewModule.buildGmailSelectionStateMap({{
+  attachments: [singleAtt],
+  existingSelectionState: new Map([["att-single", {{ selected: false, startPage: 2, pageCount: 5 }}]]),
+  workflowKind: "translation",
+}}).entries());
+const secondAtt = {{ attachment_id: "att-two", mime_type: "application/pdf", filename: "second.pdf" }};
+const freshMulti = Object.fromEntries(reviewModule.buildGmailSelectionStateMap({{
+  attachments: [singleAtt, secondAtt],
+  existingSelectionState: new Map(),
+  workflowKind: "translation",
+}}).entries());
+console.log(JSON.stringify({{ freshSingle, uncheckedSingle, freshMulti }}));
+""".replace("{{", "{").replace("}}", "}")
+    results = run_browser_esm_json_probe(
+        script,
+        {"__GMAIL_REVIEW_MODULE_URL__": "gmail_review_state.js"},
+        timeout_seconds=20,
+    )
+    assert results["freshSingle"] == {"att-single": {"selected": True, "startPage": 1, "pageCount": 0}}
+    assert results["uncheckedSingle"] == {"att-single": {"selected": False, "startPage": 2, "pageCount": 5}}
+    assert results["freshMulti"] == {
+        "att-single": {"selected": False, "startPage": 1, "pageCount": 0},
+        "att-two": {"selected": False, "startPage": 1, "pageCount": 0},
+    }

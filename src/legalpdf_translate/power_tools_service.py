@@ -50,7 +50,11 @@ from .config import (
     GEMINI_MODEL,
 )
 from .gemini_client import normalize_gemini_thinking_level
-from .gmail_draft import assess_gmail_draft_prereqs
+from .gmail_draft import (
+    assess_gmail_draft_prereqs,
+    default_gmail_reconnect_manager,
+    resolve_gog_path,
+)
 from .gmail_focus_host import (
     clear_native_host_diagnostics_cache,
     inspect_edge_native_host,
@@ -1359,21 +1363,89 @@ def run_ocr_provider_test(*, settings_path: Path) -> dict[str, object]:
     )
 
 
-def run_gmail_draft_preflight(*, settings_path: Path) -> dict[str, object]:
+def run_gmail_draft_preflight(*, settings_path: Path, force_refresh: bool = False) -> dict[str, object]:
     gui = load_gui_settings_from_path(settings_path)
     prereqs = assess_gmail_draft_prereqs(
         configured_gog_path=str(gui.get("gmail_gog_path", "") or ""),
         configured_account_email=str(gui.get("gmail_account_email", "") or ""),
+        check_live_auth=True,
+        allow_background_probe=False,
+        force_refresh=force_refresh,
     )
+    reconnect = default_gmail_reconnect_manager().snapshot()
+    auth_state = str(getattr(prereqs, "auth_state", "unknown") or "unknown")
     return {
         "status": "ok" if prereqs.ready else "unavailable",
         "normalized_payload": {
             "ready": bool(prereqs.ready),
+            "auth_state": auth_state,
+            "reconnect_recommended": bool(getattr(prereqs, "reconnect_recommended", False)),
+            "auth_checked_at": str(getattr(prereqs, "auth_checked_at", "") or ""),
             "message": prereqs.message,
             "gog_path": _safe_path_text(prereqs.gog_path),
             "account_email": str(prereqs.account_email or ""),
             "accounts": list(prereqs.accounts),
+            "reconnect": reconnect,
         },
+        "diagnostics": {},
+    }
+
+
+def start_gmail_oauth_reconnect(
+    *,
+    settings_path: Path,
+    account_email: str = "",
+) -> dict[str, object]:
+    gui = load_gui_settings_from_path(settings_path)
+    configured_gog = str(gui.get("gmail_gog_path", "") or "")
+    configured_email = account_email.strip() or str(gui.get("gmail_account_email", "") or "").strip()
+    prereqs = assess_gmail_draft_prereqs(
+        configured_gog_path=configured_gog,
+        configured_account_email=configured_email,
+        check_live_auth=False,
+    )
+    gog_path = prereqs.gog_path or resolve_gog_path(configured_gog_path=configured_gog)
+    if gog_path is None:
+        return {
+            "status": "unavailable",
+            "normalized_payload": {
+                "ok": False,
+                "started": False,
+                "status": "unavailable",
+                "message": "Windows gog.exe not found. Configure Gmail helper path in Settings first.",
+            },
+            "diagnostics": {},
+        }
+    target_email = configured_email or str(prereqs.account_email or "").strip()
+    if not target_email and len(prereqs.accounts) == 1:
+        target_email = prereqs.accounts[0]
+    if not target_email:
+        return {
+            "status": "failed",
+            "normalized_payload": {
+                "ok": False,
+                "started": False,
+                "status": "failed",
+                "message": "Set a Gmail account email before starting Google OAuth reconnect.",
+            },
+            "diagnostics": {},
+        }
+    reconnect_result = default_gmail_reconnect_manager().start(
+        gog_path=gog_path,
+        account_email=target_email,
+    )
+    return {
+        "status": "ok",
+        "normalized_payload": reconnect_result,
+        "diagnostics": {},
+    }
+
+
+def cancel_gmail_oauth_reconnect() -> dict[str, object]:
+    reconnect_result = default_gmail_reconnect_manager().cancel()
+    return {
+        "status": "ok",
+        "normalized_payload": reconnect_result,
         "diagnostics": {},
     }
 

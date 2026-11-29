@@ -1541,3 +1541,197 @@ def test_phase7_completeness_validators_and_summary_signals() -> None:
     assert summary["sequence_gap_count"] == 0
     assert summary["mixed_heading_systems"] is False
     assert summary["glued_waw_latin_hits"] == 0
+
+
+def test_indirect_pdf_signature_stamp_extraction_and_runner_hints(tmp_path: Path) -> None:
+    import fitz
+    from legalpdf_translate.source_structural_evidence import extract_source_structural_evidence
+
+    pdf_path = tmp_path / "signed_notice.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((72, 120), "Tribunal Judicial de Cuba")
+
+    # Build nested indirect /AP -> /N -> /Resources /XObject -> /FRM -> /n2 stream just like Citius/PAdES stamps
+    n2_xref = doc.get_new_xref()
+    doc.update_object(n2_xref, "<< /Type /XObject /Subtype /Form /BBox [0 0 260 25] >>")
+    doc.update_stream(
+        n2_xref,
+        b"BT\n/F1 6 Tf\n(Assinado em 11-12-2026, por)Tj\n1 0 0 1 2 3 Tm\n(Maria Silva, Procuradora)Tj\nET\n",
+    )
+    frm_res_xref = doc.get_new_xref()
+    doc.update_object(frm_res_xref, f"<< /XObject << /n2 {n2_xref} 0 R >> >>")
+    frm_xref = doc.get_new_xref()
+    doc.update_object(frm_xref, f"<< /Type /XObject /Subtype /Form /BBox [0 0 260 25] /Resources {frm_res_xref} 0 R >>")
+    doc.update_stream(frm_xref, b"q 1 0 0 1 0 0 cm /n2 Do Q\n")
+    ap_res_xref = doc.get_new_xref()
+    doc.update_object(ap_res_xref, f"<< /XObject << /FRM {frm_xref} 0 R >> >>")
+    ap_n_xref = doc.get_new_xref()
+    doc.update_object(ap_n_xref, f"<< /Type /XObject /Subtype /Form /BBox [0 0 260 25] /Resources {ap_res_xref} 0 R >>")
+    doc.update_stream(ap_n_xref, b"q 1 0 0 1 0 0 cm /FRM Do Q\n")
+    ap_dict_xref = doc.get_new_xref()
+    doc.update_object(ap_dict_xref, f"<< /N {ap_n_xref} 0 R >>")
+
+    annot_xref = doc.get_new_xref()
+    doc.update_object(
+        annot_xref,
+        f"<< /Type /Annot /Subtype /Widget /FT /Sig /Rect [10 818 287 843] /AP {ap_dict_xref} 0 R >>",
+    )
+    page_xref = page.xref
+    doc.xref_set_key(page_xref, "Annots", f"[{annot_xref} 0 R]")
+    doc.save(pdf_path)
+    doc.close()
+
+    evidence = extract_source_structural_evidence(pdf_path, 0)
+    assert evidence.signature_stamp_lines == (
+        "Assinado em 11-12-2026, por",
+        "Maria Silva, Procuradora",
+    )
+    assert evidence.has_top_left_stamp is True
+    hints = evidence.prompt_hints()
+    assert hints["signature_stamp_line_count"] == 2
+    assert "signature_stamp_lines" not in hints
+
+
+def test_structural_docx_ltr_boundary_spacing_and_sectionpages_seed(tmp_path: Path) -> None:
+    from zipfile import ZipFile
+    from xml.etree import ElementTree as ET
+    from legalpdf_translate.gemini_structural_schema import (
+        FooterStationerySpec,
+        HeaderStationerySpec,
+        InlineRun,
+        PageRegionSpec,
+        PageStructuralDocument,
+        StyledParagraph,
+    )
+    from legalpdf_translate.structural_docx_assembler import StructuralPageBundle, assemble_structural_docx
+
+    def _make_bundle(page_num: int, text_runs: tuple[InlineRun, ...], *, doc_start: bool) -> StructuralPageBundle:
+        doc_ir = PageStructuralDocument(
+            page_archetype="despacho",
+            document_starts_here=doc_start,
+            header_stationery=HeaderStationerySpec(
+                present=doc_start,
+                top_left_stamp_lines=("موقع في 22-09-2026، من طرف", "أمانديو غوفيرنا") if doc_start else (),
+                center_institution_lines=("النيابة العامة",) if doc_start else (),
+            ),
+            footer_stationery=FooterStationerySpec(
+                present=True,
+                page_counter_template="{page} / {total}",
+            ),
+            regions=(
+                PageRegionSpec(
+                    kind="flow_block",
+                    flow_items=(
+                        StyledParagraph(
+                            item_type="paragraph",
+                            runs=text_runs,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        return StructuralPageBundle(page_number=page_num, document=doc_ir)
+
+    bundles = [
+        _make_bundle(
+            1,
+            (
+                InlineRun(text="السيد "),
+                InlineRun(text="HAMZAA EL MAAZOUZI "),
+                InlineRun(text="من جنسية مغربية."),
+            ),
+            doc_start=True,
+        ),
+        _make_bundle(2, (InlineRun(text="صفحة ثانية من القسم الأول."),), doc_start=False),
+        _make_bundle(3, (InlineRun(text="وثيقة مستقلة في القسم الثاني."),), doc_start=True),
+    ]
+    out_path = tmp_path / "bidi_sectionpages.docx"
+    assemble_structural_docx(bundles, out_path, lang=TargetLang.AR, page_breaks=True)
+
+    with ZipFile(out_path) as archive:
+        doc_xml = archive.read("word/document.xml").decode("utf-8")
+        footer_xmls = [
+            archive.read(name).decode("utf-8")
+            for name in archive.namelist()
+            if name.startswith("word/footer") and name.endswith(".xml")
+        ]
+
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    w_val = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val"
+    root = ET.fromstring(doc_xml)
+    target_para = next(
+        p for p in root.findall(".//w:body/w:p", ns)
+        if "HAMZAA EL MAAZOUZI" in "".join(t.text or "" for t in p.findall(".//w:t", ns))
+    )
+    run_triples = [
+        (
+            "".join(t.text or "" for t in r.findall(".//w:t", ns)),
+            r.find("w:rPr/w:rtl", ns).get(w_val) if r.find("w:rPr/w:rtl", ns) is not None else None,
+        )
+        for r in target_para.findall("w:r", ns)
+    ]
+    ltr_idx = next(i for i, (txt, rtl_v) in enumerate(run_triples) if "HAMZAA EL MAAZOUZI" in txt and rtl_v == "0")
+    assert run_triples[ltr_idx][0] == "HAMZAA EL MAAZOUZI"
+    assert run_triples[ltr_idx + 1] == (" ", "1")
+
+    # Multi-section document uses SECTIONPAGES seeded with section page count ("2" for section 1), never w:dirty
+    assert any("SECTIONPAGES" in fx and ">2<" in fx for fx in footer_xmls)
+    assert all("w:dirty" not in fx for fx in footer_xmls)
+
+
+def test_continuous_despacho_section_caches_estimated_word_pages_not_source_page_count(tmp_path: Path) -> None:
+    from zipfile import ZipFile
+    from legalpdf_translate.gemini_structural_schema import (
+        FooterStationerySpec,
+        HeaderStationerySpec,
+        PageRegionSpec,
+        PageStructuralDocument,
+        StyledParagraph,
+    )
+    from legalpdf_translate.structural_docx_assembler import StructuralPageBundle, assemble_structural_docx
+
+    def _cont_bundle(page_num: int, doc_start: bool, text: str) -> StructuralPageBundle:
+        return StructuralPageBundle(
+            page_number=page_num,
+            document=PageStructuralDocument(
+                page_archetype="despacho",
+                document_starts_here=doc_start,
+                continuation_from_previous=not doc_start,
+                header_stationery=HeaderStationerySpec(
+                    present=doc_start,
+                    center_institution_lines=("النيابة العامة",) if doc_start else (),
+                ),
+                footer_stationery=FooterStationerySpec(
+                    present=True,
+                    page_counter_template="{page} / {total}",
+                ),
+                regions=(
+                    PageRegionSpec(
+                        kind="flow_block",
+                        flow_items=(StyledParagraph(item_type="paragraph", text=text),),
+                    ),
+                ),
+            ),
+        )
+
+    bundles = [
+        _cont_bundle(1, True, "وثيقة أولى مستقلة."),
+        _cont_bundle(2, False, "فقرة قصيرة من الصفحة الثانية."),
+        _cont_bundle(3, False, "فقرة قصيرة من الصفحة الثالثة."),
+        _cont_bundle(4, False, "فقرة قصيرة من الصفحة الرابعة."),
+        _cont_bundle(5, False, "فقرة قصيرة من الصفحة الخامسة."),
+    ]
+    # Use a 1-page section 1 (doc_start=True) + 4 continuous source pages in section 2 (doc_start=True on p2)
+    bundles[1] = _cont_bundle(2, True, "فقرة أولى قصيرة في القسم الثاني.")
+    bundles[2] = _cont_bundle(3, False, "فقرة ثانية قصيرة في القسم الثاني.")
+    bundles[3] = _cont_bundle(4, False, "فقرة ثالثة قصيرة في القسم الثاني.")
+    bundles[4] = _cont_bundle(5, False, "فقرة رابعة قصيرة في القسم الثاني.")
+
+    out_path = tmp_path / "continuous_despacho_sectionpages.docx"
+    assemble_structural_docx(bundles, out_path, lang=TargetLang.AR, page_breaks=True)
+    with ZipFile(out_path) as archive:
+        footer2 = archive.read("word/footer2.xml").decode("utf-8")
+    assert "SECTIONPAGES" in footer2
+    assert ">1<" in footer2
+    assert ">4<" not in footer2

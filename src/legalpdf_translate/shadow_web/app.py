@@ -59,6 +59,7 @@ from legalpdf_translate.gmail_focus_host import (
     inspect_edge_native_host,
     prepare_gmail_intake,
     restart_canonical_browser_runtime,
+    sync_loaded_edge_extensions,
 )
 from legalpdf_translate.google_photos_oauth import (
     GooglePhotosOAuthTokenExchangeError,
@@ -126,6 +127,8 @@ from legalpdf_translate.power_tools_service import (
     clear_browser_gemini_key,
     save_browser_translation_key,
     save_glossary_workspace,
+    start_gmail_oauth_reconnect,
+    cancel_gmail_oauth_reconnect,
 )
 from legalpdf_translate.gmail_window_trace import latest_window_trace_status, update_launch_session_state
 from legalpdf_translate.translation_service import (
@@ -2827,6 +2830,121 @@ def create_shadow_app(
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    @app.get("/api/gmail/auth-status")
+    async def api_gmail_auth_status(request: Request) -> JSONResponse:
+        context = _context(request)
+        target = _active_target(request)
+        if target.mode != RUNTIME_MODE_LIVE:
+            response = JSONResponse(
+                _merge_response(
+                    context,
+                    target,
+                    {
+                        "status": "unavailable",
+                        "normalized_payload": {
+                            "ready": False,
+                            "auth_state": "unconfigured",
+                            "reconnect_recommended": False,
+                            "auth_checked_at": "",
+                            "account_email": "",
+                            "message": "Gmail live auth status is available only in live mode.",
+                            "reconnect": {"status": "idle", "running": False, "message": ""},
+                        },
+                        "diagnostics": {},
+                    },
+                )
+            )
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        refresh_raw = str(request.query_params.get("refresh", "") or "").strip().lower()
+        force_refresh = refresh_raw in {"1", "true", "yes", "on"}
+        preflight = run_gmail_draft_preflight(
+            settings_path=target.data_paths.settings_path,
+            force_refresh=force_refresh,
+        )
+        response = JSONResponse(_merge_response(context, target, preflight))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.post("/api/gmail/reconnect")
+    async def api_gmail_reconnect(request: Request) -> JSONResponse:
+        context = _context(request)
+        payload = await _json_payload_or_empty(request)
+        target = _active_target(
+            request,
+            mode_override=payload.get("mode") if isinstance(payload, dict) else None,
+            workspace_override=payload.get("workspace_id") if isinstance(payload, dict) else None,
+        )
+        if target.mode != RUNTIME_MODE_LIVE:
+            return _validation_error_response(
+                context,
+                target,
+                message="Google OAuth reconnect is available only in live mode.",
+            )
+        if _is_noncanonical_live_gmail_runtime(target=target, build_identity=context.build_identity):
+            return _noncanonical_live_gmail_block_response(
+                context,
+                target,
+                operation="gmail_reconnect",
+                status_code=409,
+            )
+        account_email = str(payload.get("account_email", "") or "").strip() if isinstance(payload, dict) else ""
+        response = start_gmail_oauth_reconnect(
+            settings_path=target.data_paths.settings_path,
+            account_email=account_email,
+        )
+        return JSONResponse(_merge_response(context, target, response))
+
+    @app.post("/api/gmail/reconnect/cancel")
+    async def api_gmail_reconnect_cancel(request: Request) -> JSONResponse:
+        context = _context(request)
+        payload = await _json_payload_or_empty(request)
+        target = _active_target(
+            request,
+            mode_override=payload.get("mode") if isinstance(payload, dict) else None,
+            workspace_override=payload.get("workspace_id") if isinstance(payload, dict) else None,
+        )
+        if target.mode != RUNTIME_MODE_LIVE:
+            return _validation_error_response(
+                context,
+                target,
+                message="Google OAuth reconnect is available only in live mode.",
+            )
+        if _is_noncanonical_live_gmail_runtime(target=target, build_identity=context.build_identity):
+            return _noncanonical_live_gmail_block_response(
+                context,
+                target,
+                operation="gmail_reconnect_cancel",
+                status_code=409,
+            )
+        response = cancel_gmail_oauth_reconnect()
+        return JSONResponse(_merge_response(context, target, response))
+
+    @app.post("/api/gmail/extension-sync")
+    async def api_gmail_extension_sync(request: Request) -> JSONResponse:
+        context = _context(request)
+        payload = await _json_payload_or_empty(request)
+        target = _active_target(
+            request,
+            mode_override=payload.get("mode") if isinstance(payload, dict) else None,
+            workspace_override=payload.get("workspace_id") if isinstance(payload, dict) else None,
+        )
+        sync_result = sync_loaded_edge_extensions()
+        ok = bool(sync_result.get("ok"))
+        status_code = 200 if ok else 409
+        return JSONResponse(
+            _merge_response(
+                context,
+                target,
+                {
+                    "status": "ok" if ok else "failed",
+                    "normalized_payload": sync_result,
+                    "diagnostics": {} if ok else {"error": sync_result.get("reason", "extension_sync_failed")},
+                },
+            ),
+            status_code=status_code,
+        )
+
     @app.post("/api/gmail/load-message")
     async def api_gmail_load_message(request: Request) -> JSONResponse:
         context = _context(request)
@@ -3137,6 +3255,31 @@ def create_shadow_app(
                 recipient_block=payload.get("recipient_block", ""),
                 include_translator_declaration=payload.get("include_translator_declaration", False),
                 translator_declaration_text=payload.get("translator_declaration_text", ""),
+            )
+        except ValueError as exc:
+            return _validation_error_response(context, target, message=str(exc))
+        return JSONResponse(_merge_response(context, target, response))
+
+    @app.post("/api/gmail/batch/preview-reply")
+    async def api_gmail_batch_preview_reply(request: Request) -> JSONResponse:
+        context = _context(request)
+        payload = await _json_payload_or_empty(request)
+        target = _active_target(
+            request,
+            mode_override=payload.get("mode") if isinstance(payload, dict) else None,
+            workspace_override=payload.get("workspace_id") if isinstance(payload, dict) else None,
+        )
+        data = payload if isinstance(payload, dict) else {}
+        try:
+            response = context.gmail_sessions.preview_batch_reply(
+                runtime_mode=target.mode,
+                workspace_id=target.workspace_id,
+                settings_path=target.data_paths.settings_path,
+                output_filename=str(data.get("output_filename", "") or "").strip() or None,
+                profile_id=str(data.get("profile_id", "") or "").strip() or None,
+                recipient_block=data.get("recipient_block", ""),
+                include_translator_declaration=bool(data.get("include_translator_declaration", False)),
+                translator_declaration_text=str(data.get("translator_declaration_text", "") or ""),
             )
         except ValueError as exc:
             return _validation_error_response(context, target, message=str(exc))

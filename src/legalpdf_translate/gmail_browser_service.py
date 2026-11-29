@@ -410,6 +410,7 @@ def _serialize_load_result(result: GmailMessageLoadResult) -> dict[str, Any]:
         "ok": bool(result.ok),
         "classification": result.classification,
         "status_message": result.status_message,
+        "auth_expired": bool(getattr(result, "auth_expired", False)),
         "gog_path": _path_text(result.gog_path),
         "account_email": result.account_email or "",
         "accounts": list(result.accounts),
@@ -565,9 +566,15 @@ def _serialize_confirmed_item(item: GmailBatchConfirmedItem) -> dict[str, Any]:
 
 
 def _serialize_draft_prereqs(prereqs: GmailPrereqStatus) -> dict[str, Any]:
+    auth_state = str(getattr(prereqs, "auth_state", "unknown") or "unknown")
+    ready = bool(prereqs.ready)
+    status = "ready" if ready else ("checking" if auth_state == "checking" else "failed")
     return {
-        "status": "ready" if bool(prereqs.ready) else "failed",
-        "ready": bool(prereqs.ready),
+        "status": status,
+        "ready": ready,
+        "auth_state": auth_state,
+        "reconnect_recommended": bool(getattr(prereqs, "reconnect_recommended", False)),
+        "auth_checked_at": str(getattr(prereqs, "auth_checked_at", "") or ""),
         "message": prereqs.message,
         "gog_path": _path_text(prereqs.gog_path),
         "account_email": prereqs.account_email or "",
@@ -1376,6 +1383,7 @@ class GmailBrowserSessionManager:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._confirm_lock = threading.RLock()
         self._workspaces: dict[tuple[str, str], _WorkspaceState] = {}
 
     def _key(self, *, runtime_mode: str, workspace_id: str) -> tuple[str, str]:
@@ -1453,7 +1461,13 @@ class GmailBrowserSessionManager:
         prereqs = assess_gmail_draft_prereqs(
             configured_gog_path=configured_gog_path,
             configured_account_email=configured_account_email,
+            check_live_auth=(str(runtime_mode or "").strip() == "live"),
+            allow_background_probe=True,
         )
+        gui_settings = load_gui_settings_from_path(settings_path)
+        default_target_lang = str(
+            gui_settings.get("default_lang") or gui_settings.get("last_lang") or "EN"
+        ).strip().upper()
         defaults = {
             "message_context": {
                 "message_id": "",
@@ -1465,7 +1479,7 @@ class GmailBrowserSessionManager:
             },
             "default_output_dir": _path_text(_default_output_dir(settings_path, outputs_dir)),
             "workflow_kind": GMAIL_WORKFLOW_TRANSLATION,
-            "target_lang": str(load_gui_settings_from_path(settings_path).get("last_lang", "EN") or "EN").strip().upper(),
+            "target_lang": default_target_lang,
         }
         if workspace.current_handoff_context:
             defaults["message_context"] = dict(workspace.current_handoff_context)
@@ -2118,15 +2132,74 @@ class GmailBrowserSessionManager:
         baseline_id: str | None = None,
         expected_delivery_generation: int | None = None,
     ) -> dict[str, Any]:
+        with self._confirm_lock:
+            return self._confirm_current_batch_translation_locked(
+                runtime_mode=runtime_mode,
+                workspace_id=workspace_id,
+                settings_path=settings_path,
+                job_log_db_path=job_log_db_path,
+                translation_jobs=translation_jobs,
+                job_id=job_id,
+                form_values=form_values,
+                row_id=row_id,
+                ordinary_layout_manager=ordinary_layout_manager,
+                baseline_id=baseline_id,
+                expected_delivery_generation=expected_delivery_generation,
+            )
+
+    def _confirm_current_batch_translation_locked(
+        self,
+        *,
+        runtime_mode: str,
+        workspace_id: str,
+        settings_path: Path,
+        job_log_db_path: Path,
+        translation_jobs: "TranslationJobManager",
+        job_id: str,
+        form_values: Mapping[str, Any],
+        row_id: object | None = None,
+        ordinary_layout_manager: Any = None,
+        baseline_id: str | None = None,
+        expected_delivery_generation: int | None = None,
+    ) -> dict[str, Any]:
         workspace = self._workspace(runtime_mode=runtime_mode, workspace_id=workspace_id)
         session = workspace.batch_session
         if session is None:
             raise ValueError("No Gmail translation batch is active in this workspace.")
-        if workspace.current_batch_index >= len(session.downloaded_attachments):
-            raise ValueError("All selected Gmail attachments have already been confirmed.")
         job = translation_jobs.get_job(job_id)
         if job is None:
             raise ValueError("Browser translation job was not found.")
+        result_precheck = job.get("result", {}) if isinstance(job.get("result"), dict) else {}
+        save_seed_precheck = result_precheck.get("save_seed")
+        seed_run_id = _clean_text(save_seed_precheck.get("run_id")) if isinstance(save_seed_precheck, Mapping) else ""
+        if seed_run_id:
+            existing_confirmed = next(
+                (item for item in session.confirmed_items if item.run_id == seed_run_id),
+                None,
+            )
+            if existing_confirmed is not None:
+                next_launch = None
+                if workspace.current_batch_index < len(session.downloaded_attachments):
+                    next_launch = _serialize_translation_launch(
+                        session=session,
+                        attachment=session.downloaded_attachments[workspace.current_batch_index],
+                        target_lang=session.selected_target_lang,
+                        output_dir=session.effective_output_dir or existing_confirmed.run_dir.parent,
+                    )
+                return {
+                    "status": "ok",
+                    "normalized_payload": {
+                        "already_confirmed": True,
+                        "saved_result": {"row_id": existing_confirmed.joblog_row_id, "run_id": existing_confirmed.run_id},
+                        "active_session": _serialize_batch_session(session, current_index=workspace.current_batch_index),
+                        "confirmed_item": _serialize_confirmed_item(existing_confirmed),
+                        "suggested_translation_launch": next_launch,
+                    },
+                    "diagnostics": {},
+                    "capability_flags": build_gmail_browser_capability_flags(settings_path=settings_path),
+                }
+        if workspace.current_batch_index >= len(session.downloaded_attachments):
+            raise ValueError("All selected Gmail attachments have already been confirmed.")
         if str(job.get("job_kind", "") or "") != "translate":
             raise ValueError("Only completed translation jobs can be confirmed for Gmail batch attachments.")
         if str(job.get("status", "") or "") != "completed":
@@ -2499,6 +2572,93 @@ class GmailBrowserSessionManager:
                 "word_pdf_export": dict(session.finalization_preflight),
                 "pdf_export": pdf_export,
             },
+            "capability_flags": build_gmail_browser_capability_flags(settings_path=settings_path),
+        }
+
+    def preview_batch_reply(
+        self,
+        *,
+        runtime_mode: str,
+        workspace_id: str,
+        settings_path: Path,
+        output_filename: str | None = None,
+        profile_id: str | None = None,
+        recipient_block: str = "",
+        include_translator_declaration: bool = False,
+        translator_declaration_text: str = "",
+    ) -> dict[str, Any]:
+        """Build an exact unsent Gmail reply preview without writing files or calling gog."""
+        from .gmail_draft import build_honorarios_gmail_body
+        from .honorarios_docx import (
+            HonorariosKind,
+            build_honorarios_draft,
+            default_honorarios_filename,
+            validate_translation_honorarios_options,
+        )
+        from .interpretation_service import _current_profile, _profile_missing_fields
+
+        document_options = validate_translation_honorarios_options(
+            recipient_block=recipient_block,
+            include_translator_declaration=include_translator_declaration,
+            translator_declaration_text=translator_declaration_text,
+        )
+        workspace = self._workspace(runtime_mode=runtime_mode, workspace_id=workspace_id)
+        session = workspace.batch_session
+        if (
+            session is None
+            or len(session.confirmed_items) != len(session.downloaded_attachments)
+            or not session.confirmed_items
+        ):
+            raise ValueError("Confirm every selected Gmail attachment before previewing the Gmail reply.")
+        _profiles, _primary_profile_id, profile = _current_profile(settings_path=settings_path, profile_id=profile_id)
+        missing_profile_fields = _profile_missing_fields(profile)
+        if missing_profile_fields:
+            raise ValueError(
+                "Selected profile is missing required fields: " + ", ".join(missing_profile_fields) + "."
+            )
+        signature = session.consistency_signature or gmail_batch_consistency_signature(
+            case_number=session.confirmed_items[0].case_number,
+            case_entity=session.confirmed_items[0].case_entity,
+            case_city=session.confirmed_items[0].case_city,
+            court_email=session.confirmed_items[0].court_email,
+        )
+        word_count = sum(int(item.translated_word_count) for item in session.confirmed_items)
+        draft = build_honorarios_draft(
+            case_number=signature[0],
+            word_count=word_count,
+            case_entity=signature[1],
+            case_city=signature[2],
+            profile=profile,
+            **document_options,
+        )
+        requested_docx_name = _clean_text(output_filename) or default_honorarios_filename(
+            draft.case_number,
+            kind=HonorariosKind.TRANSLATION,
+        )
+        honorarios_pdf_name = Path(requested_docx_name).with_suffix(".pdf").name
+        translated_names = [item.staged_translated_docx_path.name for item in session.confirmed_items]
+        attachments = [*translated_names, honorarios_pdf_name]
+        to_email = _clean_text(workspace.preferred_reply_email or signature[3])
+        configured_account_email = _configured_gmail_values(settings_path)[1]
+        from_email = configured_account_email or _clean_text(session.account_email)
+        body = build_honorarios_gmail_body(profile, translation_count=len(translated_names))
+        return {
+            "status": "ok",
+            "normalized_payload": {
+                "unsent_draft_only": True,
+                "from_email": from_email,
+                "to_email": to_email,
+                "subject": _clean_text(session.message.subject),
+                "reply_to_message_id": _clean_text(session.message.message_id),
+                "body": body,
+                "attachments": attachments,
+                "translated_attachments": translated_names,
+                "honorarios_pdf_filename": honorarios_pdf_name,
+                "case_number": draft.case_number,
+                "word_count": word_count,
+                "include_translator_declaration": bool(document_options.get("include_translator_declaration")),
+            },
+            "diagnostics": {},
             "capability_flags": build_gmail_browser_capability_flags(settings_path=settings_path),
         }
 

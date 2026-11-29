@@ -2348,3 +2348,262 @@ console.log(JSON.stringify({{ diagnostics, guard }}));
     assert payload["guard"]["blocked"] is True
     assert payload["guard"]["canonicalBranch"] == "main"
     assert "branch mismatch" in payload["guard"]["details"][-1]
+
+
+def test_gmail_extension_content_multi_expanded_picker_and_cold_start_recovery_contract() -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    extension_dir = Path(__file__).resolve().parents[1] / "extensions" / "gmail_intake"
+    content_js_path = (extension_dir / "content.js").as_posix()
+    background_js = (extension_dir / "background_v2.js").read_text(encoding="utf-8")
+
+    # Verify background cold-start recovery keeps confirmed surface on loadFailed instead of overwriting tab back to Gmail
+    assert "const keepRecoveryTab = exactWorkspaceSurfaceConfirmed" in background_js
+    assert 'outcome: "load_failed", keepRecoveryTab' in background_js
+    assert "handoffResult?.keepRecoveryTab !== true" in background_js
+
+    script = f"""
+import fs from "node:fs";
+import vm from "node:vm";
+
+class HTMLElement {{}}
+
+function makeEl(tag) {{
+  const listeners = new Map();
+  const children = [];
+  const attrs = {{}};
+  const el = Object.assign(new HTMLElement(), {{
+    tagName: tag.toUpperCase(),
+    id: "",
+    type: "",
+    textContent: "",
+    style: {{ cssText: "" }},
+    children,
+    parentNode: null,
+    setAttribute(k, v) {{
+      attrs[k] = String(v);
+    }},
+    appendChild(child) {{
+      child.parentNode = el;
+      children.push(child);
+      return child;
+    }},
+    append(...items) {{
+      for (const item of items) el.appendChild(item);
+    }},
+    remove() {{
+      if (el.parentNode) {{
+        el.parentNode.children = el.parentNode.children.filter((c) => c !== el);
+        el.parentNode = null;
+      }}
+    }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, evt = {{}}) {{
+      for (const fn of listeners.get(type) || []) fn(evt);
+    }},
+    getAttribute(k) {{ return attrs[k] || ""; }},
+    querySelectorAll() {{ return []; }},
+    querySelector() {{ return null; }},
+  }});
+  return el;
+}}
+
+const docListeners = new Map();
+const rootEl = makeEl("html");
+let listener = null;
+
+function makeCandidate(msgId, legacyId, sender, attachmentName, snippetText) {{
+  return Object.assign(new HTMLElement(), {{
+    textContent: snippetText,
+    innerText: snippetText,
+    offsetParent: {{}},
+    getBoundingClientRect() {{ return {{ width: 400, height: 120 }}; }},
+    closest(sel) {{
+      if (sel === "[data-legacy-thread-id]") {{
+        return {{ getAttribute: () => "thread-999" }};
+      }}
+      return null;
+    }},
+    getAttribute(attr) {{
+      if (attr === "data-message-id") return msgId;
+      if (attr === "data-legacy-message-id") return legacyId;
+      return "";
+    }},
+    querySelector(sel) {{
+      if (sel.includes("gD")) return {{ getAttribute: (a) => (a === "email" || a === "name") ? sender : sender, textContent: sender }};
+      if (sel.includes("g3")) return {{ getAttribute: () => "Sep 26, 2026", textContent: "Sep 26" }};
+      if (sel === "div.a3s") return {{ textContent: snippetText }};
+      return null;
+    }},
+    querySelectorAll(sel) {{
+      if (sel.includes("download_url")) {{
+        const a = makeEl("a");
+        a.textContent = attachmentName;
+        return [a];
+      }}
+      return [];
+    }},
+  }});
+}}
+
+const candidates = [
+  makeCandidate("#msg-f-1", "1111111111111111", "sender1@example.com", "old.pdf", "First message snippet"),
+  makeCandidate("#msg-f-2", "2222222222222222", "court@tribunais.org.pt", "traduzir.pdf", "Second urgent court message"),
+];
+
+const document = {{
+  documentElement: rootEl,
+  title: "Urgent filing - Gmail",
+  createElement: makeEl,
+  getElementById(id) {{
+    return rootEl.children.find((c) => c.id === id) || null;
+  }},
+  querySelector(sel) {{
+    if (sel === "h2.hP") return {{ textContent: "Urgent filing" }};
+    if (sel === "[data-thread-perm-id]") return {{ getAttribute: () => "#thread-f:999" }};
+    return null;
+  }},
+  querySelectorAll(sel) {{
+    if (sel === "[data-message-id][data-legacy-message-id]") return candidates;
+    return [];
+  }},
+  addEventListener(type, fn) {{
+    if (!docListeners.has(type)) docListeners.set(type, []);
+    docListeners.get(type).push(fn);
+  }},
+  removeEventListener(type, fn) {{
+    docListeners.set(type, (docListeners.get(type) || []).filter((f) => f !== fn));
+  }},
+}};
+
+const context = {{
+  HTMLElement,
+  window: {{
+    location: {{ href: "https://mail.google.com/mail/u/0/#inbox/FMfcgzMulti" }},
+    getComputedStyle: () => ({{ display: "block", visibility: "visible" }}),
+    addEventListener() {{}},
+    dispatchEvent() {{}},
+  }},
+  document,
+  CustomEvent: class CustomEvent {{ constructor(type, init) {{ this.type = type; this.detail = init?.detail; }} }},
+  setTimeout,
+  clearTimeout,
+  chrome: {{
+    runtime: {{
+      onMessage: {{
+        addListener(fn) {{ listener = fn; }},
+      }},
+      sendMessage() {{}},
+    }},
+  }},
+}};
+
+vm.runInNewContext(fs.readFileSync({json.dumps(content_js_path)}, "utf8"), context);
+
+const pickPromise = new Promise((resolve) => {{
+  const ret = listener({{ type: "gmail-intake-extract" }}, null, resolve);
+  if (ret !== true) throw new Error("Expected async true return for multi-expanded picker");
+}});
+const picker = rootEl.children.find((c) => c.id === "legalpdf-gmail-message-picker");
+if (!picker) throw new Error("Picker overlay not mounted");
+const buttons = picker.children[0].children[1].children;
+buttons[1].dispatch("click");
+const picked = await pickPromise;
+
+const cancelPromise = new Promise((resolve) => {{
+  listener({{ type: "gmail-intake-extract" }}, null, resolve);
+}});
+for (const fn of docListeners.get("keydown") || []) fn({{ key: "Escape", preventDefault() {{}} }});
+const cancelled = await cancelPromise;
+
+console.log(JSON.stringify({{ picked, cancelled, remainingPicker: Boolean(document.getElementById("legalpdf-gmail-message-picker")) }}));
+"""
+    completed = subprocess.run(
+        [node, "--input-type=module", "-"],
+        input=script,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout)
+    assert payload["picked"]["ok"] is True
+    assert payload["picked"]["context"]["message_id"] == "2222222222222222"
+    assert payload["picked"]["context"]["thread_id"] == "thread-999"
+    assert payload["cancelled"] == {"ok": False, "cancelled": True, "message": "Gmail intake selection cancelled."}
+    assert payload["remainingPicker"] is False
+
+
+def test_gmail_batch_prepare_disambiguates_repeated_attachment_filenames(tmp_path: Path, monkeypatch) -> None:
+    from legalpdf_translate.gmail_batch import (
+        FetchedGmailMessage,
+        GmailAttachmentCandidate,
+        GmailAttachmentSelection,
+        prepare_gmail_batch_session,
+    )
+    from legalpdf_translate.gmail_intake import InboundMailContext
+    import legalpdf_translate.gmail_batch as gmail_batch_mod
+
+    att_a = GmailAttachmentCandidate(
+        attachment_id="att-alpha",
+        filename="document.pdf",
+        mime_type="application/pdf",
+        size_bytes=1200,
+        source_message_id="msg-repeated",
+    )
+    att_b = GmailAttachmentCandidate(
+        attachment_id="att-beta",
+        filename="document.pdf",
+        mime_type="application/pdf",
+        size_bytes=2400,
+        source_message_id="msg-repeated",
+    )
+    message = FetchedGmailMessage(
+        message_id="msg-repeated",
+        thread_id="thread-repeated",
+        subject="Repeated PDF names",
+        from_header="court@example.pt",
+        account_email="adel@example.com",
+        attachments=(att_a, att_b),
+    )
+
+    def _fake_run_capture(cmd: list[str], **_kwargs):
+        out_dir = Path(cmd[cmd.index("--out") + 1])
+        name = cmd[cmd.index("--name") + 1]
+        dest = out_dir / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"%PDF-1.4\n%%EOF\n")
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"path": str(dest)}), "")
+
+    monkeypatch.setattr(gmail_batch_mod, "_run_capture", _fake_run_capture)
+    monkeypatch.setattr(gmail_batch_mod, "get_source_page_count", lambda *_a, **_kw: 5)
+
+    session = prepare_gmail_batch_session(
+        intake_context=InboundMailContext(
+            message_id="msg-repeated",
+            thread_id="thread-repeated",
+            subject="Repeated PDF names",
+            account_email="adel@example.com",
+            source_gmail_url="https://mail.google.com/mail/u/0/#inbox/thread-repeated",
+        ),
+        message=message,
+        gog_path=tmp_path / "gog.exe",
+        account_email="adel@example.com",
+        selected_attachments=(
+            GmailAttachmentSelection(candidate=att_a, start_page=2),
+            GmailAttachmentSelection(candidate=att_b, start_page=4),
+        ),
+        effective_output_dir=tmp_path / "outputs",
+        selected_target_lang="AR",
+    )
+    assert len(session.downloaded_attachments) == 2
+    ids = [item.candidate.attachment_id for item in session.downloaded_attachments]
+    starts = [item.start_page for item in session.downloaded_attachments]
+    saved = [item.saved_path for item in session.downloaded_attachments]
+    assert ids == ["att-alpha", "att-beta"]
+    assert starts == [2, 4]
+    assert saved[0] != saved[1]
+    assert all(path.is_file() for path in saved)

@@ -2110,3 +2110,99 @@ def test_inspect_edge_native_host_force_refresh_repopulates_cache_and_invalidate
     assert lightweight["self_test_status"] == "skipped"
     assert lightweight_cached["self_test_status"] == "skipped"
     host_module.clear_native_host_diagnostics_cache()
+
+
+def test_build_edge_extension_report_detects_extension_drift_and_dev_mode_disable(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    canonical_dir = tmp_path / "canonical_repo" / "extensions" / "gmail_intake"
+    canonical_dir.mkdir(parents=True)
+    for fname in ("manifest.json", "background_v2.js", "content.js", "options.html", "options.js"):
+        (canonical_dir / fname).write_text(f"canonical:{fname}", encoding="utf-8")
+
+    stale_dir = tmp_path / "old_checkout" / "extensions" / "gmail_intake"
+    stale_dir.mkdir(parents=True)
+    for fname in ("manifest.json", "background_v2.js", "options.html", "options.js"):
+        (stale_dir / fname).write_text(f"canonical:{fname}", encoding="utf-8")
+    (stale_dir / "content.js").write_text("stale:content.js", encoding="utf-8")
+
+    edge_dir = tmp_path / "EdgeUserData" / "Default"
+    edge_dir.mkdir(parents=True)
+    (edge_dir / "Secure Preferences").write_text(
+        json.dumps(
+            {
+                "extensions": {
+                    "settings": {
+                        host_module.EDGE_EXTENSION_ID: {
+                            "location": 8,
+                            "path": str(stale_dir),
+                            "disable_reasons": [host_module._EDGE_DEV_MODE_DISABLE_REASON],
+                            "manifest": {"name": "LegalPDF Gmail Intake", "version": "1.0.0"},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(host_module, "_canonical_gmail_extension_dir", lambda: canonical_dir)
+    report = host_module.build_edge_extension_report(edge_user_data_dir=tmp_path / "EdgeUserData")
+    assert report["needs_extension_sync"] is True
+    assert report["developer_mode_disabled"] is True
+    assert len(report["records"]) == 1
+    rec = report["records"][0]
+    assert rec["loaded_from_canonical"] is False
+    assert rec["in_sync_with_canonical"] is False
+    assert rec["mismatched_files"] == ["content.js"]
+    assert rec["developer_mode_disabled"] is True
+
+
+def test_sync_loaded_edge_extensions_updates_drifted_targets_and_is_idempotent(monkeypatch, tmp_path: Path) -> None:
+    import legalpdf_translate.gmail_focus_host as host_module
+
+    canonical_dir = tmp_path / "canonical" / "extensions" / "gmail_intake"
+    canonical_dir.mkdir(parents=True)
+    for fname in ("manifest.json", "background_v2.js", "content.js", "options.html", "options.js"):
+        (canonical_dir / fname).write_text(f"canonical:{fname}", encoding="utf-8")
+
+    stale_dir = tmp_path / "stale_checkout" / "extensions" / "gmail_intake"
+    stale_dir.mkdir(parents=True)
+    for fname in ("manifest.json", "background_v2.js", "options.html", "options.js"):
+        (stale_dir / fname).write_text(f"canonical:{fname}", encoding="utf-8")
+    (stale_dir / "content.js").write_text("stale:content.js", encoding="utf-8")
+
+    edge_dir = tmp_path / "EdgeUserData" / "Default"
+    edge_dir.mkdir(parents=True)
+    (edge_dir / "Secure Preferences").write_text(
+        json.dumps(
+            {
+                "extensions": {
+                    "settings": {
+                        host_module.EDGE_EXTENSION_ID: {
+                            "location": 8,
+                            "path": str(stale_dir),
+                            "disable_reasons": [],
+                            "manifest": {"name": "LegalPDF Gmail Intake", "version": "1.0.0"},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(host_module, "_canonical_gmail_extension_dir", lambda: canonical_dir)
+    sync_result = host_module.sync_loaded_edge_extensions(edge_user_data_dir=tmp_path / "EdgeUserData")
+    assert sync_result["ok"] is True
+    assert len(sync_result["synced_paths"]) == 1
+    assert (stale_dir / "content.js").read_text(encoding="utf-8") == "canonical:content.js"
+
+    after_report = host_module.build_edge_extension_report(edge_user_data_dir=tmp_path / "EdgeUserData")
+    assert after_report["records"][0]["in_sync_with_canonical"] is True
+    assert after_report["records"][0]["mismatched_files"] == []
+    assert after_report["records"][0]["loaded_from_canonical"] is False
+    second_sync = host_module.sync_loaded_edge_extensions(edge_user_data_dir=tmp_path / "EdgeUserData")
+    assert second_sync["ok"] is True
+    assert second_sync["synced_paths"] == []

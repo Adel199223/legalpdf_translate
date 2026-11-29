@@ -1097,6 +1097,7 @@ function renderTranslationRunStatus(job = translationState.currentJob) {
   }
   const view = deriveTranslationRunStatusView(job);
   renderTranslationRunStatusInto(nodes, view);
+  renderStickyTranslationProgressBar(job, view);
 }
 
 function translationDownloadLinkNodes() {
@@ -1565,12 +1566,63 @@ function applyTranslationSeed(seed, { rowId = null, preserveCostEdits = false } 
   syncTranslationCompletionSurface();
 }
 
+function renderStickyTranslationProgressBar(job, view) {
+  const bar = qs("translation-active-progress-bar");
+  const title = qs("translation-active-progress-title");
+  const meta = qs("translation-active-progress-meta");
+  const meter = qs("translation-active-progress-meter");
+  const cancelBtn = qs("translation-active-progress-cancel");
+  if (!bar) {
+    return;
+  }
+  const status = String(job?.status || "").trim().toLowerCase();
+  const active = ["queued", "running", "cancelling"].includes(status);
+  bar.classList.toggle("hidden", !active);
+  if (!active) {
+    return;
+  }
+  const rawPath = String(job?.config?.source_path || job?.config?.pdf_path || fieldValue("translation-source-path") || "").trim();
+  const fileName = rawPath.split(/[/\\]/).filter(Boolean).pop() || "Active translation";
+  if (title) {
+    title.textContent = `${fileName} · ${view.chipText || "Running"}`;
+  }
+  const elapsedRaw = Number(job?.elapsed_seconds ?? job?.diagnostics?.elapsed_seconds ?? 0);
+  const elapsedText = Number.isFinite(elapsedRaw) && elapsedRaw > 0
+    ? `${Math.floor(elapsedRaw)}s elapsed`
+    : "In progress";
+  if (meta) {
+    const parts = [view.pagesText, view.currentPageText, elapsedText].filter(Boolean);
+    meta.textContent = parts.join(" · ");
+  }
+  if (meter) {
+    const pct = Number(view.percentValue ?? 0);
+    meter.value = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0;
+  }
+  if (cancelBtn) {
+    cancelBtn.disabled = status === "cancelling";
+  }
+}
+
 function refreshTranslationFinance() {
   updateTranslationFinance({
     mode: qs("translation-total-mode"), words: qs("translation-word-count"),
     rate: qs("translation-rate-per-word"), total: qs("translation-expected-total"),
     profit: qs("translation-profit"), note: qs("translation-profit-note"),
   });
+  const summaryCard = qs("translation-save-fee-summary");
+  const summaryCopy = qs("translation-save-fee-summary-copy");
+  const words = Number.parseInt(String(fieldValue("translation-word-count") || "0"), 10) || 0;
+  const rateNum = Number.parseFloat(String(fieldValue("translation-rate-per-word") || "0")) || 0;
+  const totalNum = Number.parseFloat(String(fieldValue("translation-expected-total") || "0")) || 0;
+  const hasSeed = hasTranslationSaveSeed();
+  if (summaryCard) {
+    summaryCard.classList.toggle("hidden", !hasSeed);
+  }
+  if (summaryCopy && hasSeed) {
+    const modeLabel = fieldValue("translation-total-mode") === "manual" ? " (manual override)" : "";
+    summaryCopy.textContent = `${words} words × €${rateNum.toFixed(4).replace(/\.?0+$/, "") || "0"} / word = €${totalNum.toFixed(2)}${modeLabel}`;
+  }
+  window.dispatchEvent(new CustomEvent("legalpdf:translation-fee-changed"));
 }
 
 function currentTranslationMetricsOwner() {
@@ -2540,38 +2592,48 @@ async function handleReviewExport() {
   openTranslationCompletionDrawer();
 }
 
+let translationSaveInFlight = false;
+
 async function handleTranslationSave() {
-  if (currentArabicReviewIsBlocking()) {
-    throw new Error(currentArabicReviewState().message || "Review the Arabic document in Word before you save the case record.");
+  if (translationSaveInFlight) {
+    return;
   }
-  await refreshCurrentTranslationMetrics();
-  if (currentArabicReviewIsBlocking()) {
-    throw new Error(currentArabicReviewState().message || "Review the selected Arabic document before saving.");
+  translationSaveInFlight = true;
+  try {
+    if (currentArabicReviewIsBlocking()) {
+      throw new Error(currentArabicReviewState().message || "Review the Arabic document in Word before you save the case record.");
+    }
+    await refreshCurrentTranslationMetrics();
+    if (currentArabicReviewIsBlocking()) {
+      throw new Error(currentArabicReviewState().message || "Review the selected Arabic document before saving.");
+    }
+    refreshTranslationFinance();
+    const deliveryFields = currentTranslationDeliveryFields();
+    const payload = await fetchJson("/api/translation/save-row", appState, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        form_values: collectTranslationSaveValues(),
+        seed_payload: translationState.currentSeed,
+        row_id: translationState.currentRowId,
+        job_id: translationState.currentJobId || "",
+        completion_key: currentTranslationCompletionKey(),
+        ...deliveryFields,
+      }),
+    });
+    translationState.currentRowId = payload.saved_result.row_id;
+    for (const key of ["word_count", "expected_total", "profit"]) {
+      setFieldValue(`translation-${key.replaceAll("_", "-")}`, payload.normalized_payload[key] ?? "");
+    }
+    refreshTranslationFinance();
+    setFieldValue("translation-row-id", payload.saved_result.row_id);
+    setPanelStatus("translation-save", "ok", `Saved case record #${payload.saved_result.row_id}.`);
+    setDiagnostics("translation-save", payload, { hint: `Saved case record #${payload.saved_result.row_id}.`, open: false });
+    await refreshTranslationHistory();
+    window.dispatchEvent(new CustomEvent("legalpdf:bootstrap-invalidated"));
+  } finally {
+    translationSaveInFlight = false;
   }
-  refreshTranslationFinance();
-  const deliveryFields = currentTranslationDeliveryFields();
-  const payload = await fetchJson("/api/translation/save-row", appState, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      form_values: collectTranslationSaveValues(),
-      seed_payload: translationState.currentSeed,
-      row_id: translationState.currentRowId,
-      job_id: translationState.currentJobId || "",
-      completion_key: currentTranslationCompletionKey(),
-      ...deliveryFields,
-    }),
-  });
-  translationState.currentRowId = payload.saved_result.row_id;
-  for (const key of ["word_count", "expected_total", "profit"]) {
-    setFieldValue(`translation-${key.replaceAll("_", "-")}`, payload.normalized_payload[key] ?? "");
-  }
-  refreshTranslationFinance();
-  setFieldValue("translation-row-id", payload.saved_result.row_id);
-  setPanelStatus("translation-save", "ok", `Saved case record #${payload.saved_result.row_id}.`);
-  setDiagnostics("translation-save", payload, { hint: `Saved case record #${payload.saved_result.row_id}.`, open: false });
-  await refreshTranslationHistory();
-  window.dispatchEvent(new CustomEvent("legalpdf:bootstrap-invalidated"));
 }
 
 function resetTranslationSaveForm() {
@@ -2902,6 +2964,9 @@ export function initializeTranslationUi() {
     });
   });
   qs("translation-save-row")?.addEventListener("click", async () => {
+    if (translationSaveInFlight) {
+      return;
+    }
     await runWithBusy(["translation-save-row"], { "translation-save-row": "Saving..." }, async () => {
       try {
         await handleTranslationSave();
@@ -2914,7 +2979,31 @@ export function initializeTranslationUi() {
       }
     });
   });
-  for (const id of ["translation-word-count", "translation-rate-per-word", "translation-total-mode"]) {
+  qs("translation-expand-fee-details")?.addEventListener("click", () => {
+    const metrics = qs("translation-save-metrics-section");
+    const amounts = qs("translation-save-amounts-section");
+    if (metrics) metrics.open = true;
+    if (amounts) amounts.open = true;
+    qs("translation-word-count")?.focus();
+  });
+  qs("translation-active-progress-jump")?.addEventListener("click", () => {
+    const target = qs("translation-run-status-chip")?.closest(".panel") || qs("translation-progress-bar");
+    target?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+  });
+  qs("translation-active-progress-cancel")?.addEventListener("click", async () => {
+    await runWithBusy(["translation-active-progress-cancel", "translation-cancel"], { "translation-active-progress-cancel": "Cancelling..." }, async () => {
+      try {
+        await handleCancel();
+      } catch (error) {
+        applyActionFailureFeedback(error, {
+          panelSlot: "translation",
+          diagnosticsSlot: "translation-job",
+          fallback: "Could not cancel active translation.",
+        });
+      }
+    });
+  });
+  for (const id of ["translation-word-count", "translation-rate-per-word", "translation-total-mode", "translation-expected-total"]) {
     for (const event of ["input", "change"]) qs(id)?.addEventListener(event, refreshTranslationFinance);
   }
   qs("translation-arabic-review-open")?.addEventListener("click", async () => {
