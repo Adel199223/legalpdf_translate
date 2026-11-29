@@ -262,18 +262,23 @@ def execute_structural_page(
     """Execute one multimodal gemini_structural_v1 page translation + validation + artifact commit."""
     from .workflow import _PageOutcome
 
+    evidence = extract_source_structural_evidence(config.pdf_path, page_number - 1)
     resolved_expected_tokens: list[str] = list(expected_ar_tokens or [])
     effective_source_text = source_text
-    if config.target_lang == TargetLang.AR and source_text.strip() and expected_ar_tokens is None:
-        effective_source_text = pretokenize_arabic_source(source_text)
+    if evidence.signature_stamp_lines:
+        stamp_header = "[DIGITAL SIGNATURE STAMP (top-left)]:\n" + "\n".join(evidence.signature_stamp_lines)
+        if effective_source_text.strip():
+            effective_source_text = f"{stamp_header}\n\n{effective_source_text}"
+        else:
+            effective_source_text = stamp_header
+    if config.target_lang == TargetLang.AR and effective_source_text.strip() and expected_ar_tokens is None:
+        effective_source_text = pretokenize_arabic_source(effective_source_text)
         resolved_expected_tokens = [
             tok
             for tok in extract_locked_tokens(effective_source_text)
             if not is_portuguese_month_date_token(tok)
         ]
         page_metadata["ar_locked_tokens_expected"] = int(len(resolved_expected_tokens))
-
-    evidence = extract_source_structural_evidence(config.pdf_path, page_number - 1)
     visual_ink_row_ratio: float | None = (
         _estimate_scanned_body_ink_row_ratio(config.pdf_path, page_number - 1)
         if (not effective_source_text.strip() and str(config.pdf_path).lower().endswith(".pdf"))

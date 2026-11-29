@@ -173,7 +173,7 @@ def _keep_latin_composite_spaces_ltr(segments: list[tuple[str, str]]) -> list[tu
             continue
         end = index
         while (end + 2 < len(result) and result[end + 1][1]
-               and all(char in " \t\u00a0" for char in result[end + 1][1])
+               and all(char in " \t\u00a0," for char in result[end + 1][1])
                and result[end + 2][0] == "ltr"
                and not any(char in result[end + 2][1] for char in "\r\n\u2067\u2068\u202a\u202b\u202c\u202d\u202e")):
             end += 2

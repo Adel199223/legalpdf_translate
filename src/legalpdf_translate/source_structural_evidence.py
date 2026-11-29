@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import io
 from pathlib import Path
+import re
 from typing import Any
 
 import fitz
@@ -55,11 +56,14 @@ class SourceStructuralEvidence:
     footer_zone_present: bool
     suggested_archetype: str
     crest_asset: HeaderCrestAsset | None = field(default=None, repr=False)
+    signature_stamp_lines: tuple[str, ...] = field(default=(), repr=False)
 
     def prompt_hints(self) -> dict[str, Any]:
         """Return a safe JSON-serializable structural summary with zero document prose."""
         payload = asdict(self)
         payload.pop("crest_asset", None)
+        stamp_lines = payload.pop("signature_stamp_lines", ())
+        payload["signature_stamp_line_count"] = len(stamp_lines or ())
         return payload
 
 
@@ -86,6 +90,279 @@ def _cluster_positions(values: list[float], tolerance: float = 0.015) -> list[fl
         else:
             clusters.append([val])
     return [_round3(sum(c) / len(c)) for c in clusters]
+
+
+_AP_N_REF_RE = re.compile(r"/N\s+(\d+)\s+0\s+R")
+_XOBJ_DICT_RE = re.compile(r"/XObject\s*(?:(\d+)\s+0\s+R|<<(.*?)>>)", re.DOTALL)
+_INDIRECT_REF_RE = re.compile(r"\b(\d+)\s+0\s+R\b")
+_SIG_PLACEHOLDER_LABELS = {"SIGN", "SIGNATURE", "SIGNED"}
+
+
+def _decode_pdf_literal_bytes(raw: bytes) -> str:
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != 0x5C:  # backslash
+            out.append(ch)
+            i += 1
+            continue
+        i += 1
+        if i >= n:
+            break
+        esc = raw[i]
+        simple = {ord("n"): 10, ord("r"): 13, ord("t"): 9, ord("b"): 8, ord("f"): 12}
+        if esc in simple:
+            out.append(simple[esc])
+            i += 1
+        elif esc in (ord("\r"), ord("\n")):
+            if esc == ord("\r") and i + 1 < n and raw[i + 1] == ord("\n"):
+                i += 2
+            else:
+                i += 1
+        elif 48 <= esc <= 55:  # octal
+            oct_digits = bytes([esc])
+            j = i + 1
+            while j < n and len(oct_digits) < 3 and 48 <= raw[j] <= 55:
+                oct_digits += bytes([raw[j]])
+                j += 1
+            out.append(int(oct_digits, 8) & 0xFF)
+            i = j
+        else:
+            out.append(esc)
+            i += 1
+    data = bytes(out)
+    if data.startswith(b"\xfe\xff"):
+        return data[2:].decode("utf-16-be", errors="replace")
+    try:
+        return data.decode("cp1252")
+    except UnicodeDecodeError:
+        return data.decode("latin-1", errors="replace")
+
+
+def _extract_lines_from_ap_stream_bytes(stream: bytes) -> list[str]:
+    """Extract readable text lines from a PDF form XObject appearance stream."""
+    if not stream or (b"Tj" not in stream and b"TJ" not in stream and b"'" not in stream):
+        return []
+    lines: list[str] = []
+    cur: list[str] = []
+
+    def _flush() -> None:
+        joined = " ".join("".join(cur).split()).strip()
+        cur.clear()
+        if joined and joined.upper() not in _SIG_PLACEHOLDER_LABELS:
+            lines.append(joined)
+
+    i = 0
+    n = len(stream)
+    while i < n:
+        b = stream[i]
+        if b == 0x25:  # % comment
+            nl = stream.find(b"\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if b == 0x28:  # ( literal string
+            i += 1
+            start = i
+            depth = 1
+            while i < n and depth > 0:
+                c = stream[i]
+                if c == 0x5C:
+                    i += 2
+                    continue
+                if c == 0x28:
+                    depth += 1
+                elif c == 0x29:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            raw_lit = stream[start:i]
+            i += 1
+            decoded = _decode_pdf_literal_bytes(raw_lit)
+            if decoded:
+                cur.append(decoded)
+            continue
+        if b == 0x3C and (i + 1 >= n or stream[i + 1] != 0x3C):  # <hex> not <<
+            end = stream.find(b">", i + 1)
+            if end > i:
+                hex_clean = re.sub(rb"\s+", b"", stream[i + 1 : end])
+                if len(hex_clean) % 2 == 1:
+                    hex_clean += b"0"
+                try:
+                    raw_hex = bytes.fromhex(hex_clean.decode("ascii"))
+                    if raw_hex.startswith(b"\xfe\xff") or (len(raw_hex) >= 2 and raw_hex[0] == 0):
+                        cur.append(raw_hex.lstrip(b"\xfe\xff").decode("utf-16-be", errors="replace"))
+                    else:
+                        cur.append(raw_hex.decode("cp1252", errors="replace"))
+                except ValueError:
+                    pass
+                i = end + 1
+                continue
+        if b in (0x54, 0x45, 0x42):  # T*, Td, TD, Tm, BT, ET
+            op = stream[i : i + 2]
+            if op in (b"T*", b"Td", b"TD", b"Tm", b"ET", b"BT"):
+                if (i + 2 >= n or stream[i + 2] in b" \t\r\n([</%") and (i == 0 or stream[i - 1] in b" \t\r\n]>)/0123456789.-"):
+                    _flush()
+                    i += 2
+                    continue
+        i += 1
+    _flush()
+    deduped: list[str] = []
+    for line in lines:
+        if line not in deduped:
+            deduped.append(line)
+    return deduped
+
+
+def _collect_signature_ap_lines(
+    doc: fitz.Document,
+    xref: int,
+    *,
+    visited: set[int],
+    depth: int = 0,
+) -> list[str]:
+    if xref <= 0 or xref in visited or depth > 6:
+        return []
+    visited.add(xref)
+    lines: list[str] = []
+    try:
+        stream = doc.xref_stream(xref)
+    except Exception:  # noqa: BLE001
+        stream = b""
+    if stream:
+        lines.extend(_extract_lines_from_ap_stream_bytes(stream))
+
+    child_xrefs: list[int] = []
+    try:
+        xobj_kind, xobj_val = doc.xref_get_key(xref, "Resources/XObject")
+    except Exception:  # noqa: BLE001
+        xobj_kind, xobj_val = "", ""
+    if xobj_kind == "dict" and xobj_val:
+        child_xrefs.extend(int(ref) for ref in _INDIRECT_REF_RE.findall(xobj_val))
+    elif xobj_kind == "xref" and xobj_val:
+        m = _INDIRECT_REF_RE.search(xobj_val)
+        if m:
+            try:
+                child_xrefs.extend(
+                    int(ref) for ref in _INDIRECT_REF_RE.findall(doc.xref_object(int(m.group(1))))
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    if not child_xrefs:
+        try:
+            obj_txt = doc.xref_object(xref)
+        except Exception:  # noqa: BLE001
+            obj_txt = ""
+        if obj_txt:
+            xobj_match = _XOBJ_DICT_RE.search(obj_txt)
+            if xobj_match:
+                if xobj_match.group(1):
+                    try:
+                        res_xref = int(xobj_match.group(1))
+                        res_txt = doc.xref_object(res_xref)
+                    except Exception:  # noqa: BLE001
+                        res_txt = ""
+                else:
+                    res_txt = xobj_match.group(2) or ""
+                child_xrefs.extend(int(ref) for ref in _INDIRECT_REF_RE.findall(res_txt))
+
+    for child_xref in child_xrefs:
+        lines.extend(_collect_signature_ap_lines(doc, child_xref, visited=visited, depth=depth + 1))
+
+    deduped: list[str] = []
+    for line in lines:
+        if line not in deduped:
+            deduped.append(line)
+    return deduped
+
+
+def extract_pdf_signature_stamps(
+    doc: fitz.Document,
+    page: fitz.Page,
+    *,
+    page_w: float,
+    page_h: float,
+) -> tuple[tuple[str, ...], bool]:
+    """Extract readable text from PDF digital-signature widget appearance streams."""
+    lines: list[str] = []
+    has_top_left_sig = False
+    candidate_xrefs: list[tuple[int, fitz.Rect | None]] = []
+    seen_widget_xrefs: set[int] = set()
+    try:
+        widgets = list(page.widgets() or [])
+    except Exception:  # noqa: BLE001
+        widgets = []
+    for widget in widgets:
+        field_type = getattr(widget, "field_type", None)
+        field_type_str = str(getattr(widget, "field_type_string", "") or "").lower()
+        if field_type == getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", 6) or "sig" in field_type_str:
+            wxref = int(getattr(widget, "xref", 0) or 0)
+            if wxref > 0 and wxref not in seen_widget_xrefs:
+                seen_widget_xrefs.add(wxref)
+                candidate_xrefs.append((wxref, getattr(widget, "rect", None)))
+
+    try:
+        annots = list(page.annots() or [])
+    except Exception:  # noqa: BLE001
+        annots = []
+    for annot in annots:
+        axref = int(getattr(annot, "xref", 0) or 0)
+        if axref <= 0 or axref in seen_widget_xrefs:
+            continue
+        try:
+            obj_txt = doc.xref_object(axref)
+        except Exception:  # noqa: BLE001
+            continue
+        if "/FT /Sig" in obj_txt or "/FT/Sig" in obj_txt:
+            seen_widget_xrefs.add(axref)
+            candidate_xrefs.append((axref, getattr(annot, "rect", None)))
+
+    for wxref, rect in candidate_xrefs:
+        ap_xrefs: list[int] = []
+        try:
+            ap_kind, ap_val = doc.xref_get_key(wxref, "AP/N")
+        except Exception:  # noqa: BLE001
+            ap_kind, ap_val = "", ""
+        if ap_kind == "xref" and ap_val:
+            m = _INDIRECT_REF_RE.search(ap_val)
+            if m:
+                ap_xrefs.append(int(m.group(1)))
+        elif ap_kind == "dict" and ap_val:
+            ap_xrefs.extend(int(ref) for ref in _INDIRECT_REF_RE.findall(ap_val))
+
+        if not ap_xrefs:
+            try:
+                widget_obj = doc.xref_object(wxref)
+            except Exception:  # noqa: BLE001
+                widget_obj = ""
+            ap_match = _AP_N_REF_RE.search(widget_obj)
+            if ap_match:
+                ap_xrefs.append(int(ap_match.group(1)))
+
+        if not ap_xrefs:
+            continue
+
+        extracted: list[str] = []
+        visited_ap: set[int] = set()
+        for ap_xref in ap_xrefs:
+            for item in _collect_signature_ap_lines(doc, ap_xref, visited=visited_ap):
+                if item not in extracted:
+                    extracted.append(item)
+        if not extracted:
+            continue
+        for line in extracted:
+            if line not in lines:
+                lines.append(line)
+        if rect is not None and page_w > 0 and page_h > 0:
+            if float(rect.x0) <= 0.50 * page_w and float(rect.y1) <= 0.22 * page_h:
+                has_top_left_sig = True
+        else:
+            has_top_left_sig = True
+
+    return tuple(lines), has_top_left_sig
 
 
 def _extract_nonblank_crest_image(doc: fitz.Document, page: fitz.Page, *, page_w: float, page_h: float) -> tuple[HeaderCrestAsset | None, bool, bool]:
@@ -338,6 +615,11 @@ def extract_source_structural_evidence(path: Path, page_index: int) -> SourceStr
         crest_asset, has_crest, has_top_left_stamp = _extract_nonblank_crest_image(
             doc, page, page_w=page_w, page_h=page_h
         )
+        sig_stamp_lines, has_top_left_sig = extract_pdf_signature_stamps(
+            doc, page, page_w=page_w, page_h=page_h
+        )
+        if has_top_left_sig:
+            has_top_left_stamp = True
 
         # Analyze typography & embedded text bounding boxes.
         size_chars: dict[float, int] = {}
@@ -509,4 +791,5 @@ def extract_source_structural_evidence(path: Path, page_index: int) -> SourceStr
             footer_zone_present=footer_zone_present,
             suggested_archetype=archetype,
             crest_asset=crest_asset,
+            signature_stamp_lines=sig_stamp_lines,
         )

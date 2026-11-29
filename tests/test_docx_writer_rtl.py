@@ -216,3 +216,22 @@ def test_arabic_docx_keeps_observed_mixed_script_punctuation_outside_ltr_token_r
     assert "1" in statute_ltr_runs
     assert "a)" in statute_ltr_runs
     assert all("،" not in text for text in statute_ltr_runs)
+
+
+def test_arabic_docx_keeps_latin_address_comma_coherent_across_protected_tokens(tmp_path: Path) -> None:
+    pages_dir = tmp_path / "pages"
+    _write_page(
+        pages_dir / "page_0001.txt",
+        "العنوان: \u2066[[Rua 25 de Abril, S/N]]\u2069, \u2066[[7940-140 CUBA]]\u2069، وفي ما يخص الإشعار.",
+    )
+    out = tmp_path / "latin_comma_addr.docx"
+
+    assemble_docx(pages_dir, out, lang=TargetLang.AR, page_breaks=False)
+
+    paragraphs = _paragraph_roots(_read_document_xml(out))
+    runs = _paragraph_runs(paragraphs[0])
+    ltr_runs = [_clean_run_text(entry["text"]).strip() for entry in runs if entry["rtl"] != "1"]
+    rtl_runs = [_clean_run_text(entry["text"]) for entry in runs if entry["rtl"] == "1"]
+    assert "Rua 25 de Abril, S/N, 7940-140 CUBA" in ltr_runs
+    assert any("،" in text for text in rtl_runs)
+    assert all("،" not in text for text in ltr_runs)
