@@ -1,5 +1,9 @@
 # SESSION_RESUME
 
+## E2E Gmail Auth, Edge Extension Sync, Signature Extraction & UX — November 29
+
+Read [HANDOFF](HANDOFF.md), then the [completed E2E remediation plan](exec_plans/completed/2026-11-29_e2e_gmail_auth_sig_bidi_ux.md). Branch `feat/e2e-gmail-auth-sig-bidi-ux` (based on canonical `main` `92778cb`) completed 5-page `traduzir.pdf` structural/Word verification, Gmail runtime no-send + async readiness + reconnect/cancel, Edge multi-message picker + cold-start recovery + extension sync, generated-page `SECTIONPAGES` caching, and editable Job Log/draft-preview/start-page/sticky-progress UX improvements.
+
 ## Completed structure improvement and local installation — November 8
 
 Read [HANDOFF](HANDOFF.md), then the [completed translation-structure plan](exec_plans/completed/2026-11-08_translation_structure.md). The user approved applying the validated update locally. Canonical main now contains V20 source-line alignment (`1405ccba` product), with passing startup and data-preservation checks. All paid trials and validation runs have ended; usage-attributed cost is USD4.65596565 of the USD30.54 authorization. The remaining allowance is not a mandate to dispatch. Historical installation/funding instructions below are evidence only. Remote publication and live Gmail remain outside this completed scope. The roadmap stays dormant.
