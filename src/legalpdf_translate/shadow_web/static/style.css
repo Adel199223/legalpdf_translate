@@ -1578,13 +1578,14 @@ body[data-interpretation-city-dialog="open"] {
 
 .gmail-review-table {
   width: 100%;
+  min-width: 580px;
   border-collapse: collapse;
   table-layout: fixed;
 }
 
 .gmail-review-table th,
 .gmail-review-table td {
-  padding: 12px 14px;
+  padding: 10px 12px;
   text-align: left;
   vertical-align: middle;
   border-bottom: 1px solid rgba(117, 218, 255, 0.1);
@@ -1599,22 +1600,28 @@ body[data-interpretation-city-dialog="open"] {
 
 .gmail-review-table th:nth-child(1),
 .gmail-review-table td:nth-child(1) {
-  width: 126px;
+  width: 124px;
 }
 
 .gmail-review-table th:nth-child(3),
 .gmail-review-table td:nth-child(3) {
-  width: 150px;
+  width: 96px;
 }
 
 .gmail-review-table th:nth-child(4),
 .gmail-review-table td:nth-child(4) {
-  width: 96px;
+  width: 82px;
 }
 
 .gmail-review-table th:nth-child(5),
 .gmail-review-table td:nth-child(5) {
-  width: 108px;
+  width: 112px;
+}
+
+.gmail-review-table .attachment-start-page {
+  width: 84px;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .gmail-review-table tbody tr:last-child td {
@@ -1658,7 +1665,7 @@ body[data-interpretation-city-dialog="open"] {
 }
 
 .gmail-review-row td:first-child {
-  width: 132px;
+  width: 124px;
 }
 
 .gmail-review-select {
@@ -1676,6 +1683,7 @@ body[data-interpretation-city-dialog="open"] {
 .gmail-review-file-name {
   display: -webkit-box;
   overflow: hidden;
+  overflow-wrap: anywhere;
   text-overflow: ellipsis;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -2226,12 +2234,23 @@ body[data-ui-variant="qt"] [data-view="gmail-intake"].qt-workspace-view .workspa
   grid-row: 2;
 }
 
+#gmail-review-status.is-error {
+  color: #ffb3ba;
+  font-weight: 600;
+}
+
 .gmail-session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
   margin-top: 16px;
 }
 
 .gmail-session-actions > * {
-  flex: 1 1 220px;
+  flex: 1 1 180px;
+  min-width: 0;
+  white-space: normal;
+  text-align: center;
 }
 
 #gmail-session-banner {
@@ -2566,3 +2585,82 @@ body[data-ui-variant="qt"][data-shell-mode="gmail-focus"] [data-view="gmail-inta
 .saved-layout-error { color: #9c2d1c; padding: .6rem; border-inline-start: 3px solid currentColor; }
 .saved-layout-download { display: inline-block; font-weight: 650; }
 @media (max-width: 850px) { .saved-layout-comparison { grid-template-columns: minmax(0, 1fr); } .saved-layout-paragraph-list { max-height: 26rem; } }
+
+/* Sticky translation progress, confirm review, page scope & draft preview */
+.sticky-progress-bar {
+  position: sticky;
+  top: 0.5rem;
+  z-index: 25;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1rem;
+  border-radius: 0.75rem;
+  border: 1px solid #167c9a;
+  background: rgba(15, 29, 44, 0.96);
+  color: #f1f5f9;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.25);
+}
+.sticky-progress-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 12rem;
+  flex: 1 1 auto;
+}
+.sticky-progress-copy span {
+  font-size: 0.85rem;
+  color: #cbd5e1;
+}
+.sticky-progress-bar progress {
+  width: 10rem;
+  height: 0.55rem;
+  accent-color: #22b8cf;
+}
+.sticky-progress-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+.gmail-confirm-review-panel {
+  margin-top: 0.85rem;
+  margin-bottom: 0.85rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid rgba(148, 163, 184, 0.28);
+}
+.gmail-confirm-fee-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.85rem;
+}
+.gmail-preview-scope,
+.gmail-review-start-scope {
+  margin-top: 0.65rem;
+  font-size: 0.9rem;
+}
+.gmail-review-start-scope.warn-scope {
+  border-color: #d97706;
+}
+.gmail-batch-draft-preview-meta {
+  display: grid;
+  gap: 0.3rem;
+  margin: 0.5rem 0;
+  font-size: 0.9rem;
+}
+.gmail-batch-draft-preview-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0.5rem 0 0;
+  padding: 0.65rem 0.75rem;
+  border-radius: 0.45rem;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.06);
+  font: inherit;
+  font-size: 0.88rem;
+  line-height: 1.45;
+}

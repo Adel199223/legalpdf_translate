@@ -24,8 +24,11 @@ export function renderGmailContextDefaultsInto(nodes = {}, presentation = {}) {
   if (fieldIsBlank(nodes.outputDir)) {
     setFieldValueIfPresent(nodes.outputDir, presentation?.outputDir);
   }
-  if (fieldIsBlank(nodes.targetLang)) {
+  if (fieldIsBlank(nodes.targetLang) || nodes.targetLang?.dataset?.bootstrapDefault === "true") {
     setFieldValueIfPresent(nodes.targetLang, presentation?.targetLang);
+    if (nodes.targetLang?.dataset) {
+      nodes.targetLang.dataset.bootstrapDefault = "false";
+    }
   }
   return nodes;
 }

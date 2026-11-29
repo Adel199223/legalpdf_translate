@@ -17,7 +17,10 @@ from legalpdf_translate.gmail_draft import (
     _is_windows,
     _run_capture,
     _run_gog_json,
+    invalidate_gmail_auth_cache,
+    is_gmail_auth_expired_error,
     resolve_gog_path,
+    validate_gog_command_args,
 )
 from legalpdf_translate.gmail_intake import InboundMailContext
 from legalpdf_translate.source_document import get_source_page_count, is_supported_source_file
@@ -159,6 +162,7 @@ class GmailMessageLoadResult:
     message: FetchedGmailMessage | None = None
     stdout: str = ""
     stderr: str = ""
+    auth_expired: bool = False
 
 
 @dataclass(slots=True)
@@ -583,20 +587,26 @@ def load_gmail_message_from_intake(
         "--account",
         account_email,
     ]
+    validate_gog_command_args(cmd[1:])
     completed = _run_capture(cmd)
     stdout = completed.stdout.strip()
     stderr = completed.stderr.strip()
     if completed.returncode != 0:
+        detail = stderr or stdout or "Failed to fetch Gmail message via gog."
+        auth_expired = is_gmail_auth_expired_error(detail)
+        if auth_expired:
+            invalidate_gmail_auth_cache(account_email)
         return GmailMessageLoadResult(
             ok=False,
             classification="failed",
-            status_message=stderr or stdout or "Failed to fetch Gmail message via gog.",
+            status_message=detail,
             intake_context=intake_context,
             gog_path=gog_path,
             account_email=account_email,
             accounts=accounts,
             stdout=stdout,
             stderr=stderr,
+            auth_expired=auth_expired,
         )
     try:
         raw_payload = json.loads(stdout) if stdout else {}
@@ -714,6 +724,7 @@ def download_gmail_attachment_via_gog(
         "--name",
         request.filename,
     ]
+    validate_gog_command_args(cmd[1:])
     completed = _run_capture(cmd)
     stdout = completed.stdout.strip()
     stderr = completed.stderr.strip()

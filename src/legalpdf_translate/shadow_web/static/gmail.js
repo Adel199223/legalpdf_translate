@@ -1,5 +1,5 @@
 import { fetchJson } from "./api.js";
-import { gmailFailedLoadPayload } from "./gmail_load_failure.js";
+import { gmailFailedLoadPayload, isGmailAuthExpiredLoadResult } from "./gmail_load_failure.js";
 import { applyActionFailureFeedbackToUi } from "./action_feedback_presentation.js";
 import { appState, setActiveView } from "./state.js";
 import {
@@ -232,6 +232,9 @@ const gmailState = {
   lastRefreshAt: 0,
   lastPassiveRefreshAt: 0,
   warmupPollUntil: 0,
+  authPollTimer: 0,
+  reconnectState: null,
+  confirmInFlight: false,
   lastRouteView: "",
   lastFailureReportContext: null,
   lastFailureReportPayload: null,
@@ -1034,6 +1037,7 @@ function openBatchFinalizeDrawer({ source = "active" } = {}) {
   }
   setBatchFinalizeDrawerOpen(true, { source });
   renderBatchFinalizeSurface(session);
+  void refreshBatchDraftPreview();
   if (useRestored) {
     updateGmailFinalizationReportActionState();
     return;
@@ -1101,6 +1105,37 @@ function renderBatchFinalizeSurface(activeSession = null) {
   }
 }
 
+function syncGmailConfirmReviewPanel({ force = false } = {}) {
+  const panel = qs("gmail-confirm-review-panel");
+  if (!panel) {
+    return;
+  }
+  const activeElement = typeof document !== "undefined" ? document.activeElement : null;
+  const pairs = [
+    ["gmail-confirm-date", "translation-date"],
+    ["gmail-confirm-case-number", "translation-case-number"],
+    ["gmail-confirm-court-email", "translation-court-email"],
+    ["gmail-confirm-case-entity", "translation-case-entity"],
+    ["gmail-confirm-case-city", "translation-case-city"],
+    ["gmail-confirm-word-count", "translation-word-count"],
+    ["gmail-confirm-rate-per-word", "translation-rate-per-word"],
+    ["gmail-confirm-expected-total", "translation-expected-total"],
+  ];
+  for (const [confirmId, sourceId] of pairs) {
+    const targetNode = qs(confirmId);
+    const sourceNode = qs(sourceId);
+    if (!targetNode || !sourceNode) {
+      continue;
+    }
+    if (!force && activeElement === targetNode) {
+      continue;
+    }
+    if (String(targetNode.value ?? "") !== String(sourceNode.value ?? "")) {
+      targetNode.value = String(sourceNode.value ?? "");
+    }
+  }
+}
+
 function renderTranslationCompletionGmailStepCard(activeSession) {
   const card = qs("translation-gmail-step-card");
   const title = qs("translation-gmail-step-title");
@@ -1128,6 +1163,9 @@ function renderTranslationCompletionGmailStepCard(activeSession) {
       hookPresentation: presentation,
     }),
   );
+  if (!card.classList.contains("hidden")) {
+    syncGmailConfirmReviewPanel();
+  }
 }
 
 function collectSelections() {
@@ -1194,6 +1232,150 @@ function applyPreviewPageCount(attachmentId, pageCount) {
   setAttachmentState(attachmentId, next);
 }
 
+function renderGmailAuthRecoveryCard() {
+  const card = qs("gmail-auth-recovery-card");
+  if (!card) {
+    return;
+  }
+  const titleEl = qs("gmail-auth-recovery-title");
+  const msgEl = qs("gmail-auth-recovery-message");
+  const chipEl = qs("gmail-auth-recovery-chip");
+  const reconnectBtn = qs("gmail-reconnect-btn");
+  const cancelBtn = qs("gmail-reconnect-cancel-btn");
+  const settingsCancelBtn = qs("settings-gmail-reconnect-cancel");
+  const prereqs = gmailState.bootstrap?.draft_prereqs || {};
+  const reconnect = gmailState.reconnectState || prereqs.reconnect || null;
+  const authState = String(prereqs.auth_state || "").trim().toLowerCase();
+  const expiredLoad = isGmailAuthExpiredLoadResult(gmailState.loadResult);
+  const runningReconnect = Boolean(reconnect?.running);
+  const needsRecovery = runningReconnect
+    || expiredLoad
+    || authState === "expired"
+    || prereqs.reconnect_recommended === true;
+
+  if (cancelBtn) {
+    cancelBtn.classList.toggle("hidden", !runningReconnect);
+  }
+  if (settingsCancelBtn) {
+    settingsCancelBtn.classList.toggle("hidden", !runningReconnect);
+  }
+
+  if (!needsRecovery) {
+    card.classList.add("hidden");
+    return;
+  }
+
+  card.classList.remove("hidden");
+  if (runningReconnect) {
+    if (titleEl) {
+      titleEl.textContent = "Finish Google sign-in";
+    }
+    if (msgEl) {
+      msgEl.textContent = String(
+        reconnect?.message || "Complete Google sign-in in your browser (read and draft-only, never sends automatically).",
+      );
+    }
+    if (chipEl) {
+      chipEl.textContent = "Waiting for Google";
+      chipEl.className = "status-chip info";
+    }
+    if (reconnectBtn) {
+      reconnectBtn.disabled = true;
+    }
+    return;
+  }
+
+  if (reconnectBtn) {
+    reconnectBtn.disabled = appState.runtimeMode !== "live";
+  }
+  if (titleEl) {
+    titleEl.textContent = "Gmail authentication needs reconnect";
+  }
+  if (msgEl) {
+    msgEl.textContent = expiredLoad
+      ? "Gmail access has expired or was revoked. Click Reconnect Gmail to grant read and draft-only access again."
+      : String(prereqs.message || "Reconnect Gmail to restore read and draft-only access.");
+  }
+  if (chipEl) {
+    chipEl.textContent = "Needs Reconnect";
+    chipEl.className = "status-chip warn";
+  }
+}
+
+function stopAuthStatusPoll() {
+  if (gmailState.authPollTimer) {
+    window.clearTimeout(gmailState.authPollTimer);
+    gmailState.authPollTimer = 0;
+  }
+}
+
+async function fetchGmailAuthStatus({ refresh = false } = {}) {
+  const path = refresh ? "/api/gmail/auth-status?refresh=1" : "/api/gmail/auth-status";
+  const payload = await fetchJson(path, appState);
+  const np = payload?.normalized_payload || {};
+  gmailState.reconnectState = np.reconnect || null;
+  if (gmailState.bootstrap) {
+    gmailState.bootstrap.draft_prereqs = {
+      ...(gmailState.bootstrap.draft_prereqs || {}),
+      ready: Boolean(np.ready),
+      status: np.ready ? "ready" : (np.auth_state === "checking" ? "checking" : "failed"),
+      auth_state: np.auth_state || "unknown",
+      reconnect_recommended: Boolean(np.reconnect_recommended),
+      auth_checked_at: np.auth_checked_at || "",
+      message: np.message || "",
+      gog_path: np.gog_path || "",
+      account_email: np.account_email || "",
+      accounts: Array.isArray(np.accounts) ? np.accounts : [],
+    };
+  }
+  renderGmailAuthRecoveryCard();
+  if (np.auth_state === "checking" || np.reconnect?.running) {
+    scheduleAuthStatusPoll();
+  } else if (np.ready && isGmailAuthExpiredLoadResult(gmailState.loadResult) && fieldValue("gmail-message-id")) {
+    await loadMessage();
+  }
+  return np;
+}
+
+function scheduleAuthStatusPoll(delayMs = 2000) {
+  stopAuthStatusPoll();
+  if (appState.runtimeMode !== "live") {
+    return;
+  }
+  gmailState.authPollTimer = window.setTimeout(async () => {
+    gmailState.authPollTimer = 0;
+    try {
+      await fetchGmailAuthStatus({ refresh: false });
+    } catch {
+      // Passive status poll failure stays silent.
+    }
+  }, delayMs);
+}
+
+async function reconnectGmailAccount() {
+  const accountEmail = fieldValue("gmail-account-email") || String(gmailState.bootstrap?.draft_prereqs?.account_email || "").trim();
+  const payload = await fetchJson("/api/gmail/reconnect", appState, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ account_email: accountEmail }),
+  });
+  gmailState.reconnectState = payload?.normalized_payload || null;
+  renderGmailAuthRecoveryCard();
+  setPanelStatus("gmail", "info", String(gmailState.reconnectState?.message || "Complete Google sign-in in your browser."));
+  scheduleAuthStatusPoll(2000);
+}
+
+async function cancelGmailReconnect() {
+  const payload = await fetchJson("/api/gmail/reconnect/cancel", appState, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(buildGmailEmptyRequestPayload()),
+  });
+  gmailState.reconnectState = payload?.normalized_payload || null;
+  renderGmailAuthRecoveryCard();
+  setPanelStatus("gmail", "warn", String(gmailState.reconnectState?.message || "Google OAuth reconnect cancelled."));
+}
+
 function renderMessageResult(loadResult) {
   const container = qs("gmail-message-result");
   const defaults = bootstrapMessageContext();
@@ -1213,6 +1395,7 @@ function renderMessageResult(loadResult) {
     pendingWarming,
     workflow,
   }));
+  renderGmailAuthRecoveryCard();
 }
 
 function renderReviewSummary(loadResult) {
@@ -1224,6 +1407,7 @@ function renderReviewSummary(loadResult) {
   if (!summary || !summaryGrid || !reviewStatus || !reviewOpenButton) {
     return;
   }
+  reviewStatus.classList?.remove("is-error");
   const workflow = currentWorkflowPresentation();
   renderGmailReviewChromeInto({
     status: reviewStatus,
@@ -1261,6 +1445,49 @@ function renderAttachmentList(loadResult) {
   });
 }
 
+function renderGmailReviewStartScope() {
+  const scopeBox = qs("gmail-review-start-scope");
+  if (!scopeBox) {
+    return;
+  }
+  const attachments = gmailAttachments();
+  const selections = collectSelections();
+  if (!attachments.length || !selections.length) {
+    scopeBox.classList.add("hidden");
+    scopeBox.textContent = "";
+    return;
+  }
+  const parts = [];
+  let hasPartial = false;
+  for (const sel of selections) {
+    const attachment = getAttachmentById(sel.attachment_id);
+    if (!attachment) {
+      continue;
+    }
+    const name = String(attachment.filename || attachment.attachment_id || "Attachment");
+    const total = Math.max(0, Number(attachment.page_count || 0));
+    const startPage = Math.max(1, Number(sel.start_page || 1));
+    if (startPage > 1) {
+      hasPartial = true;
+      const rangeLabel = total >= startPage ? `${startPage}–${total} of ${total}` : `${startPage}–end`;
+      const exclLabel = startPage === 2 ? "1" : `1–${startPage - 1}`;
+      parts.push(`${name}: includes pages ${rangeLabel} (excludes ${exclLabel})`);
+    } else if (total > 0) {
+      parts.push(`${name}: includes all pages (1–${total})`);
+    } else {
+      parts.push(`${name}: includes all content (start page 1)`);
+    }
+  }
+  if (!parts.length) {
+    scopeBox.classList.add("hidden");
+    scopeBox.textContent = "";
+    return;
+  }
+  scopeBox.classList.remove("hidden");
+  scopeBox.classList.toggle("warn-scope", hasPartial);
+  scopeBox.textContent = `Source page scope — ${parts.join(" · ")}`;
+}
+
 function renderReviewDetail() {
   const container = qs("gmail-review-detail");
   if (!container) {
@@ -1277,6 +1504,7 @@ function renderReviewDetail() {
     runtimeGuard: currentGmailRuntimeGuard(),
     kindLabel: attachment ? deriveGmailAttachmentKindLabelForAttachment(attachment) : "",
   });
+  renderGmailReviewStartScope();
 }
 
 function renderPreviewPanel() {
@@ -1316,6 +1544,33 @@ function renderPreviewPanel() {
     nextButton,
     pageInput,
   }, presentation);
+  const scopeBox = qs("gmail-preview-page-scope");
+  const resetBtn = qs("gmail-preview-reset-start-page");
+  if (scopeBox) {
+    const att = previewContext.attachment;
+    if (att && previewContext.isPdf && previewContext.canApply) {
+      const configuredStart = Math.max(1, Number(attachmentState(att.attachment_id).startPage || 1));
+      const totalPages = Math.max(0, Number(previewContext.pageCount || att.page_count || 0));
+      const viewingPage = Math.max(1, Number(previewContext.page || 1));
+      const includedText = configuredStart > 1
+        ? `Pages included: ${totalPages >= configuredStart ? `${configuredStart}–${totalPages} of ${totalPages}` : `${configuredStart}–end`} · Excluded: ${configuredStart === 2 ? "1" : `1–${configuredStart - 1}`}`
+        : (totalPages > 0 ? `All pages included (1–${totalPages})` : "All pages included (starts at page 1)");
+      const actionHint = viewingPage > 1 && viewingPage !== configuredStart
+        ? ` · Viewing page ${viewingPage}${totalPages > 0 ? ` of ${totalPages}` : ""}: click "Use current page" to start translation here.`
+        : (viewingPage !== configuredStart ? ` · Viewing page ${viewingPage}` : "");
+      scopeBox.textContent = `${includedText}${actionHint}`;
+      scopeBox.classList.remove("hidden");
+      if (resetBtn) {
+        resetBtn.classList.toggle("hidden", configuredStart <= 1 && viewingPage <= 1);
+      }
+    } else {
+      scopeBox.classList.add("hidden");
+      scopeBox.textContent = "";
+      if (resetBtn) {
+        resetBtn.classList.add("hidden");
+      }
+    }
+  }
   if (renderResult?.shouldRenderPdfCanvas) {
     void renderActivePdfPreviewCanvas(previewContext.attachment);
   }
@@ -1549,6 +1804,10 @@ export function renderGmailBootstrap(payload) {
   updateReturnToGmailAction();
   updateGmailFailureReportActionState();
   updateGmailFinalizationReportActionState();
+  renderGmailAuthRecoveryCard();
+  if (appState.runtimeMode === "live" && (gmailPayload?.draft_prereqs?.auth_state === "checking" || gmailState.reconnectState?.running)) {
+    scheduleAuthStatusPoll(1200);
+  }
   maybeAutoOpenReview();
   const panelStage = gmailState.stage || currentGmailStage();
   const panelStatus = buildGmailPanelStatusPresentation({
@@ -1918,70 +2177,78 @@ async function refreshBatchFinalizePreflight({ forceRefresh = false } = {}) {
 }
 
 async function confirmCurrentTranslation() {
-  const ownerMode = appState.runtimeMode, ownerWorkspace = appState.workspaceId;
-  const translationUi = translationUiSnapshot();
-  const confirmationGate = buildGmailTranslationConfirmationGatePresentation({
-    translationUi,
-    jobId: gmailState.hooks.getCurrentTranslationJobId?.() || "",
-  });
-  if (confirmationGate.blocked) {
-    throw new Error(confirmationGate.message);
+  if (gmailState.confirmInFlight) {
+    return;
   }
-  const jobId = confirmationGate.jobId;
-  if (translationUi.ordinaryLayoutReady === false) {
-    throw new Error("Review source layout and choose the current copy for delivery before saving this attachment.");
+  gmailState.confirmInFlight = true;
+  try {
+    const ownerMode = appState.runtimeMode, ownerWorkspace = appState.workspaceId;
+    const translationUi = translationUiSnapshot();
+    const confirmationGate = buildGmailTranslationConfirmationGatePresentation({
+      translationUi,
+      jobId: gmailState.hooks.getCurrentTranslationJobId?.() || "",
+    });
+    if (confirmationGate.blocked) {
+      throw new Error(confirmationGate.message);
+    }
+    const jobId = confirmationGate.jobId;
+    if (translationUi.ordinaryLayoutReady === false) {
+      throw new Error("Review source layout and choose the current copy for delivery before saving this attachment.");
+    }
+    const formValues = await gmailState.hooks.collectCurrentTranslationSaveValues?.() || {};
+    if (appState.runtimeMode !== ownerMode || appState.workspaceId !== ownerWorkspace) {
+      throw new Error("The active workspace changed while preparing confirmation.");
+    }
+    const currentUi = translationUiSnapshot();
+    const currentGate = buildGmailTranslationConfirmationGatePresentation({
+      translationUi: currentUi,
+      jobId: gmailState.hooks.getCurrentTranslationJobId?.() || "",
+    });
+    if (currentGate.blocked || currentGate.jobId !== jobId) {
+      throw new Error(currentGate.message || "The active translation changed while preparing confirmation.");
+    }
+    const layout = currentUi.ordinaryLayout;
+    if (currentUi.ordinaryLayoutReady === false
+        || (layout?.status && layout.status !== "unprepared"
+          && (!layout.delivery || layout.stale || layout.delivery.stale))) {
+      throw new Error("Review source layout and choose the current copy for delivery before saving this attachment.");
+    }
+    const payload = await fetchJson("/api/gmail/batch/confirm-current", appState, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildGmailConfirmCurrentTranslationRequestPayload({
+        jobId,
+        completionKey: currentUi.arabicReviewCompletionKey || "",
+        formValues,
+        rowId: qs("translation-row-id")?.value || null,
+        baselineId: layout?.baseline_id || null,
+        expectedDeliveryGeneration: layout?.delivery_generation ?? null,
+      })),
+    });
+    gmailState.activeSession = payload.normalized_payload.active_session || null;
+    gmailState.restoredCompletedSession = payload.normalized_payload.restored_completed_session || null;
+    gmailState.suggestedTranslationLaunch = payload.normalized_payload.suggested_translation_launch || null;
+    gmailState.batchFinalizePreflight = gmailState.activeSession?.finalization_preflight || null;
+    ensureSelectionState(gmailState.loadResult, gmailState.activeSession);
+    renderReviewSurface();
+    renderResumeCard(gmailState.activeSession);
+    renderSessionResult(gmailState.activeSession);
+    renderTranslationCompletionGmailStepCard(gmailState.activeSession);
+    renderBatchFinalizeSurface(gmailState.activeSession);
+    updateSessionButtons();
+    const diagnosticsPresentation = buildGmailAttachmentSavedDiagnosticsPresentation({ payload });
+    setDiagnostics("gmail-session", payload, diagnosticsPresentation);
+    if (gmailState.suggestedTranslationLaunch) {
+      loadSuggestedTranslationLaunch({ closeCompletionDrawer: true });
+    } else if (gmailState.activeSession?.kind === "translation" && gmailState.activeSession.completed) {
+      gmailState.hooks.closeTranslationCompletionDrawer?.();
+      openBatchFinalizeDrawer();
+    }
+    syncShellState();
+    window.dispatchEvent(new CustomEvent("legalpdf:bootstrap-invalidated"));
+  } finally {
+    gmailState.confirmInFlight = false;
   }
-  const formValues = await gmailState.hooks.collectCurrentTranslationSaveValues?.() || {};
-  if (appState.runtimeMode !== ownerMode || appState.workspaceId !== ownerWorkspace) {
-    throw new Error("The active workspace changed while preparing confirmation.");
-  }
-  const currentUi = translationUiSnapshot();
-  const currentGate = buildGmailTranslationConfirmationGatePresentation({
-    translationUi: currentUi,
-    jobId: gmailState.hooks.getCurrentTranslationJobId?.() || "",
-  });
-  if (currentGate.blocked || currentGate.jobId !== jobId) {
-    throw new Error(currentGate.message || "The active translation changed while preparing confirmation.");
-  }
-  const layout = currentUi.ordinaryLayout;
-  if (currentUi.ordinaryLayoutReady === false
-      || (layout?.status && layout.status !== "unprepared"
-        && (!layout.delivery || layout.stale || layout.delivery.stale))) {
-    throw new Error("Review source layout and choose the current copy for delivery before saving this attachment.");
-  }
-  const payload = await fetchJson("/api/gmail/batch/confirm-current", appState, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(buildGmailConfirmCurrentTranslationRequestPayload({
-      jobId,
-      completionKey: currentUi.arabicReviewCompletionKey || "",
-      formValues,
-      rowId: qs("translation-row-id")?.value || null,
-      baselineId: layout?.baseline_id || null,
-      expectedDeliveryGeneration: layout?.delivery_generation ?? null,
-    })),
-  });
-  gmailState.activeSession = payload.normalized_payload.active_session || null;
-  gmailState.restoredCompletedSession = payload.normalized_payload.restored_completed_session || null;
-  gmailState.suggestedTranslationLaunch = payload.normalized_payload.suggested_translation_launch || null;
-  gmailState.batchFinalizePreflight = gmailState.activeSession?.finalization_preflight || null;
-  ensureSelectionState(gmailState.loadResult, gmailState.activeSession);
-  renderReviewSurface();
-  renderResumeCard(gmailState.activeSession);
-  renderSessionResult(gmailState.activeSession);
-  renderTranslationCompletionGmailStepCard(gmailState.activeSession);
-  renderBatchFinalizeSurface(gmailState.activeSession);
-  updateSessionButtons();
-  const diagnosticsPresentation = buildGmailAttachmentSavedDiagnosticsPresentation({ payload });
-  setDiagnostics("gmail-session", payload, diagnosticsPresentation);
-  if (gmailState.suggestedTranslationLaunch) {
-    loadSuggestedTranslationLaunch({ closeCompletionDrawer: true });
-  } else if (gmailState.activeSession?.kind === "translation" && gmailState.activeSession.completed) {
-    gmailState.hooks.closeTranslationCompletionDrawer?.();
-    openBatchFinalizeDrawer();
-  }
-  syncShellState();
-  window.dispatchEvent(new CustomEvent("legalpdf:bootstrap-invalidated"));
 }
 
 async function finalizeBatch() {
@@ -2027,6 +2294,52 @@ async function finalizeBatch() {
   setDiagnostics("gmail-batch-finalize", payload, batchDiagnosticsPresentation);
   updateGmailFinalizationReportActionState();
   syncShellState();
+}
+
+async function refreshBatchDraftPreview() {
+  const container = qs("gmail-batch-draft-preview");
+  if (!container) {
+    return null;
+  }
+  const session = selectGmailDisplayedBatchFinalizeSession({
+    drawerSource: gmailState.batchFinalizeDrawerSource,
+    activeSession: gmailState.activeSession,
+    restoredCompletedSession: gmailState.restoredCompletedSession,
+  });
+  if (!session?.kind || session.kind !== "translation" || !session.completed) {
+    container.classList.add("hidden");
+    return null;
+  }
+  try {
+    const payload = await fetchJson("/api/gmail/batch/preview-reply", appState, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(buildGmailBatchFinalizeRequestPayload({
+        profileId: qs("profile-id")?.value || "",
+        outputFilename: fieldValue("gmail-batch-final-output-filename") || fieldValue("gmail-final-output-filename"),
+        ...readGmailFeeOptions(gmailFeeOptionNodes()),
+      })),
+    });
+    const np = payload?.normalized_payload || {};
+    const toNode = qs("gmail-batch-draft-preview-to");
+    const subjectNode = qs("gmail-batch-draft-preview-subject");
+    const attachmentsNode = qs("gmail-batch-draft-preview-attachments");
+    const bodyNode = qs("gmail-batch-draft-preview-body");
+    if (toNode) toNode.textContent = String(np.to_email || "—");
+    if (subjectNode) subjectNode.textContent = String(np.subject || "—");
+    if (attachmentsNode) {
+      const files = Array.isArray(np.attachments)
+        ? np.attachments.filter(Boolean)
+        : (Array.isArray(np.attachment_filenames) ? np.attachment_filenames.filter(Boolean) : []);
+      attachmentsNode.textContent = files.length ? files.join(", ") : "—";
+    }
+    if (bodyNode) bodyNode.textContent = String(np.body || "");
+    container.classList.remove("hidden");
+    return np;
+  } catch {
+    container.classList.add("hidden");
+    return null;
+  }
 }
 
 async function finalizeInterpretation() {
@@ -2199,6 +2512,48 @@ export function initializeGmailUi(hooks) {
     if (sourceUrl) {
       window.location.assign(sourceUrl);
     }
+  });
+
+  qs("gmail-reconnect-btn")?.addEventListener("click", () => {
+    void runGmailAction({
+      buttonIds: ["gmail-reconnect-btn"],
+      busyLabel: "Connecting...",
+      action: () => reconnectGmailAccount(),
+      failureFeedback: {
+        panelSlot: "gmail",
+        diagnosticsSlot: "gmail",
+        fallback: "Could not start Gmail reconnect.",
+      },
+    });
+  });
+
+  qs("gmail-reconnect-cancel-btn")?.addEventListener("click", () => {
+    void runGmailAction({
+      buttonIds: ["gmail-reconnect-cancel-btn"],
+      busyLabel: "Cancelling...",
+      action: () => cancelGmailReconnect(),
+      failureFeedback: {
+        panelSlot: "gmail",
+        diagnosticsSlot: "gmail",
+        fallback: "Could not cancel Gmail reconnect.",
+      },
+    });
+  });
+
+  qs("gmail-check-auth-btn")?.addEventListener("click", () => {
+    void runGmailAction({
+      buttonIds: ["gmail-check-auth-btn"],
+      busyLabel: "Checking...",
+      action: async () => {
+        const np = await fetchGmailAuthStatus({ refresh: true });
+        setPanelStatus("gmail", np.ready ? "ok" : "warn", String(np.message || "Checked Gmail connection."));
+      },
+      failureFeedback: {
+        panelSlot: "gmail",
+        diagnosticsSlot: "gmail",
+        fallback: "Gmail connection check failed.",
+      },
+    });
   });
 
   qs("gmail-restart-canonical-runtime")?.addEventListener("click", () => {
@@ -2430,11 +2785,31 @@ export function initializeGmailUi(hooks) {
     renderReviewDetail();
   });
 
+  qs("gmail-preview-reset-start-page")?.addEventListener("click", () => {
+    const attachment = currentPreviewPanelContext().attachment;
+    if (!attachment || !isPreviewStateOpen(gmailState.previewState)) {
+      return;
+    }
+    updateAttachmentStartPage(attachment.attachment_id, 1);
+    gmailState.previewState = setPreviewStatePage(gmailState.previewState, 1);
+    renderPreviewPanel();
+    renderAttachmentList(gmailState.loadResult);
+    renderReviewDetail();
+  });
+
+  qs("gmail-target-lang")?.addEventListener("change", (event) => {
+    if (event.target?.dataset) {
+      event.target.dataset.bootstrapDefault = "false";
+    }
+  });
+
   qs("gmail-prepare-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (maybeBlockGmailReviewAction("gmail_prepare_session")) {
       return;
     }
+    const reviewStatus = qs("gmail-review-status");
+    reviewStatus?.classList?.remove("is-error");
     await runGmailAction({
       buttonIds: ["gmail-prepare-session"],
       busyLabel: "Preparing...",
@@ -2444,6 +2819,11 @@ export function initializeGmailUi(hooks) {
           operation: "gmail_prepare_session",
           attachment: focusedAttachment(),
         });
+        if (reviewStatus) {
+          reviewStatus.textContent = String(error?.message || "Gmail session preparation failed.");
+          reviewStatus.classList?.add("is-error");
+          reviewStatus.scrollIntoView?.({ block: "nearest" });
+        }
       },
       failureFeedback: (error) => ({
         panelSlot: "gmail",
@@ -2503,7 +2883,53 @@ export function initializeGmailUi(hooks) {
     });
   });
 
+  const confirmPairs = [
+    ["gmail-confirm-date", "translation-date"],
+    ["gmail-confirm-case-number", "translation-case-number"],
+    ["gmail-confirm-court-email", "translation-court-email"],
+    ["gmail-confirm-case-entity", "translation-case-entity"],
+    ["gmail-confirm-case-city", "translation-case-city"],
+    ["gmail-confirm-word-count", "translation-word-count"],
+    ["gmail-confirm-rate-per-word", "translation-rate-per-word"],
+    ["gmail-confirm-expected-total", "translation-expected-total"],
+  ];
+  for (const [confirmId, sourceId] of confirmPairs) {
+    for (const evt of ["input", "change"]) {
+      qs(confirmId)?.addEventListener(evt, (event) => {
+        const targetField = qs(sourceId);
+        if (targetField) {
+          targetField.value = String(event.target?.value ?? "");
+        }
+        if (confirmId === "gmail-confirm-expected-total") {
+          const modeEl = qs("translation-total-mode");
+          if (modeEl) modeEl.value = "manual";
+          targetField?.dispatchEvent(new Event("input", { bubbles: true }));
+          return;
+        }
+        if (confirmId === "gmail-confirm-word-count" || confirmId === "gmail-confirm-rate-per-word") {
+          const modeEl = qs("translation-total-mode");
+          if (modeEl && modeEl.value === "manual") {
+            modeEl.value = "auto";
+          }
+          const words = Number.parseFloat(String(qs("gmail-confirm-word-count")?.value || "0")) || 0;
+          const rate = Number.parseFloat(String(qs("gmail-confirm-rate-per-word")?.value || "0")) || 0;
+          const computed = (Math.round(words * rate * 100) / 100).toFixed(2);
+          const confirmTotal = qs("gmail-confirm-expected-total");
+          const srcTotal = qs("translation-expected-total");
+          if (confirmTotal && document.activeElement !== confirmTotal) confirmTotal.value = computed;
+          if (srcTotal) srcTotal.value = computed;
+          targetField?.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      });
+      qs(sourceId)?.addEventListener(evt, () => syncGmailConfirmReviewPanel());
+    }
+  }
+  window.addEventListener("legalpdf:translation-fee-changed", () => syncGmailConfirmReviewPanel());
+
   qs("translation-gmail-confirm-current")?.addEventListener("click", async () => {
+    if (gmailState.confirmInFlight) {
+      return;
+    }
     await runGmailAction({
       buttonIds: ["translation-gmail-confirm-current"],
       busyLabel: "Confirming...",
@@ -2660,7 +3086,15 @@ export function initializeGmailUi(hooks) {
       },
     });
   });
-  qs("gmail-fee-include-declaration")?.addEventListener("change", () => renderBatchFinalizeSurface());
+  qs("gmail-fee-include-declaration")?.addEventListener("change", () => {
+    renderBatchFinalizeSurface();
+    void refreshBatchDraftPreview();
+  });
+  for (const id of ["gmail-batch-final-output-filename", "gmail-fee-recipient", "gmail-fee-declaration"]) {
+    qs(id)?.addEventListener("change", () => {
+      void refreshBatchDraftPreview();
+    });
+  }
   qs("gmail-close-batch-finalize-drawer")?.addEventListener("click", closeBatchFinalizeDrawer);
   qs("gmail-batch-finalize-drawer-backdrop")?.addEventListener("click", (event) => {
     if (event.target === qs("gmail-batch-finalize-drawer-backdrop")) {

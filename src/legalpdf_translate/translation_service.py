@@ -1096,22 +1096,32 @@ def save_translation_row(
         seed_payload=seed_payload, row_id=row_id, word_count_docx=word_count_docx, owned_run_id=owned_run_id, verified_delivery=verified_delivery)
 
     with closing(open_job_log(job_log_db_path)) as conn:
-        if row_id is not None:
-            prior = conn.execute("SELECT profit, run_id, target_lang FROM job_runs WHERE id = ?", (int(row_id),)).fetchone()
+        effective_row_id = int(row_id) if row_id is not None else None
+        if effective_row_id is None:
+            dedup_run_id = str(owned_run_id or seed.run_id or "").strip()
+            if dedup_run_id:
+                existing = conn.execute(
+                    "SELECT id FROM job_runs WHERE run_id = ? AND target_lang = ? ORDER BY id DESC LIMIT 1",
+                    (dedup_run_id, seed.target_lang),
+                ).fetchone()
+                if existing is not None:
+                    effective_row_id = int(existing["id"])
+        if effective_row_id is not None:
+            prior = conn.execute("SELECT profit, run_id, target_lang FROM job_runs WHERE id = ?", (effective_row_id,)).fetchone()
             if prior is None:
                 raise ValueError("The saved translation record no longer exists.")
             if owned_run_id is not None and (prior["run_id"] != owned_run_id or prior["target_lang"] != seed.target_lang):
                 raise ValueError("The saved record does not belong to this completed translation.")
             payload["profit"] = prior["profit"]
-            update_job_run(conn, row_id=int(row_id), values=payload)
+            update_job_run(conn, row_id=effective_row_id, values=payload)
             if seed.output_docx is not None or seed.partial_docx is not None:
                 update_job_run_output_paths(
                     conn,
-                    row_id=int(row_id),
+                    row_id=effective_row_id,
                     output_docx_path=_path_text(seed.output_docx),
                     partial_docx_path=_path_text(seed.partial_docx),
                 )
-            saved_row_id = int(row_id)
+            saved_row_id = effective_row_id
         else:
             payload["profit"] = None
             insert_payload = {

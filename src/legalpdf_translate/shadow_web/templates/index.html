@@ -199,6 +199,20 @@
             </div>
             <p class="panel-copy" id="gmail-status">Choose the attachment you want to process, preview it if needed, then continue.</p>
             <div id="gmail-message-result" class="result-card empty-state">Open this from Gmail or load a message manually from details.</div>
+            <div id="gmail-auth-recovery-card" class="result-card hidden" aria-live="polite">
+              <div class="result-header">
+                <div>
+                  <strong id="gmail-auth-recovery-title">Gmail authentication needs attention</strong>
+                  <p id="gmail-auth-recovery-message">Reconnect Gmail with read and draft-only access (never sends automatically).</p>
+                </div>
+                <span class="status-chip warn" id="gmail-auth-recovery-chip">Needs Reconnect</span>
+              </div>
+              <div class="form-actions">
+                <button type="button" class="primary-button" id="gmail-reconnect-btn">Reconnect Gmail</button>
+                <button type="button" class="ghost-button hidden" id="gmail-reconnect-cancel-btn">Cancel reconnect</button>
+                <button type="button" class="ghost-button" id="gmail-check-auth-btn">Check connection</button>
+              </div>
+            </div>
             <div id="gmail-resume-result" class="result-card empty-state hidden">No Gmail step is waiting yet.</div>
             <div id="gmail-restore-bar" class="gmail-restore-bar hidden" aria-live="polite">
               <button type="button" class="gmail-restore-chip hidden" id="gmail-restore-review" aria-label="Restore Review Attachments panel">Review Attachments — Restore</button>
@@ -262,6 +276,18 @@
         </section>
 
         <section class="page-view hidden qt-workspace-view beginner-shell-view" data-view="new-job">
+          <div id="translation-active-progress-bar" class="sticky-progress-bar hidden" aria-live="polite">
+            <div class="sticky-progress-copy">
+              <strong id="translation-active-progress-title">Translation in progress</strong>
+              <span id="translation-active-progress-meta">Preparing pages...</span>
+            </div>
+            <progress id="translation-active-progress-meter" max="100" value="0"></progress>
+            <div class="panel-actions sticky-progress-actions">
+              <button type="button" class="ghost-button" id="translation-active-progress-jump">Jump to status</button>
+              <button type="button" class="danger-button" id="translation-active-progress-cancel">Cancel</button>
+            </div>
+          </div>
+
           <div id="gmail-workspace-strip" class="compact-gmail-strip hidden">
             <div>
               <p class="eyebrow">Gmail</p>
@@ -1020,6 +1046,9 @@
                 <div class="form-actions">
                   <button type="button" class="primary-button" id="settings-save">Save settings</button>
                   <button type="button" id="settings-test-gmail">Check Gmail reply setup</button>
+                  <button type="button" class="ghost-button" id="settings-reconnect-gmail">Reconnect Gmail</button>
+                  <button type="button" class="ghost-button hidden" id="settings-gmail-reconnect-cancel">Cancel reconnect</button>
+                  <button type="button" class="ghost-button" id="settings-sync-edge-extension">Sync Edge Extension</button>
                 </div>
               </form>
               <details class="details-panel operator-only" id="settings-admin-details">
@@ -1534,7 +1563,7 @@
               </div>
               <div class="field">
                 <label for="gmail-target-lang">Target Language</label>
-                <select id="gmail-target-lang">
+                <select id="gmail-target-lang" data-bootstrap-default="true">
                   <option value="EN">English (EN)</option>
                   <option value="FR">French (FR)</option>
                   <option value="AR">Arabic (AR)</option>
@@ -1564,6 +1593,9 @@
               <div class="field field-wide">
                 <label>Current document</label>
                 <div id="gmail-review-detail" class="result-card empty-state">Select an attachment row to inspect it, preview it, and set the starting page.</div>
+              </div>
+              <div class="field field-wide">
+                <div id="gmail-review-start-scope" class="result-card gmail-review-start-scope hidden" aria-live="polite"></div>
               </div>
               <div class="form-actions drawer-action-row">
                 <button type="button" class="ghost-button hidden" id="gmail-generate-failure-report">Generate Failure Report</button>
@@ -1598,8 +1630,10 @@
               <a id="gmail-preview-open-tab" class="ghost-button hidden" href="#" target="_blank" rel="noopener noreferrer">Open in new tab</a>
             </div>
             <div id="gmail-preview-frame" class="gmail-inline-preview empty-state">Preview opens here when requested.</div>
+            <div id="gmail-preview-page-scope" class="result-card gmail-preview-scope hidden" aria-live="polite"></div>
             <div class="form-actions drawer-action-row gmail-preview-action-row">
               <button type="button" class="primary-button" id="gmail-preview-apply">Use current page</button>
+              <button type="button" class="ghost-button hidden" id="gmail-preview-reset-start-page">Reset to page 1</button>
             </div>
           </section>
         </div>
@@ -1680,6 +1714,40 @@
                 <span class="status-chip info" id="translation-gmail-step-chip">Gmail</span>
               </div>
               <div id="translation-gmail-step-numeric-warning" class="quality-warning-inline hidden" aria-live="polite"></div>
+              <div id="gmail-confirm-review-panel" class="form-grid compact-grid gmail-confirm-review-panel">
+                <div class="field">
+                  <label for="gmail-confirm-date">Translation date</label>
+                  <input id="gmail-confirm-date" type="date">
+                </div>
+                <div class="field">
+                  <label for="gmail-confirm-case-number">Case number</label>
+                  <input id="gmail-confirm-case-number" type="text">
+                </div>
+                <div class="field">
+                  <label for="gmail-confirm-court-email">Court email</label>
+                  <input id="gmail-confirm-court-email" type="email">
+                </div>
+                <div class="field">
+                  <label for="gmail-confirm-case-entity">Case entity</label>
+                  <input id="gmail-confirm-case-entity" type="text">
+                </div>
+                <div class="field">
+                  <label for="gmail-confirm-case-city">Case city</label>
+                  <input id="gmail-confirm-case-city" type="text">
+                </div>
+                <div class="field">
+                  <label for="gmail-confirm-word-count">Words</label>
+                  <input id="gmail-confirm-word-count" type="number" min="0">
+                </div>
+                <div class="field">
+                  <label for="gmail-confirm-rate-per-word">Rate / Word (EUR)</label>
+                  <input id="gmail-confirm-rate-per-word" type="number" min="0" step="any">
+                </div>
+                <div class="field">
+                  <label for="gmail-confirm-expected-total">Calculated Honorários (EUR)</label>
+                  <input id="gmail-confirm-expected-total" type="number" min="0" step="0.01">
+                </div>
+              </div>
               <div class="panel-actions translation-completion-actions">
                 <button type="button" class="primary-button" id="translation-gmail-confirm-current">Save this Gmail attachment</button>
               </div>
@@ -1723,6 +1791,15 @@
               </div>
               <p class="panel-copy" id="translation-save-status">Translation complete. Review the translated document, then save the case record if everything looks right.</p>
               <div id="translation-save-numeric-warning" class="result-card quality-warning hidden" aria-live="polite"></div>
+              <div id="translation-save-fee-summary" class="result-card gmail-confirm-fee-summary hidden" aria-live="polite">
+                <div>
+                  <strong id="translation-save-fee-summary-title">Fee calculation summary</strong>
+                  <p id="translation-save-fee-summary-copy">Words, rate, and honorários total will appear here before saving.</p>
+                </div>
+                <div class="panel-actions">
+                  <button type="button" class="ghost-button" id="translation-expand-fee-details">Edit words &amp; fees</button>
+                </div>
+              </div>
               <form id="translation-joblog-form" class="form-grid">
                 <input id="translation-row-id" type="hidden">
                 <div class="form-section-title">Case</div>
@@ -1884,6 +1961,21 @@ Comprometo-me a traduzir de forma fiel, integral, exata e imparcial o conteúdo 
                   <p class="field-hint">Closes with the centered date and translator name.</p>
                 </div>
               </fieldset>
+              <div id="gmail-batch-draft-preview" class="result-card gmail-batch-draft-preview field-wide hidden" aria-live="polite">
+                <div class="result-header">
+                  <div>
+                    <strong id="gmail-batch-draft-preview-title">Gmail Reply Preview</strong>
+                    <p id="gmail-batch-draft-preview-note">Creates an UNSENT Gmail draft only — never sends automatically.</p>
+                  </div>
+                  <span class="status-chip info">Unsent Draft Only</span>
+                </div>
+                <div class="gmail-batch-draft-preview-meta">
+                  <div><strong>To:</strong> <span id="gmail-batch-draft-preview-to">—</span></div>
+                  <div><strong>Subject:</strong> <span id="gmail-batch-draft-preview-subject">—</span></div>
+                  <div><strong>Attachments:</strong> <span id="gmail-batch-draft-preview-attachments">—</span></div>
+                </div>
+                <pre id="gmail-batch-draft-preview-body" class="gmail-batch-draft-preview-body"></pre>
+              </div>
               <div class="form-actions drawer-action-row">
                 <button type="button" class="ghost-button hidden" id="gmail-batch-finalize-report">Generate finalization report</button>
                 <button type="submit" class="primary-button" id="gmail-batch-finalize-run">Create Gmail reply</button>
