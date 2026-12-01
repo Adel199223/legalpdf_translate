@@ -18,7 +18,9 @@ from .translation_audit import (
     find_missing_exact_identifiers,
     find_missing_legal_articles,
     find_numbered_sequence_gaps,
+    is_ocr_portuguese_ordinal_token,
     normalize_audit_text,
+    normalize_ocr_portuguese_ordinals,
     ocr_case_number_key,
 )
 from .translation_fidelity import FIDELITY_GUIDANCE
@@ -408,6 +410,8 @@ _LANG_STRUCTURAL_GUIDANCE = {
         "(b) Keep core Portuguese legal terms identical across all pages (e.g. 'Código de Processo Penal' -> 'قانون الإجراءات الجنائية', 'Código Penal' -> 'قانون العقوبات', 'Ministério Público' -> 'النيابة العامة', 'fls.' -> 'الأوراق'/'الورقة'); accurately distinguish 'arguido' ('المتهم') vs 'suspeito' ('المشتبه فيه'), preserve procedural force of 'promove-se' ('يُلتمس') vs 'determino' ('آمر'/'أقرر'), and keep statutory sub-clause letters consistent across the entire document (either all Latin e.g. 'الفقرة (a)/(c)/(f)' or uniformly Arabic). "
         "(c) Always place a space between Arabic conjunction 'و' and a following Latin/token span ('و [[Name]]'), never gluing them together. "
         "(d) On narrow or bordered identification boxes containing long unbreakable tokens/placeholders (such as '!Interveniente...!'), use align='right' instead of 'justify'. "
+        "(e) In header_stationery.center_institution_lines, emit ONLY the Arabic translation of court/agency names (keeping proper locality names like [[Beja]]); do NOT append a parenthesized duplicate of the raw Portuguese institution name. "
+        "(f) On OCR/image-backed pages, verify statutory citations against the attached page image and emit exact integer article numbers (e.g. '64.º' -> [[64]], '16.º' -> [[16]], '283.º' -> [[283]], NEVER '.0'), while preserving genuine decimals/measurements/amounts (e.g. [[1,701]], [[2,5]], [[102,00]]) verbatim. "
         "Use 'arial_12_5' or 'arial_11_5' for font_preference and align='right' or align='justify' on running Arabic prose."
     ),
 }
@@ -426,7 +430,7 @@ def build_structural_system_instructions(lang: TargetLang | str) -> str:
         "   - 'citius_notification': Two-column notification/letter headers & Legal Aid sidebars -> put 2-column bands in regions of kind='two_col_panel' (left_items + right_items, accurate left_width_pct, border_style='left_shaded_panel' if shaded panel, vertical_divider=true if separated). Full-width horizontal divider bars go as horizontal_rule or border='top_bottom'. Put page-bottom court notes/instructions in footer_stationery.legal_note and page counter in footer_stationery.page_counter_template='Page {page}' (or translated equivalent using literal {page}/{total}, NEVER wrap {page} or counter digits in [[...]]).\n"
         "   - 'despacho': Repeating top text stationery (agency title, top-left electronic signature stamp; always center_crest_present=false with no logo/crest images) goes in header_stationery (NOT repeated inside flow body!). Repeating bottom address goes in footer_stationery.court_contact_lines, any page-bottom legal notice/instruction goes in footer_stationery.legal_note, and page counter goes in footer_stationery.page_counter_template='Page {page} of {total}' (or translated equivalent with {page}/{total}). The full-width 1x3 (or 1x2) case/proceeding/reference band directly under header goes in kind='metadata_rule_band' with border_style='top_bottom_only' or 'top_bottom_inside_v'. Main narrative prose uses item_type='paragraph', align='justify', indent_style='first_line', first_line_indent_cm=1.25. Numbered/bulleted items use list_number/list_bullet with indent_style='hanging'. Section dividers like '* * *' use item_type='divider_stars'. Use font_preference='times_12' for EN/FR.\n"
         "   - 'form_record': Structured police/agency records -> bordered tables use kind='table' with border_style='full_grid' (or 'none' when source rows are borderless), accurate col_widths_pct, row cells with bold labels + values. Section headers with underlines/rules use heading_1/heading_2 with border='bottom'. Top agency text masthead belongs in header_stationery ONLY on page 1 of the form (always center_crest_present=false; never transfer logos or emblems), and continuation running top headers (e.g. 'NPP/NUIPC... | Polícia...') must go in header_stationery (NOT inside regions!). Put page footer notes in footer_stationery.legal_note and counter using literal {page}/{total} in footer_stationery.page_counter_template.\n"
-        "3. Multi-document PDFs & page seams: set document_starts_here=true ONLY on page 1 OR when a brand-new legal document begins on this page (e.g. a Dispatch starts after a 2-page Citius Notification). Set continuation_from_previous=true when continuing running prose/form from the previous page; ALWAYS include every opening split-sentence continuation line at the top of the page AND never stop early at a '*' / '* * *' divider (translate all following paragraphs and closing signature blocks), while omitting duplicate body metadata_rule_band headers or duplicate top running page headers from regions. If 'adjacent_page_seam_context' is provided in source_geometry_hints, use it ONLY as read-only grammar/gender/terminology/numbering context for split sentences across page boundaries — NEVER copy or duplicate adjacent-page lines into this page.\n"
+        "3. Multi-document PDFs & page seams: set document_starts_here=true ONLY on page 1 OR when a brand-new legal document begins on this page (e.g. a Dispatch starts after a 2-page Citius Notification). Set continuation_from_previous=true when continuing running prose/form from the previous page; ALWAYS include every opening split-sentence continuation line at the top of the page AND never stop early at a '*' / '* * *' divider (translate all following paragraphs and closing signature blocks), while omitting duplicate body metadata_rule_band headers, duplicate top running 'Processo:/Referência:' mini-headers (never put repeated case/reference headers into top_left_stamp_lines or body flow_items), or duplicate top running page headers from regions. If 'adjacent_page_seam_context' is provided in source_geometry_hints, use it ONLY as read-only grammar/gender/terminology/numbering context for split sentences across page boundaries — NEVER copy or duplicate adjacent-page lines into this page.\n"
         "4. KEEP JSON COMPACT & COMPLETE: every StyledParagraph MUST populate `text` (set `text: \"\"` ONLY when using `runs` for mid-paragraph style changes or on `divider_stars`/`horizontal_rule`), populate ALL visible regions (`metadata_rule_band`, `two_col_panel`, `table`, `flow_block`), and omit only unused false boolean flags and empty `runs: []` arrays. NEVER return empty `regions: []` on a page that has visible body paragraphs, tables, or signatures alongside `footer_stationery`.\n\n"
         + lang_rules
         + "\n\n"
@@ -834,8 +838,8 @@ def audit_page_peripheral_coverage(
     if "footer_note" in by_zone:
         has_footer_note = doc.footer_stationery.present and legal_note_chars >= 8
         has_trailing_footnote_para = any(
-            p.size_role == "footnote" and len("".join(normalize_audit_text(p.plain_text()).split())) >= 8
-            for p in trailing_note_paras[-2:]
+            p.size_role in {"footnote", "small"} and len("".join(normalize_audit_text(p.plain_text()).split())) >= 8
+            for p in trailing_note_paras[-3:]
         )
         missing_lits = _literals_missing(by_zone["footer_note"], target_full, target_lower)
         if (not has_footer_note and not has_trailing_footnote_para) or missing_lits:
@@ -963,7 +967,9 @@ def _is_ocr_token_satisfied_in_target(
         return True
 
     if re.fullmatch(r"\d{1,4}\.0", tok_trimmed):
-        return bool(re.search(rf"(?<!\d){re.escape(tok_trimmed[:-2])}(?!\d)", normalized_target))
+        if is_ocr_portuguese_ordinal_token(tok_trimmed, normalized_source):
+            return bool(re.search(rf"(?<!\d){re.escape(tok_trimmed[:-2])}(?!\d)", normalized_target))
+        return False
 
     if (
         re.fullmatch(r"\d{2,3}0", tok_trimmed)
@@ -1123,10 +1129,24 @@ def parse_and_validate_structural_page(
             details={"visual_ink_row_ratio": round(float(visual_ink_row_ratio), 3), "body_chars": body_compact_len},
         )
 
+    effective_source_text = normalize_ocr_portuguese_ordinals(source_text) if source_is_ocr else source_text
+    normalized_source = normalize_audit_text(effective_source_text) if effective_source_text.strip() else ""
     normalized_target = normalize_audit_text(unwrapped_flat)
-    src_ids = Counter(_NUMBER_GROUP_RE.findall(source_text))
+    src_ids = Counter(_NUMBER_GROUP_RE.findall(effective_source_text))
     if sum(src_ids.values()) >= 2:
-        missing_groups = [key for key in src_ids if normalize_audit_text(key) not in normalized_target]
+        if source_is_ocr:
+            missing_groups = [
+                key
+                for key in src_ids
+                if not _is_ocr_token_satisfied_in_target(
+                    key,
+                    normalized_target,
+                    source_is_ocr=True,
+                    normalized_source=normalized_source,
+                )
+            ]
+        else:
+            missing_groups = [key for key in src_ids if normalize_audit_text(key) not in normalized_target]
         matched = len(src_ids) - len(missing_groups)
         if matched * 2 < len(src_ids):
             raise StructuralValidationError(
@@ -1143,9 +1163,9 @@ def parse_and_validate_structural_page(
                 },
             )
 
-    if source_text.strip():
+    if effective_source_text.strip():
         missing_exact = find_missing_exact_identifiers(
-            source_text,
+            effective_source_text,
             unwrapped_flat,
             source_is_ocr=source_is_ocr,
         )
@@ -1170,7 +1190,11 @@ def parse_and_validate_structural_page(
                     "reason": f"Missing exact source identifiers ({cats_str}): {', '.join(missing_vals[:10])}",
                 },
             )
-        missing_articles = find_missing_legal_articles(source_text, unwrapped_flat)
+        missing_articles = find_missing_legal_articles(
+            effective_source_text,
+            unwrapped_flat,
+            source_is_ocr=source_is_ocr,
+        )
         if missing_articles:
             raise StructuralValidationError(
                 "incomplete_source_identifiers",

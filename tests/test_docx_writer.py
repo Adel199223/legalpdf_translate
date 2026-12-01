@@ -363,3 +363,52 @@ def test_compat_removal_keeps_compat_with_other_children(tmp_path: Path) -> None
     assert "compatibilityMode" not in result
     assert "<w:compat" in result  # Parent kept because it has another child.
     assert "overrideTableStyleFontSizeAndJustification" in result
+
+
+def test_rtl_split_hyphen_and_mixed_bullet_punctuation(tmp_path: Path) -> None:
+    from docx import Document as DocxDocument
+    from legalpdf_translate.docx_writer import _append_block_text, sanitize_bidi_controls
+
+    _ = tmp_path
+    doc = DocxDocument()
+
+    # 1. Split-token hyphenated dates and license plates stay in a SINGLE LTR run (`w:rtl="0"`)
+    for sample, expected_core in (
+        ("بتاريخ \u2066[[08-01]]\u2069-\u2066[[2026]]\u2069 في الجلسة.", "08-01-2026"),
+        ("تحمل لوحة التسجيل \u2066[[54-68]]\u2069-\u2066[[Já]]\u2069.", "54-68-Já"),
+    ):
+        p = doc.add_paragraph()
+        _append_block_text(p, sample, lang=TargetLang.AR, strip_bidi_controls=True)
+        ltr_runs = [
+            sanitize_bidi_controls(r.text)
+            for r in p.runs
+            if (r._r.find("./{*}rPr/{*}rtl") is not None and r._r.find("./{*}rPr/{*}rtl").attrib.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val") == "0")
+        ]
+        rtl_runs = [
+            sanitize_bidi_controls(r.text)
+            for r in p.runs
+            if (r._r.find("./{*}rPr/{*}rtl") is not None and r._r.find("./{*}rPr/{*}rtl").attrib.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val") == "1")
+        ]
+        assert expected_core in ltr_runs
+        assert "-" not in rtl_runs
+
+    # 2. Mixed and pure-Latin RTL bullet lines keep "- " in RTL run, Latin core in LTR run, trailing punct in RTL run
+    for bullet in (
+        "- \u2066[[CRC]]\u2069؛",
+        "- \u2066[[CRC]]\u2069.",
+        "- \u2066[[Alexandre Sérgio Figueiredo]]\u2069؛",
+        "- \u2066[[Paulo Jorge Costa Raposo]]\u2069، كلاهما عسكريان في \u2066[[GNR]]\u2069",
+    ):
+        p = doc.add_paragraph()
+        _append_block_text(p, bullet, lang=TargetLang.AR, strip_bidi_controls=True)
+        run_dirs = [
+            (
+                r._r.find("./{*}rPr/{*}rtl").attrib.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val"),
+                r.text,
+            )
+            for r in p.runs
+        ]
+        assert run_dirs[0][0] == "1" and run_dirs[0][1].startswith("- ")
+        assert run_dirs[1][0] == "0"
+        if bullet.endswith(("؛", ".")):
+            assert run_dirs[-1][0] == "1" and run_dirs[-1][1].endswith(bullet[-1])

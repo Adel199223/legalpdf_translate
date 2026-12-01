@@ -45,6 +45,7 @@ from .openai_client import (
     _validate_dispatch_input_bound,
 )
 from .types import OcrApiProvider, OcrEnginePolicy, RunConfig, TargetLang
+from .translation_audit import normalize_ocr_portuguese_ordinals
 from .usage_accounting import DispatchAccountingError, MemoryDispatchAccounting
 
 _PROVIDER_TEST_ACCOUNTING = MemoryDispatchAccounting()
@@ -614,11 +615,12 @@ class LocalTesseractEngine:
                 attempts=attempts,
             )
 
+        normalized_best_text = normalize_ocr_portuguese_ordinals(best_text)
         return OcrResult(
-            text=best_text,
+            text=normalized_best_text,
             engine="local",
             failed_reason=None,
-            chars=best_chars,
+            chars=len(normalized_best_text),
             quality_score=best_score,
             selected_pass=best_pass,
             attempts=attempts,
@@ -700,11 +702,12 @@ class LocalWindowsOcrEngine:
         from .ordinary_windows_ocr_worker import recognize_png
 
         lines = recognize_png(image_bytes, language="pt-PT")
-        text = "\n".join(
+        raw_text = "\n".join(
             str(item.get("text") or "").strip()
             for item in lines
             if isinstance(item, dict) and str(item.get("text") or "").strip()
         ).strip()
+        text = normalize_ocr_portuguese_ordinals(raw_text)
         score = _text_quality_score(text)
         chars = len(text)
         attempt = {
