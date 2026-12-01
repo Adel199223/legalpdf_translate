@@ -224,7 +224,7 @@ export function deriveTranslationCompletionPresentation(options = {}) {
           : "Open the translated DOCX in Word, make any alignment or formatting fixes, save it, then return here.",
       chipLabel: review.required && review.resolved
         ? "Done"
-        : review.status === "attention" || review.status === "missing"
+        : review.status === "attention" && review.activation_state === "not_visible"
           ? "Check Word"
           : review.activation_state === "opened_background"
             ? "Word in background"
