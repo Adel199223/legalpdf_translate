@@ -29,6 +29,7 @@ Defer to `agent.md`, `docs/assistant/VALIDATION.md`, `docs/assistant/workflows/T
 
 ### Option B: Live Windows Microsoft Word (`windows-desktop-control` MCP)
 - WSL-only checks are insufficient for Windows Word COM export canaries and the Arabic `Align Right + Save` gate.
+- Coding agents must launch or focus desktop-visible Word windows (and interactive local servers) via `windows-desktop-control` `App` (`mode="launch_executable"` / `mode="switch"`, which run natively on the interactive `WinSta0\Default` desktop), never via `Start-Process` inside terminal `run_command` (`WinSta0\exebox-*`), which isolates launched windows onto an invisible desktop.
 - Use `windows-desktop-control` `Screenshot` first for visual page inspection; use `Snapshot` only when UI Automation element coordinates/clicks are needed.
 - **Always release desktop control** (`ControlStatus` with `release=true`) when finished or before waiting on the user, and stop immediately if the user reclaims control.
 - Never kill unrelated open or AutoRecovered Word documents, and never delete Word quarantine state.

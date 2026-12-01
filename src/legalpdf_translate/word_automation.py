@@ -197,6 +197,7 @@ def _build_word_open_powershell_script(docx_path: Path) -> str:
             f"$targetStem = '{stem}'",
             f"$targetName = '{name}'",
             f"$winwordExe = '{quoted_winword}'",
+            "try { Add-Type -AssemblyName UIAutomationClient -ErrorAction Stop } catch {}",
             r"""Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -213,11 +214,35 @@ namespace LegalPdfWordFocus {
         public uint dwTimeout;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
+
     public static class WindowHelper {
         public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+        private const uint LSFW_UNLOCK = 2;
+
         [DllImport("user32.dll")]
         public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -253,7 +278,16 @@ namespace LegalPdfWordFocus {
         public static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr SetActiveWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         public static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern bool LockSetForegroundWindow(uint uLockCode);
+
+        [DllImport("user32.dll")]
+        public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
 
         [DllImport("user32.dll")]
         public static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
@@ -272,28 +306,64 @@ namespace LegalPdfWordFocus {
             return char.IsWhiteSpace(next) || next == '.' || next == '-' || next == '\u2022' || next == '[' || next == '(';
         }
 
-        public static IntPtr FindWordWindow(string stem, string fileName) {
-            IntPtr matched = IntPtr.Zero;
+        public static IntPtr[] SnapshotWordWindows() {
+            List<IntPtr> handles = new List<IntPtr>();
             EnumWindows(delegate(IntPtr hwnd, IntPtr lParam) {
                 if (!IsWindowVisible(hwnd)) return true;
+                StringBuilder cls = new StringBuilder(64);
+                GetClassName(hwnd, cls, cls.Capacity);
+                if (string.Equals(cls.ToString(), "OpusApp", StringComparison.OrdinalIgnoreCase)) {
+                    handles.Add(hwnd);
+                }
+                return true;
+            }, IntPtr.Zero);
+            return handles.ToArray();
+        }
+
+        public static IntPtr FindWordWindow(string stem, string fileName) {
+            return FindWordWindow(stem, fileName, true, null);
+        }
+
+        public static IntPtr FindWordWindow(string stem, string fileName, bool allowProtectedView, IntPtr[] excludedHwnds) {
+            HashSet<IntPtr> excluded = new HashSet<IntPtr>();
+            if (excludedHwnds != null) {
+                for (int i = 0; i < excludedHwnds.Length; i++) {
+                    excluded.Add(excludedHwnds[i]);
+                }
+            }
+            IntPtr best = IntPtr.Zero;
+            int bestScore = -1;
+            EnumWindows(delegate(IntPtr hwnd, IntPtr lParam) {
+                if (!IsWindowVisible(hwnd)) return true;
+                if (excluded.Contains(hwnd)) return true;
                 StringBuilder cls = new StringBuilder(64);
                 GetClassName(hwnd, cls, cls.Capacity);
                 if (!string.Equals(cls.ToString(), "OpusApp", StringComparison.OrdinalIgnoreCase)) return true;
                 StringBuilder sb = new StringBuilder(512);
                 GetWindowText(hwnd, sb, sb.Capacity);
                 string title = sb.ToString().Trim();
-                if (MatchesPrefix(title, fileName) || MatchesPrefix(title, stem)) {
-                    matched = hwnd;
-                    return false;
+                if (!MatchesPrefix(title, fileName) && !MatchesPrefix(title, stem)) return true;
+                bool isProtectedView = title.IndexOf("Protected View", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!allowProtectedView && isProtectedView) return true;
+                int score = 0;
+                if (!isProtectedView) score += 2;
+                if (!IsIconic(hwnd)) score += 1;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = hwnd;
+                    if (bestScore == 3) return false;
                 }
                 return true;
             }, IntPtr.Zero);
-            return matched;
+            return best;
         }
 
         public static bool BringToForeground(IntPtr hwnd) {
-            if (hwnd == IntPtr.Zero) return false;
-            AllowSetForegroundWindow(-1);
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
+            try { AllowSetForegroundWindow(-1); } catch {}
+            try { LockSetForegroundWindow(LSFW_UNLOCK); } catch {}
+            MSG msg;
+            PeekMessage(out msg, IntPtr.Zero, 0, 0, 0);
             if (IsIconic(hwnd)) {
                 ShowWindow(hwnd, 9);
             } else {
@@ -306,6 +376,7 @@ namespace LegalPdfWordFocus {
             uint targetTid = GetWindowThreadProcessId(hwnd, out dummyPid);
             bool attachedFg = false;
             bool attachedTarget = false;
+            uint flags = SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW;
             try {
                 if (fgTid != 0 && fgTid != curTid) {
                     attachedFg = AttachThreadInput(curTid, fgTid, true);
@@ -314,7 +385,9 @@ namespace LegalPdfWordFocus {
                     attachedTarget = AttachThreadInput(curTid, targetTid, true);
                 }
                 BringWindowToTop(hwnd);
+                SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, flags);
                 SetForegroundWindow(hwnd);
+                SetActiveWindow(hwnd);
             } finally {
                 if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
                 if (attachedFg) AttachThreadInput(curTid, fgTid, false);
@@ -323,17 +396,13 @@ namespace LegalPdfWordFocus {
                 SwitchToThisWindow(hwnd, true);
             }
             if (GetForegroundWindow() != hwnd) {
-                const uint SWP_NOSIZE = 0x0001;
-                const uint SWP_NOMOVE = 0x0002;
-                const uint SWP_SHOWWINDOW = 0x0040;
-                uint flags = SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW;
                 try {
                     SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, flags);
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd);
                 } finally {
                     SetWindowPos(hwnd, new IntPtr(-2), 0, 0, 0, 0, flags);
                 }
-                BringWindowToTop(hwnd);
-                SetForegroundWindow(hwnd);
             }
             return GetForegroundWindow() == hwnd;
         }
@@ -352,8 +421,10 @@ namespace LegalPdfWordFocus {
 }
 '@""",
             _word_phase_marker("find_existing_window"),
-            "$hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName)",
+            "$targetHasZoneId = [bool](Test-Path -LiteralPath ($target + ':Zone.Identifier') -ErrorAction SilentlyContinue)",
+            "$hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName, $targetHasZoneId, $null)",
             "if ($hwnd -eq [IntPtr]::Zero) {",
+            "    $existingHwnds = [LegalPdfWordFocus.WindowHelper]::SnapshotWordWindows()",
             f"    {_word_phase_marker('launch_word')}",
             "    if (-not [string]::IsNullOrWhiteSpace($winwordExe) -and (Test-Path -LiteralPath $winwordExe)) {",
             "        $dq = [string][char]34",
@@ -365,9 +436,15 @@ namespace LegalPdfWordFocus {
             f"    {_word_phase_marker('wait_for_window')}",
             "    $deadline = [DateTime]::UtcNow.AddSeconds(22.0)",
             "    while ([DateTime]::UtcNow -lt $deadline) {",
-            "        $hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName)",
+            "        $hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName, [bool]$targetHasZoneId, $existingHwnds)",
             "        if ($hwnd -ne [IntPtr]::Zero) { break }",
             "        Start-Sleep -Milliseconds 200",
+            "    }",
+            "    if ($hwnd -eq [IntPtr]::Zero) {",
+            "        $hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName, $true, $existingHwnds)",
+            "    }",
+            "    if ($hwnd -eq [IntPtr]::Zero) {",
+            "        $hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName, [bool]$targetHasZoneId, $null)",
             "    }",
             "}",
             "if ($hwnd -eq [IntPtr]::Zero) {",
@@ -379,10 +456,24 @@ namespace LegalPdfWordFocus {
             "    exit 2",
             "}",
             _word_phase_marker("activate_window"),
-            "$isFg = [LegalPdfWordFocus.WindowHelper]::BringToForeground($hwnd)",
-            "Start-Sleep -Milliseconds 120",
-            "if (-not $isFg) {",
+            "$isFg = $false",
+            "for ($attempt = 0; $attempt -lt 6; $attempt++) {",
+            "    if (-not [LegalPdfWordFocus.WindowHelper]::IsWindow($hwnd)) {",
+            "        $hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName, $true, $null)",
+            "        if ($hwnd -eq [IntPtr]::Zero) { break }",
+            "    }",
+            "    $isFg = [LegalPdfWordFocus.WindowHelper]::BringToForeground($hwnd)",
+            "    if (-not $isFg) {",
+            "        try {",
+            "            $uiaEl = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)",
+            "            if ($null -ne $uiaEl) { $uiaEl.SetFocus() }",
+            "        } catch {}",
+            "        $isFg = ([LegalPdfWordFocus.WindowHelper]::GetForegroundWindow() -eq $hwnd)",
+            "    }",
+            "    if ($isFg) { break }",
+            "    Start-Sleep -Milliseconds 150",
             "    $isFg = ([LegalPdfWordFocus.WindowHelper]::GetForegroundWindow() -eq $hwnd)",
+            "    if ($isFg) { break }",
             "}",
             "if (-not $isFg) {",
             "    [LegalPdfWordFocus.WindowHelper]::FlashTaskbar($hwnd)",
