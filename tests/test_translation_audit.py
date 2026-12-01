@@ -127,6 +127,9 @@ def test_parse_structural_page_rejects_dropped_exact_identifier() -> None:
             expected_ar_tokens=["99/25.0ZZTST", "08-01-2026", "82-A"],
         )
     assert exc_info.value.code == "incomplete_source_identifiers"
+    assert "08-01-2026" in exc_info.value.details.get("reason", "")
+    assert "82-A" in exc_info.value.details.get("reason", "")
+    assert "dates" in exc_info.value.details.get("missing_categories", [])
 
 
 def test_audit_structural_bundles_includes_header_footer_and_missing_legal_articles() -> None:

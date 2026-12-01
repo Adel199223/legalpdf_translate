@@ -469,6 +469,7 @@ def execute_structural_page(
                 expected_ar_tokens=resolved_expected_tokens,
                 visual_ink_row_ratio=visual_ink_row_ratio,
                 expected_peripheral_items=evidence.peripheral_items,
+                source_is_ocr=bool(page_metadata.get("source_route") == "ocr" and image_data_url is not None),
             )
             page_metadata["structural_protocol"] = "gemini_structural_v1"
             page_metadata["structural_archetype"] = stats["archetype"]

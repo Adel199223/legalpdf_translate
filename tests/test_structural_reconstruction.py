@@ -2127,3 +2127,133 @@ def test_sig_stamp_dedup_justified_spacing_italic_footnote_and_vector_sig_cluste
     assert wf_res.output_docx is not None and wf_res.output_docx.exists()
     assert str(captured["prompt"]).count("02-11-2026") == 1
     assert "[DIGITAL SIGNATURE STAMP (top-left)]" not in str(captured["prompt"])
+
+
+def test_incomplete_source_identifiers_details_reason_and_ocr_token_tolerance() -> None:
+    from legalpdf_translate.gemini_structural_schema import (
+        StructuralValidationError,
+        build_structural_retry_prompt,
+        parse_and_validate_structural_page,
+    )
+
+    # 1. Numeric identifier group check populates missing_number_groups + reason and ignores U+2011 hyphens
+    ok_nb_hyphen = json.dumps(
+        {
+            "page_archetype": "citius_notification",
+            "document_starts_here": True,
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {
+                            "text": (
+                                "الرمز [[7800\u2011597]] والتاريخ [[14\u201110\u20112026]] "
+                                "والإرسالية [[82\u201110079220]] والوجهة [[7000\u2011537]]."
+                            )
+                        }
+                    ],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    src_groups = "7800-597 14-10-2026 82-10079220 7000-537"
+    doc_ok, _, _ = parse_and_validate_structural_page(
+        ok_nb_hyphen,
+        lang=TargetLang.AR,
+        source_text=src_groups,
+        expected_ar_tokens=["7800-597", "14-10-2026", "82-10079220", "7000-537"],
+    )
+    assert doc_ok.page_archetype == "citius_notification"
+
+    missing_num_raw = json.dumps(
+        {
+            "page_archetype": "citius_notification",
+            "document_starts_here": True,
+            "regions": [{"kind": "flow_block", "flow_items": [{"text": "نص ناقص يحتوي فقط على [[1234]] بدون الأرقام المطلوبة."}]}],
+        },
+        ensure_ascii=False,
+    )
+    with pytest.raises(StructuralValidationError) as num_exc:
+        parse_and_validate_structural_page(missing_num_raw, lang=TargetLang.AR, source_text=src_groups)
+    assert num_exc.value.code == "incomplete_source_identifiers"
+    assert "7800-597" in num_exc.value.details.get("reason", "")
+    assert "7800-597" in num_exc.value.details.get("missing_number_groups", [])
+    retry_num = build_structural_retry_prompt(
+        original_prompt="ORIG",
+        defect_code=num_exc.value.code,
+        defect_reason=num_exc.value.details["reason"],
+        lang=TargetLang.AR,
+    )
+    assert "7800-597" in retry_num
+
+    # 2. header_stationery.sub_line forces header_stationery.present=True
+    subline_raw = json.dumps(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": True,
+            "header_stationery": {"present": False, "sub_line": "الدائرة الجنائية المحلية"},
+            "regions": [{"kind": "flow_block", "flow_items": [{"text": "نص إشعار قضائي كامل ومفصل."}]}],
+        },
+        ensure_ascii=False,
+    )
+    subline_doc, _, _ = parse_and_validate_structural_page(subline_raw, lang=TargetLang.AR, source_text="Texto.")
+    assert subline_doc.header_stationery.present is True
+
+    # 3. OCR token tolerance: source_is_ocr=True accepts 101/26.5GACUB for 101126.5GACUB and 16h00 for 16hOO;
+    #    source_is_ocr=False rejects it, and genuinely omitted identifiers still fail with detailed reason.
+    ocr_source = (
+        "101126.5GACUB 16hOO 7800-597 14-10-2026 36895140 beja.ministeriopublico@tribunais.org.pt"
+    )
+    ocr_good_raw = json.dumps(
+        {
+            "page_archetype": "citius_notification",
+            "document_starts_here": True,
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {
+                            "text": (
+                                "ملف [[101/26.5GACUB]]، المرجع [[36895140]]، بتاريخ [[14-10-2026]]، "
+                                "الرمز [[7800-597]]، الساعة [[16h00]]، البريد [[beja.ministeriopublico@tribunais.org.pt]]."
+                            )
+                        }
+                    ],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    expected_toks = ["101126.5GACUB", "16hOO", "7800-597", "14-10-2026", "36895140", "beja.ministeriopublico@tribunais.org.pt"]
+    doc_ocr_ok, _, _ = parse_and_validate_structural_page(
+        ocr_good_raw,
+        lang=TargetLang.AR,
+        source_text=ocr_source,
+        expected_ar_tokens=expected_toks,
+        source_is_ocr=True,
+    )
+    assert doc_ocr_ok.page_archetype == "citius_notification"
+
+    with pytest.raises(StructuralValidationError) as non_ocr_exc:
+        parse_and_validate_structural_page(
+            ocr_good_raw,
+            lang=TargetLang.AR,
+            source_text=ocr_source,
+            expected_ar_tokens=expected_toks,
+            source_is_ocr=False,
+        )
+    assert non_ocr_exc.value.code == "ar_token_violation"
+    assert "101126.5GACUB" in non_ocr_exc.value.details.get("reason", "")
+
+    ocr_missing_date_raw = ocr_good_raw.replace("[[14-10-2026]]", "[[01-01-2026]]")
+    with pytest.raises(StructuralValidationError) as missing_date_exc:
+        parse_and_validate_structural_page(
+            ocr_missing_date_raw,
+            lang=TargetLang.AR,
+            source_text=ocr_source,
+            expected_ar_tokens=expected_toks,
+            source_is_ocr=True,
+        )
+    assert missing_date_exc.value.code == "incomplete_source_identifiers"
+    assert "14-10-2026" in missing_date_exc.value.details.get("reason", "")

@@ -518,7 +518,9 @@ def build_structural_retry_prompt(
             "CRITICAL COMPLETENESS RULE: Include ALL body paragraphs, numbered items, table rows, headings, "
             "EVERY section before and after every '*' / '***' / '* * *' divider (including notification orders, "
             "circular/prescription notices, and closing signature blocks), addresses, and all missing legal "
-            "articles/identifiers listed above."
+            "articles/identifiers listed above. Preserve exact date, postal-code, email, case-number, barcode, "
+            "and legal article punctuation/formatting inside [[...]] (for AR) and place them in visible header, "
+            "region, or footer fields."
         )
     elif defect_code.startswith("missing_peripheral_"):
         hints.append(
@@ -921,6 +923,40 @@ def audit_page_peripheral_coverage(
     return omissions
 
 
+_OCR_SLASH_CONFUSION_CHARS = frozenset({"1", "l", "I", "|"})
+_OCR_ZERO_CONFUSION_RE = re.compile(r"(?<=\d)[Oo]+|(?<=\d[hH])[Oo]+|[Oo]+(?=\d)")
+
+
+def _is_ocr_token_satisfied_in_target(token: str, normalized_target: str, *, source_is_ocr: bool) -> bool:
+    """Check whether an expected AR locked token (or exact single-glyph OCR confusion repair) appears in output."""
+    tok_norm = normalize_audit_text(token)
+    if not tok_norm:
+        return True
+    if tok_norm in normalized_target:
+        return True
+    slash_collapsed = re.sub(r"\s*/\s*", "/", tok_norm)
+    if slash_collapsed in normalized_target:
+        return True
+    if not source_is_ocr:
+        return False
+
+    bases = [tok_norm]
+    if any(ch.isdigit() for ch in tok_norm):
+        o_repaired = _OCR_ZERO_CONFUSION_RE.sub(lambda m: "0" * len(m.group(0)), tok_norm)
+        if o_repaired != tok_norm:
+            if o_repaired in normalized_target:
+                return True
+            bases.append(o_repaired)
+
+    for base in bases:
+        for idx in range(1, len(base) - 1):
+            if base[idx] in _OCR_SLASH_CONFUSION_CHARS and base[idx - 1].isdigit() and base[idx + 1].isdigit():
+                repaired = f"{base[:idx]}/{base[idx + 1:]}"
+                if repaired in normalized_target:
+                    return True
+    return False
+
+
 def parse_and_validate_structural_page(
     raw_output: str,
     *,
@@ -929,6 +965,7 @@ def parse_and_validate_structural_page(
     expected_ar_tokens: Sequence[str] = (),
     visual_ink_row_ratio: float | None = None,
     expected_peripheral_items: Sequence[Any] = (),
+    source_is_ocr: bool = False,
 ) -> tuple[PageStructuralDocument, str, dict[str, Any]]:
     """Parse Gemini structural JSON, normalize leaf strings, and validate fidelity & token locks."""
     if not isinstance(raw_output, str) or len(raw_output.encode("utf-8", errors="replace")) > MAX_STRUCTURAL_RESPONSE_BYTES:
@@ -976,7 +1013,11 @@ def parse_and_validate_structural_page(
     doc = _apply_leaf_text_transform(doc, transform_text)
     if doc.footer_stationery.legal_note or doc.footer_stationery.court_contact_lines:
         doc.footer_stationery.present = True
-    if doc.header_stationery.top_left_stamp_lines or doc.header_stationery.center_institution_lines:
+    if (
+        doc.header_stationery.top_left_stamp_lines
+        or doc.header_stationery.center_institution_lines
+        or doc.header_stationery.sub_line
+    ):
         doc.header_stationery.present = True
     flat_text = flatten_structural_text(doc, unwrap_tokens=False)
     unwrapped_flat = flatten_structural_text(doc, unwrap_tokens=True)
@@ -1041,26 +1082,47 @@ def parse_and_validate_structural_page(
             details={"visual_ink_row_ratio": round(float(visual_ink_row_ratio), 3), "body_chars": body_compact_len},
         )
 
+    normalized_target = normalize_audit_text(unwrapped_flat)
     src_ids = Counter(_NUMBER_GROUP_RE.findall(source_text))
     if sum(src_ids.values()) >= 2:
-        out_digits_source = flatten_structural_text(doc, unwrap_tokens=True)
-        matched = sum(1 for key in src_ids if key in out_digits_source)
+        missing_groups = [key for key in src_ids if normalize_audit_text(key) not in normalized_target]
+        matched = len(src_ids) - len(missing_groups)
         if matched * 2 < len(src_ids):
             raise StructuralValidationError(
                 "incomplete_source_identifiers",
                 retry_kind="completeness",
-                details={"source_id_count": len(src_ids), "matched_id_count": matched},
+                details={
+                    "source_id_count": len(src_ids),
+                    "matched_id_count": matched,
+                    "missing_number_groups": missing_groups[:12],
+                    "reason": (
+                        f"Missing numeric identifier groups ({matched}/{len(src_ids)} matched): "
+                        + ", ".join(missing_groups[:10])
+                    ),
+                },
             )
 
     if source_text.strip():
         missing_exact = find_missing_exact_identifiers(source_text, unwrapped_flat)
         if missing_exact:
+            missing_vals: list[str] = []
+            for vals in missing_exact.values():
+                for val in vals:
+                    if val not in missing_vals:
+                        missing_vals.append(val)
+                    if len(missing_vals) >= 12:
+                        break
+                if len(missing_vals) >= 12:
+                    break
+            cats_str = ", ".join(sorted(missing_exact.keys()))
             raise StructuralValidationError(
                 "incomplete_source_identifiers",
                 retry_kind="completeness",
                 details={
                     "missing_categories": sorted(missing_exact.keys()),
                     "missing_total": sum(len(vals) for vals in missing_exact.values()),
+                    "missing_values": missing_vals,
+                    "reason": f"Missing exact source identifiers ({cats_str}): {', '.join(missing_vals[:10])}",
                 },
             )
         missing_articles = find_missing_legal_articles(source_text, unwrapped_flat)
@@ -1068,7 +1130,10 @@ def parse_and_validate_structural_page(
             raise StructuralValidationError(
                 "incomplete_source_identifiers",
                 retry_kind="completeness",
-                details={"missing_legal_articles": missing_articles},
+                details={
+                    "missing_legal_articles": missing_articles,
+                    "reason": f"Missing cited legal article numbers: {', '.join(missing_articles[:12])}",
+                },
             )
 
     seq_gaps = find_numbered_sequence_gaps(unwrapped_flat.splitlines())
@@ -1112,24 +1177,22 @@ def parse_and_validate_structural_page(
                 retry_kind="ar_tokens",
                 details={"reason": res.reason or "", "kind": res.kind or "", **(res.details or {})},
             )
-        # Verify high-signal alphanumeric/numeric identifiers from source remain present in translated output,
-        # without falsely failing when footer page digits move to {page} or multi-word labels split cleanly.
-        unwrapped_compact = " ".join(unwrapped_flat.split())
         missing_high_signal = [
             tok
             for tok in expected_tokens_list
             if len(tok) >= 4
             and (any(ch.isdigit() for ch in tok) or "@" in tok or "/" in tok)
             and " " not in tok
-            and tok not in unwrapped_compact
+            and not _is_ocr_token_satisfied_in_target(tok, normalized_target, source_is_ocr=source_is_ocr)
         ]
         if missing_high_signal:
             raise StructuralValidationError(
                 "ar_token_violation",
                 retry_kind="ar_tokens",
                 details={
-                    "reason": "missing_high_signal_ar_identifiers",
+                    "reason": f"missing_high_signal_ar_identifiers: {', '.join(missing_high_signal[:10])}",
                     "missing_count": len(missing_high_signal),
+                    "missing_tokens": missing_high_signal[:12],
                 },
             )
     else:
