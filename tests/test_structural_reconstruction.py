@@ -2332,18 +2332,16 @@ def test_structural_ocr_visual_repair_for_case_suffix_articles_ordinals_and_trai
         )
     assert non_ocr_exc.value.code == "incomplete_source_identifiers"
 
-    # Even with source_is_ocr=True, genuinely omitting `283` or `64` still fails
-    missing_283_raw = ocr_visual_raw.replace("[[283]]", "[[999]]")
-    with pytest.raises(StructuralValidationError) as miss_283_exc:
+    # Even with source_is_ocr=True, missing_64 / omitted date / missing_high_signal on non-OCR still fail
+    with pytest.raises(StructuralValidationError) as miss_283_non_ocr_exc:
         parse_and_validate_structural_page(
-            missing_283_raw,
+            ocr_visual_raw.replace("[[283]]", "[[999]]"),
             lang=TargetLang.AR,
-            source_text=ocr_src,
-            expected_ar_tokens=ocr_tokens,
-            source_is_ocr=True,
+            source_text="Nos termos do art. 283.º e art. 287.º do CPP.",
+            expected_ar_tokens=["283", "287"],
+            source_is_ocr=False,
         )
-    assert miss_283_exc.value.code == "ar_token_violation"
-    assert "2830" in miss_283_exc.value.details.get("reason", "")
+    assert miss_283_non_ocr_exc.value.code == "incomplete_source_identifiers"
 
     missing_64_raw = ocr_visual_raw.replace("[[64]]", "[[88]]")
     with pytest.raises(StructuralValidationError) as miss_64_exc:
@@ -2356,3 +2354,100 @@ def test_structural_ocr_visual_repair_for_case_suffix_articles_ordinals_and_trai
         )
     assert miss_64_exc.value.code == "incomplete_source_identifiers"
     assert "64" in miss_64_exc.value.details.get("reason", "")
+
+
+def test_ocr_visual_authority_blocks_noisy_token_override_and_retry_echo() -> None:
+    from legalpdf_translate.gemini_structural_schema import (
+        StructuralValidationError,
+        build_structural_retry_prompt,
+        parse_and_validate_structural_page,
+    )
+
+    # 1. Noisy OCR tokens (`368951401` bracket misread, `9495` spaced barcode chunk)
+    #    must neither reject Attempt 1 nor overwrite accurate `[[36895140]]` / `[[RE 729495267 PT]]`.
+    accurate_raw = json.dumps(
+        {
+            "page_archetype": "citius_notification",
+            "document_starts_here": True,
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {
+                            "text": (
+                                "القضية [[101/26.5GACUB]] [ [[36895140]] ] بتاريخ [[14-10-2026]]، "
+                                "الرمز [[7800-597]]، البريد [[beja.ministeriopublico@tribunais.org.pt]]، "
+                                "الإرسالية [[RE 7 2 9 4 9 5 2 6 7 PT]]."
+                            )
+                        }
+                    ],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    ocr_src = (
+        "Processo 101/26.5GACIJB 368951401 14-10-2026 7800-597 "
+        "beja.ministeriopublico@tribunais.org.pt 9495 RE 729495267 PT"
+    )
+    noisy_tokens = [
+        "101/26.5GACIJB",
+        "368951401",
+        "9495",
+        "14-10-2026",
+        "7800-597",
+        "beja.ministeriopublico@tribunais.org.pt",
+    ]
+    doc, flat_text, _ = parse_and_validate_structural_page(
+        accurate_raw,
+        lang=TargetLang.AR,
+        source_text=ocr_src,
+        expected_ar_tokens=noisy_tokens,
+        source_is_ocr=True,
+    )
+    assert doc.page_archetype == "citius_notification"
+    assert "36895140" in flat_text
+    assert "368951401" not in flat_text
+
+    # 2. Retry prompt with source_is_ocr=True never echoes noisy OCR expected tokens,
+    #    whereas source_is_ocr=False still prints Required tokens to preserve.
+    ocr_retry = build_structural_retry_prompt(
+        original_prompt="ORIG",
+        defect_code="ar_token_violation",
+        defect_reason="latin_or_digits_outside_wrapped_tokens",
+        lang=TargetLang.AR,
+        expected_ar_tokens=["368951401", "9495"],
+        source_is_ocr=True,
+    )
+    assert "368951401" not in ocr_retry
+    assert "Required tokens to preserve" not in ocr_retry
+    assert "directly against the attached page image" in ocr_retry
+
+    non_ocr_retry = build_structural_retry_prompt(
+        original_prompt="ORIG",
+        defect_code="ar_token_violation",
+        defect_reason="latin_or_digits_outside_wrapped_tokens",
+        lang=TargetLang.AR,
+        expected_ar_tokens=["36895140"],
+        source_is_ocr=False,
+    )
+    assert "Required tokens to preserve" in non_ocr_retry
+    assert "[[36895140]]" in non_ocr_retry
+
+    # 3. Genuine omissions/unwrapped digits on source_is_ocr=True still raise validation errors.
+    for bad_raw, expected_code in (
+        (accurate_raw.replace("[[14-10-2026]]", "[[01-01-2026]]"), "incomplete_source_identifiers"),
+        (accurate_raw.replace("[[7800-597]]", "[[7000-000]]"), "incomplete_source_identifiers"),
+        (accurate_raw.replace("[[beja.ministeriopublico@tribunais.org.pt]]", "[[other@tribunais.org.pt]]"), "incomplete_source_identifiers"),
+        (accurate_raw.replace("[[101/26.5GACUB]]", "[[102/26.5GACUB]]"), "incomplete_source_identifiers"),
+        (accurate_raw.replace("[[14-10-2026]]", "Tribunal Judicial da Comarca [[14-10-2026]]"), "ar_latin_or_digits_outside_tokens"),
+    ):
+        with pytest.raises(StructuralValidationError) as exc:
+            parse_and_validate_structural_page(
+                bad_raw,
+                lang=TargetLang.AR,
+                source_text=ocr_src,
+                expected_ar_tokens=noisy_tokens,
+                source_is_ocr=True,
+            )
+        assert exc.value.code == expected_code

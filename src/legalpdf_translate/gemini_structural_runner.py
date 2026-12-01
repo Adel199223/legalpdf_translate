@@ -362,6 +362,7 @@ def execute_structural_page(
     effort = attempt1_effort
     api_calls_count = 0
     retry_used = False
+    source_is_ocr = bool(page_metadata.get("source_route") == "ocr" and image_data_url is not None)
 
     def _finalize(api_calls: int) -> None:
         page_metadata["api_calls_count"] = int(api_calls)
@@ -469,7 +470,7 @@ def execute_structural_page(
                 expected_ar_tokens=resolved_expected_tokens,
                 visual_ink_row_ratio=visual_ink_row_ratio,
                 expected_peripheral_items=evidence.peripheral_items,
-                source_is_ocr=bool(page_metadata.get("source_route") == "ocr" and image_data_url is not None),
+                source_is_ocr=source_is_ocr,
             )
             page_metadata["structural_protocol"] = "gemini_structural_v1"
             page_metadata["structural_archetype"] = stats["archetype"]
@@ -535,4 +536,5 @@ def execute_structural_page(
                 defect_reason=defect_detail or exc.code,
                 lang=config.target_lang,
                 expected_ar_tokens=resolved_expected_tokens,
+                source_is_ocr=source_is_ocr,
             )
