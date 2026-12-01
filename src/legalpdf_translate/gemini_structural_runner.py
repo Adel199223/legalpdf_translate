@@ -107,6 +107,14 @@ def save_page_structural_artifacts(
         "height_pt": float(evidence.page_height_pt),
         "suggested_archetype": evidence.suggested_archetype,
         "crest_filename": "",
+        "peripheral_summary": [
+            {
+                "zone": item.zone,
+                "recurring_candidate": bool(item.recurring_candidate),
+                "char_count": len(item.text),
+            }
+            for item in getattr(evidence, "peripheral_items", ()) or ()
+        ],
     }
     structural_evidence_path(pages_dir, page_number).write_text(
         json.dumps(ev_meta, ensure_ascii=False, indent=2),
@@ -265,12 +273,24 @@ def execute_structural_page(
     evidence = extract_source_structural_evidence(config.pdf_path, page_number - 1)
     resolved_expected_tokens: list[str] = list(expected_ar_tokens or [])
     effective_source_text = source_text
+    peripheral_headers: list[str] = []
     if evidence.signature_stamp_lines:
-        stamp_header = "[DIGITAL SIGNATURE STAMP (top-left)]:\n" + "\n".join(evidence.signature_stamp_lines)
-        if effective_source_text.strip():
-            effective_source_text = f"{stamp_header}\n\n{effective_source_text}"
-        else:
-            effective_source_text = stamp_header
+        peripheral_headers.append(
+            "[DIGITAL SIGNATURE STAMP (top-left)]:\n" + "\n".join(evidence.signature_stamp_lines)
+        )
+    if evidence.annotation_text_lines:
+        norm_src = " ".join(effective_source_text.split()).casefold()
+        extra_annots = [a for a in evidence.annotation_text_lines if a.casefold() not in norm_src]
+        if extra_annots:
+            peripheral_headers.append("[ANNOTATION / TEXT BOX]:\n" + "\n".join(extra_annots))
+    if evidence.margin_note_lines:
+        norm_src = " ".join(effective_source_text.split()).casefold()
+        extra_margins = [m for m in evidence.margin_note_lines if m.casefold() not in norm_src]
+        if extra_margins:
+            peripheral_headers.append("[MARGINAL NOTE]:\n" + "\n".join(extra_margins))
+    if peripheral_headers:
+        prefix = "\n\n".join(peripheral_headers)
+        effective_source_text = f"{prefix}\n\n{effective_source_text}" if effective_source_text.strip() else prefix
     if config.target_lang == TargetLang.AR and effective_source_text.strip() and expected_ar_tokens is None:
         effective_source_text = pretokenize_arabic_source(effective_source_text)
         resolved_expected_tokens = [
@@ -429,6 +449,7 @@ def execute_structural_page(
                 source_text=effective_source_text,
                 expected_ar_tokens=resolved_expected_tokens,
                 visual_ink_row_ratio=visual_ink_row_ratio,
+                expected_peripheral_items=evidence.peripheral_items,
             )
             page_metadata["structural_protocol"] = "gemini_structural_v1"
             page_metadata["structural_archetype"] = stats["archetype"]

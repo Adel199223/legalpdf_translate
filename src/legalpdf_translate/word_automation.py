@@ -21,6 +21,9 @@ from docx import Document
 _WORD_PHASE_PREFIX = "LEGALPDF_WORD_PHASE:"
 _WORD_HELPER_PID_PREFIX = "LEGALPDF_WORD_HELPER_PID:"
 _WORD_HELPER_OWNER_PREFIX = "LEGALPDF_WORD_HELPER_OWNER:"
+_WORD_WINDOW_FOUND_PREFIX = "LEGALPDF_WORD_WINDOW_FOUND:"
+_WORD_FOREGROUND_PREFIX = "LEGALPDF_WORD_FOREGROUND:"
+_WORD_ACTIVATION_STATE_PREFIX = "LEGALPDF_WORD_ACTIVATION_STATE:"
 _WORD_HELPER_OWNER = "app_owned"
 # Preflight includes startup identity checks and confirmed owned cleanup.
 WORD_PDF_STARTUP_TIMEOUT_SECONDS = 45.0
@@ -57,6 +60,9 @@ class WordAutomationResult:
     cleanup_attempted: bool = False
     cleanup_succeeded: bool = False
     cleanup_details: str = ""
+    window_found: bool = False
+    foreground_verified: bool = False
+    activation_state: str = ""
 
 
 def _is_windows_host() -> bool:
@@ -133,6 +139,9 @@ def _strip_word_helper_markers(value: str) -> str:
             line.startswith(_WORD_PHASE_PREFIX)
             or line.startswith(_WORD_HELPER_PID_PREFIX)
             or line.startswith(_WORD_HELPER_OWNER_PREFIX)
+            or line.startswith(_WORD_WINDOW_FOUND_PREFIX)
+            or line.startswith(_WORD_FOREGROUND_PREFIX)
+            or line.startswith(_WORD_ACTIVATION_STATE_PREFIX)
         ):
             continue
         lines.append(raw_line)
@@ -163,17 +172,218 @@ def _extract_word_helper_pid(*texts: str) -> int:
     return 0
 
 
+def _extract_word_marker(prefix: str, *texts: str) -> str:
+    found = ""
+    for text in texts:
+        for raw_line in str(text or "").splitlines():
+            line = raw_line.strip()
+            if line.startswith(prefix):
+                found = line[len(prefix) :].strip()
+    return found
+
+
+def _build_word_open_powershell_script(docx_path: Path) -> str:
+    resolved = str(docx_path.expanduser().resolve())
+    quoted_target = _quote_powershell_single(resolved)
+    winword = _resolve_winword_path() or ""
+    quoted_winword = _quote_powershell_single(winword)
+    stem = _quote_powershell_single(docx_path.stem)
+    name = _quote_powershell_single(docx_path.name)
+    return "\n".join(
+        [
+            "$ErrorActionPreference = 'Stop'",
+            *_word_helper_header(),
+            f"$target = [System.IO.Path]::GetFullPath('{quoted_target}')",
+            f"$targetStem = '{stem}'",
+            f"$targetName = '{name}'",
+            f"$winwordExe = '{quoted_winword}'",
+            r"""Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace LegalPdfWordFocus {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FLASHWINFO {
+        public uint cbSize;
+        public IntPtr hwnd;
+        public uint dwFlags;
+        public uint uCount;
+        public uint dwTimeout;
+    }
+
+    public static class WindowHelper {
+        public delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        public static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
+
+        private static bool MatchesPrefix(string title, string prefix) {
+            if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(prefix)) return false;
+            if (!title.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+            if (title.Length == prefix.Length) return true;
+            char next = title[prefix.Length];
+            return char.IsWhiteSpace(next) || next == '.' || next == '-' || next == '\u2022' || next == '[';
+        }
+
+        public static IntPtr FindWordWindow(string stem, string fileName) {
+            IntPtr matched = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr hwnd, IntPtr lParam) {
+                if (!IsWindowVisible(hwnd)) return true;
+                StringBuilder cls = new StringBuilder(64);
+                GetClassName(hwnd, cls, cls.Capacity);
+                if (!string.Equals(cls.ToString(), "OpusApp", StringComparison.OrdinalIgnoreCase)) return true;
+                StringBuilder sb = new StringBuilder(512);
+                GetWindowText(hwnd, sb, sb.Capacity);
+                string title = sb.ToString().Trim();
+                if (MatchesPrefix(title, fileName) || MatchesPrefix(title, stem)) {
+                    matched = hwnd;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return matched;
+        }
+
+        public static bool BringToForeground(IntPtr hwnd) {
+            if (hwnd == IntPtr.Zero) return false;
+            AllowSetForegroundWindow(-1);
+            if (IsIconic(hwnd)) {
+                ShowWindow(hwnd, 9);
+            } else {
+                ShowWindow(hwnd, 5);
+            }
+            IntPtr fg = GetForegroundWindow();
+            uint curTid = GetCurrentThreadId();
+            uint dummyPid;
+            uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out dummyPid) : 0;
+            uint targetTid = GetWindowThreadProcessId(hwnd, out dummyPid);
+            bool attachedFg = false;
+            bool attachedTarget = false;
+            try {
+                if (fgTid != 0 && fgTid != curTid) {
+                    attachedFg = AttachThreadInput(curTid, fgTid, true);
+                }
+                if (targetTid != 0 && targetTid != curTid && targetTid != fgTid) {
+                    attachedTarget = AttachThreadInput(curTid, targetTid, true);
+                }
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            } finally {
+                if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
+                if (attachedFg) AttachThreadInput(curTid, fgTid, false);
+            }
+            return GetForegroundWindow() == hwnd;
+        }
+
+        public static void FlashTaskbar(IntPtr hwnd) {
+            if (hwnd == IntPtr.Zero) return;
+            FLASHWINFO info = new FLASHWINFO();
+            info.cbSize = (uint)Marshal.SizeOf(typeof(FLASHWINFO));
+            info.hwnd = hwnd;
+            info.dwFlags = 0x00000003 | 0x0000000C;
+            info.uCount = 3;
+            info.dwTimeout = 0;
+            FlashWindowEx(ref info);
+        }
+    }
+}
+'@""",
+            _word_phase_marker("find_existing_window"),
+            "$hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName)",
+            "if ($hwnd -eq [IntPtr]::Zero) {",
+            f"    {_word_phase_marker('launch_word')}",
+            "    if (-not [string]::IsNullOrWhiteSpace($winwordExe) -and (Test-Path -LiteralPath $winwordExe)) {",
+            "        $quotedArg = ([char]34) + $target.Replace(([char]34), ('\\' + [char]34)) + ([char]34)",
+            "        Start-Process -FilePath $winwordExe -ArgumentList @('/w', $quotedArg) | Out-Null",
+            "    } else {",
+            "        Start-Process -FilePath $target | Out-Null",
+            "    }",
+            f"    {_word_phase_marker('wait_for_window')}",
+            "    $deadline = [DateTime]::UtcNow.AddSeconds(8.0)",
+            "    while ([DateTime]::UtcNow -lt $deadline) {",
+            "        $hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName)",
+            "        if ($hwnd -ne [IntPtr]::Zero) { break }",
+            "        Start-Sleep -Milliseconds 200",
+            "    }",
+            "}",
+            "if ($hwnd -eq [IntPtr]::Zero) {",
+            f"    Write-Output '{_WORD_WINDOW_FOUND_PREFIX}false'",
+            f"    Write-Output '{_WORD_FOREGROUND_PREFIX}false'",
+            f"    Write-Output '{_WORD_ACTIVATION_STATE_PREFIX}not_visible'",
+            f"    {_word_phase_marker('window_not_visible')}",
+            "    Write-Error \"Microsoft Word did not display a visible window for $targetName.\"",
+            "    exit 2",
+            "}",
+            _word_phase_marker("activate_window"),
+            "$isFg = [LegalPdfWordFocus.WindowHelper]::BringToForeground($hwnd)",
+            "Start-Sleep -Milliseconds 120",
+            "if (-not $isFg) {",
+            "    $isFg = ([LegalPdfWordFocus.WindowHelper]::GetForegroundWindow() -eq $hwnd)",
+            "}",
+            "if (-not $isFg) {",
+            "    [LegalPdfWordFocus.WindowHelper]::FlashTaskbar($hwnd)",
+            "}",
+            f"Write-Output '{_WORD_WINDOW_FOUND_PREFIX}true'",
+            f"Write-Output ('{_WORD_FOREGROUND_PREFIX}' + $(if ($isFg) {{ 'true' }} else {{ 'false' }}))",
+            f"Write-Output ('{_WORD_ACTIVATION_STATE_PREFIX}' + $(if ($isFg) {{ 'foreground' }} else {{ 'opened_background' }}))",
+            _word_phase_marker("complete"),
+            "Write-Output 'OK'",
+        ]
+    )
+
+
 def _build_word_powershell_script(docx_path: Path, *, align_right_and_save: bool) -> str:
+    if not align_right_and_save:
+        return _build_word_open_powershell_script(docx_path)
     resolved = str(docx_path.expanduser().resolve())
     quoted = _quote_powershell_single(resolved)
-    action_block = ""
-    if align_right_and_save:
-        action_block = "\n".join(
-            [
-                "$doc.Range().ParagraphFormat.Alignment = 2",
-                "$doc.Save()",
-            ]
-        )
+    action_block = "\n".join(
+        [
+            "$doc.Range().ParagraphFormat.Alignment = 2",
+            "$doc.Save()",
+        ]
+    )
     return "\n".join(
         [
             "$ErrorActionPreference = 'Stop'",
@@ -212,10 +422,27 @@ def _build_word_powershell_script(docx_path: Path, *, align_right_and_save: bool
     )
 
 
-def _build_powershell_command(docx_path: Path, *, align_right_and_save: bool) -> tuple[str, ...] | None:
+def _build_powershell_command(
+    docx_path: Path,
+    *,
+    align_right_and_save: bool,
+    script_path: Path | None = None,
+) -> tuple[str, ...] | None:
     powershell = _resolve_powershell_path()
     if powershell is None:
         return None
+    if script_path is not None:
+        return (
+            powershell,
+            "-Sta",
+            "-NonInteractive",
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script_path),
+        )
     script = _build_word_powershell_script(docx_path, align_right_and_save=align_right_and_save)
     return (
         powershell,
@@ -553,6 +780,9 @@ def _run_command(
     stderr = _strip_word_helper_markers(stderr_raw)
     helper_pid = _extract_word_helper_pid(stdout_raw, stderr_raw) or int(getattr(process, "pid", 0) or 0)
     failure_phase = _extract_last_word_phase(stdout_raw, stderr_raw)
+    window_found = _extract_word_marker(_WORD_WINDOW_FOUND_PREFIX, stdout_raw, stderr_raw).lower() == "true"
+    foreground_verified = _extract_word_marker(_WORD_FOREGROUND_PREFIX, stdout_raw, stderr_raw).lower() == "true"
+    activation_state = _extract_word_marker(_WORD_ACTIVATION_STATE_PREFIX, stdout_raw, stderr_raw).lower()
     if process.returncode != 0:
         raw_message = stderr or stdout or "Word automation failed."
         if action in {"export_pdf", "pdf_preflight"}:
@@ -566,6 +796,7 @@ def _run_command(
                 failure_phase=failure_phase,
                 helper_pid=helper_pid,
             )
+        failure_code = "window_not_visible" if activation_state == "not_visible" or failure_phase == "window_not_visible" else ""
         return WordAutomationResult(
             ok=False,
             action=action,
@@ -573,20 +804,32 @@ def _run_command(
             stdout=stdout,
             stderr=stderr,
             command=command,
+            failure_code=failure_code,
             elapsed_ms=elapsed_ms,
             failure_phase=failure_phase,
             helper_pid=helper_pid,
+            window_found=window_found,
+            foreground_verified=foreground_verified,
+            activation_state=activation_state,
         )
+    resolved_message = (
+        "Word document opened in the background; switch to Microsoft Word on the taskbar."
+        if action == "open" and activation_state == "opened_background"
+        else success_message
+    )
     return WordAutomationResult(
         ok=True,
         action=action,
-        message=success_message,
+        message=resolved_message,
         stdout=stdout,
         stderr=stderr,
         command=command,
         elapsed_ms=elapsed_ms,
         failure_phase=failure_phase,
         helper_pid=helper_pid,
+        window_found=window_found,
+        foreground_verified=foreground_verified,
+        activation_state=activation_state,
     )
 
 
@@ -605,19 +848,34 @@ def _run_word_action(docx_path: Path, *, align_right_and_save: bool) -> WordAuto
             action=action,
             message=f"DOCX not found: {resolved}",
         )
-    command = _build_powershell_command(resolved, align_right_and_save=align_right_and_save)
-    if command is None:
-        return WordAutomationResult(
-            ok=False,
-            action=action,
-            message="PowerShell is unavailable for Word automation.",
+    temp_dir: Path | None = None
+    script_file: Path | None = None
+    try:
+        if not align_right_and_save:
+            script = _build_word_powershell_script(resolved, align_right_and_save=False)
+            temp_dir = Path(mkdtemp(prefix="legalpdf_word_open_"))
+            script_file = temp_dir / "open_word.ps1"
+            script_file.write_text(script, encoding="utf-8-sig")
+        command = _build_powershell_command(
+            resolved,
+            align_right_and_save=align_right_and_save,
+            script_path=script_file,
         )
-    success_message = "Word document opened." if not align_right_and_save else "Word document aligned right and saved."
-    return _run_command(
-        action=action,
-        command=command,
-        success_message=success_message,
-    )
+        if command is None:
+            return WordAutomationResult(
+                ok=False,
+                action=action,
+                message="PowerShell is unavailable for Word automation.",
+            )
+        success_message = "Word document opened." if not align_right_and_save else "Word document aligned right and saved."
+        return _run_command(
+            action=action,
+            command=command,
+            success_message=success_message,
+        )
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def open_docx_in_word(docx_path: Path) -> WordAutomationResult:

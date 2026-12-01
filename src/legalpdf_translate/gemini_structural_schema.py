@@ -17,6 +17,7 @@ from .translation_audit import (
     find_missing_exact_identifiers,
     find_missing_legal_articles,
     find_numbered_sequence_gaps,
+    normalize_audit_text,
 )
 from .translation_fidelity import FIDELITY_GUIDANCE
 from .types import TargetLang
@@ -402,11 +403,11 @@ def build_structural_system_instructions(lang: TargetLang | str) -> str:
         "For the assigned source page (provided as an image and/or extracted text + geometry hints), produce ONE faithful, complete translation "
         "captured inside the exact JSON schema so the resulting Word document closely mirrors the original document's visual architecture.\n\n"
         "ARCHITECTURAL MAPPING RULES:\n"
-        "1. Translate EVERY readable element visible on the source page once (headers, stamps, metadata bars, left sidebars, main text, boxes, tables, footers, signatures, barcodes), from the very first top line of the page through the final signature block below any '*' or '* * *' divider. Never drop, summarize, or invent text. If source_text begins with '[DIGITAL SIGNATURE STAMP (top-left)]:', translate its signer/date text into header_stationery.top_left_stamp_lines (never omit it and do NOT repeat that label). NEVER transfer or request embedding of source logos, coats of arms, crests, or graphic emblems — always set center_crest_present=false and translate only readable agency/institution text lines.\n"
+        "1. Translate EVERY readable element visible on the source page once (headers, stamps, metadata bars, left sidebars, marginal notes, main text, boxes, tables, footnotes, footers, bottom reply instructions, signatures, barcodes), from the very first top line of the page through the final signature block below any '*' or '* * *' divider and every bottom footer line. Never drop, summarize, or invent text. Always extract non-counter bottom instructions/disclaimers (e.g. reply-reference notices) into footer_stationery.legal_note and repeating address/phone/email lines into footer_stationery.court_contact_lines. If source_text begins with '[DIGITAL SIGNATURE STAMP (top-left)]:', translate its signer/date text into header_stationery.top_left_stamp_lines (never omit it and do NOT repeat that label). If source_text contains '[ANNOTATION / TEXT BOX]:' or '[MARGINAL NOTE]:', translate its complete text into the matching callout/footnote/annotation region or footer_stationery.legal_note (never omit it and do NOT copy the bracketed tag). NEVER transfer or request embedding of source logos, coats of arms, crests, or graphic emblems — always set center_crest_present=false and translate only readable agency/institution text lines.\n"
         "2. Recognize Portuguese legal archetypes and choose matching Word layout structures:\n"
-        "   - 'citius_notification': Two-column notification/letter headers & Legal Aid sidebars -> put 2-column bands in regions of kind='two_col_panel' (left_items + right_items, accurate left_width_pct, border_style='left_shaded_panel' if shaded panel, vertical_divider=true if separated). Full-width horizontal divider bars go as horizontal_rule or border='top_bottom'. Put page-bottom court notes and page counter in footer_stationery with page_counter_template='Page {page}' (or translated equivalent using literal {page}/{total}, NEVER wrap {page} or counter digits in [[...]]).\n"
-        "   - 'despacho': Repeating top text stationery (agency title, top-left electronic signature stamp; always center_crest_present=false with no logo/crest images) goes in header_stationery (NOT repeated inside flow body!). Repeating bottom address/page counter goes in footer_stationery with page_counter_template='Page {page} of {total}' (or translated equivalent with {page}/{total}). The full-width 1x3 (or 1x2) case/proceeding/reference band directly under header goes in kind='metadata_rule_band' with border_style='top_bottom_only' or 'top_bottom_inside_v'. Main narrative prose uses item_type='paragraph', align='justify', indent_style='first_line', first_line_indent_cm=1.25. Numbered/bulleted items use list_number/list_bullet with indent_style='hanging'. Section dividers like '* * *' use item_type='divider_stars'. Use font_preference='times_12' for EN/FR.\n"
-        "   - 'form_record': Structured police/agency records -> bordered tables use kind='table' with border_style='full_grid' (or 'none' when source rows are borderless), accurate col_widths_pct, row cells with bold labels + values. Section headers with underlines/rules use heading_1/heading_2 with border='bottom'. Top agency text masthead belongs in header_stationery ONLY on page 1 of the form (always center_crest_present=false; never transfer logos or emblems), and continuation running top headers (e.g. 'NPP/NUIPC... | Polícia...') must go in header_stationery (NOT inside regions!). Put page footer notes and counter using literal {page}/{total} in footer_stationery.\n"
+        "   - 'citius_notification': Two-column notification/letter headers & Legal Aid sidebars -> put 2-column bands in regions of kind='two_col_panel' (left_items + right_items, accurate left_width_pct, border_style='left_shaded_panel' if shaded panel, vertical_divider=true if separated). Full-width horizontal divider bars go as horizontal_rule or border='top_bottom'. Put page-bottom court notes/instructions in footer_stationery.legal_note and page counter in footer_stationery.page_counter_template='Page {page}' (or translated equivalent using literal {page}/{total}, NEVER wrap {page} or counter digits in [[...]]).\n"
+        "   - 'despacho': Repeating top text stationery (agency title, top-left electronic signature stamp; always center_crest_present=false with no logo/crest images) goes in header_stationery (NOT repeated inside flow body!). Repeating bottom address goes in footer_stationery.court_contact_lines, any page-bottom legal notice/instruction goes in footer_stationery.legal_note, and page counter goes in footer_stationery.page_counter_template='Page {page} of {total}' (or translated equivalent with {page}/{total}). The full-width 1x3 (or 1x2) case/proceeding/reference band directly under header goes in kind='metadata_rule_band' with border_style='top_bottom_only' or 'top_bottom_inside_v'. Main narrative prose uses item_type='paragraph', align='justify', indent_style='first_line', first_line_indent_cm=1.25. Numbered/bulleted items use list_number/list_bullet with indent_style='hanging'. Section dividers like '* * *' use item_type='divider_stars'. Use font_preference='times_12' for EN/FR.\n"
+        "   - 'form_record': Structured police/agency records -> bordered tables use kind='table' with border_style='full_grid' (or 'none' when source rows are borderless), accurate col_widths_pct, row cells with bold labels + values. Section headers with underlines/rules use heading_1/heading_2 with border='bottom'. Top agency text masthead belongs in header_stationery ONLY on page 1 of the form (always center_crest_present=false; never transfer logos or emblems), and continuation running top headers (e.g. 'NPP/NUIPC... | Polícia...') must go in header_stationery (NOT inside regions!). Put page footer notes in footer_stationery.legal_note and counter using literal {page}/{total} in footer_stationery.page_counter_template.\n"
         "3. Multi-document PDFs & page seams: set document_starts_here=true ONLY on page 1 OR when a brand-new legal document begins on this page (e.g. a Dispatch starts after a 2-page Citius Notification). Set continuation_from_previous=true when continuing running prose/form from the previous page; ALWAYS include every opening split-sentence continuation line at the top of the page AND never stop early at a '*' / '* * *' divider (translate all following paragraphs and closing signature blocks), while omitting duplicate body metadata_rule_band headers or duplicate top running page headers from regions. If 'adjacent_page_seam_context' is provided in source_geometry_hints, use it ONLY as read-only grammar/gender/terminology/numbering context for split sentences across page boundaries — NEVER copy or duplicate adjacent-page lines into this page.\n"
         "4. KEEP JSON COMPACT: omit optional defaulted fields and empty arrays! Put uniform paragraph text in `text` (plus `bold`/`italic`/`underline` when uniform), use `runs` ONLY when bold/italic/underline changes mid-paragraph, and NEVER return empty `regions: []` on a page that has visible body paragraphs, tables, or signatures alongside `footer_stationery`.\n\n"
         + lang_rules
@@ -496,6 +497,14 @@ def build_structural_retry_prompt(
             "EVERY section before and after every '*' / '***' / '* * *' divider (including notification orders, "
             "circular/prescription notices, and closing signature blocks), addresses, and all missing legal "
             "articles/identifiers listed above."
+        )
+    elif defect_code.startswith("missing_peripheral_"):
+        hints.append(
+            "CRITICAL PERIPHERAL COMPLETENESS RULE: Do NOT omit source headers, bottom-of-page administrative instructions "
+            "(such as reply-reference notes -> footer_stationery.legal_note), court contact lines "
+            "(-> footer_stationery.court_contact_lines), footnotes, marginal notes, annotations/text boxes, or "
+            "top-left digital signature stamps (-> header_stationery.top_left_stamp_lines). Set footer_stationery.present=true "
+            "and translate EVERY non-counter peripheral line reported in the defect reason."
         )
     return "\n".join(hints)
 
@@ -685,6 +694,211 @@ def flatten_structural_body_text(doc: PageStructuralDocument, *, unwrap_tokens: 
     return "\n".join(lines)
 
 
+def _extract_significant_literals(text: str) -> list[str]:
+    norm = normalize_audit_text(text)
+    if not norm:
+        return []
+    tokens: list[str] = []
+    for pat in (
+        r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b",
+        r"\b\d{1,6}/\d{2}\.\d[A-Za-z0-9]{2,}\b",
+        r"\b(?:\d{2}-\d{2}-\d{4}|\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4})\b",
+        r"\b\d{4}-\d{3}\b",
+        r"\b\d{4,}\b",
+    ):
+        for m in re.findall(pat, norm):
+            if m not in tokens:
+                tokens.append(m)
+    return tokens
+
+
+def audit_page_peripheral_coverage(
+    doc: PageStructuralDocument,
+    peripheral_items: Sequence[Any],
+    *,
+    inherited_header: HeaderStationerySpec | None = None,
+    inherited_footer: FooterStationerySpec | None = None,
+    allow_inherited_recurring: bool = False,
+) -> list[dict[str, Any]]:
+    """Verify every expected non-counter peripheral source item is represented in the structural document."""
+    if not peripheral_items:
+        return []
+
+    by_zone: dict[str, list[tuple[str, bool]]] = {}
+    for raw in peripheral_items:
+        if isinstance(raw, Mapping):
+            zone = str(raw.get("zone") or "").strip()
+            text = str(raw.get("text") or "").strip()
+            recurring = bool(raw.get("recurring_candidate", False))
+        else:
+            zone = str(getattr(raw, "zone", "") or "").strip()
+            text = str(getattr(raw, "text", "") or "").strip()
+            recurring = bool(getattr(raw, "recurring_candidate", False))
+        if zone and text:
+            by_zone.setdefault(zone, []).append((text, recurring))
+
+    if not by_zone:
+        return []
+
+    target_full = normalize_audit_text(flatten_structural_text(doc, unwrap_tokens=True))
+    target_lower = target_full.lower()
+    if inherited_header and getattr(inherited_header, "present", False):
+        inh_hdr_text = normalize_audit_text(
+            " ".join(
+                list(getattr(inherited_header, "top_left_stamp_lines", []) or [])
+                + list(getattr(inherited_header, "center_institution_lines", []) or [])
+                + ([getattr(inherited_header, "sub_line", "")] if getattr(inherited_header, "sub_line", "") else [])
+            )
+        )
+    else:
+        inh_hdr_text = ""
+    if inherited_footer and getattr(inherited_footer, "present", False):
+        inh_ftr_text = normalize_audit_text(
+            " ".join(
+                list(getattr(inherited_footer, "court_contact_lines", []) or [])
+                + ([getattr(inherited_footer, "legal_note", "")] if getattr(inherited_footer, "legal_note", "") else [])
+            )
+        )
+    else:
+        inh_ftr_text = ""
+
+    non_lead_paras: list[StyledParagraph] = []
+    trailing_note_paras: list[StyledParagraph] = []
+    callout_present = False
+    for r_idx, region in enumerate(doc.regions):
+        paras: list[StyledParagraph] = []
+        if region.kind == "flow_block":
+            paras = list(region.flow_items)
+        elif region.kind == "two_col_panel":
+            paras = list(region.left_items) + list(region.right_items)
+        elif region.kind == "metadata_rule_band":
+            paras = [p for c in region.metadata_cells for p in c.paragraphs]
+        elif region.kind == "table":
+            paras = [p for r in region.table_rows for c in r.cells for p in c.paragraphs]
+        for p in paras:
+            if not (r_idx == 0 and region.kind == "two_col_panel"):
+                non_lead_paras.append(p)
+                if p.border != "none" or p.shading != "none" or p.size_role in {"footnote", "small"}:
+                    callout_present = True
+            if r_idx == len(doc.regions) - 1:
+                trailing_note_paras.append(p)
+
+    legal_note_text = normalize_audit_text(doc.footer_stationery.legal_note)
+    legal_note_chars = len("".join(legal_note_text.split()))
+    contact_lines = [normalize_audit_text(ln) for ln in (doc.footer_stationery.court_contact_lines or []) if normalize_audit_text(ln)]
+    stamp_lines = [normalize_audit_text(ln) for ln in (doc.header_stationery.top_left_stamp_lines or []) if normalize_audit_text(ln)]
+    omissions: list[dict[str, Any]] = []
+
+    def _literals_missing(zone_entries: list[tuple[str, bool]], haystack: str, haystack_lower: str) -> list[str]:
+        missing: list[str] = []
+        for src_text, _ in zone_entries:
+            for lit in _extract_significant_literals(src_text):
+                if "@" in lit:
+                    if lit.lower() not in haystack_lower and lit not in missing:
+                        missing.append(lit)
+                elif lit not in haystack and lit not in missing:
+                    missing.append(lit)
+        return missing
+
+    if "footer_note" in by_zone:
+        has_footer_note = doc.footer_stationery.present and legal_note_chars >= 8
+        has_trailing_footnote_para = any(
+            p.size_role == "footnote" and len("".join(normalize_audit_text(p.plain_text()).split())) >= 8
+            for p in trailing_note_paras[-2:]
+        )
+        missing_lits = _literals_missing(by_zone["footer_note"], target_full, target_lower)
+        if (not has_footer_note and not has_trailing_footnote_para) or missing_lits:
+            omissions.append(
+                {
+                    "zone": "footer_note",
+                    "expected_count": len(by_zone["footer_note"]),
+                    "missing_literals": missing_lits,
+                    "reason": "Meaningful bottom footer instruction/note was omitted from footer_stationery.legal_note",
+                }
+            )
+
+    if "footer_contact" in by_zone:
+        all_rec = all(rec for _, rec in by_zone["footer_contact"])
+        inh_contacts = [normalize_audit_text(ln) for ln in (getattr(inherited_footer, "court_contact_lines", []) or []) if normalize_audit_text(ln)]
+        effective_contacts = contact_lines or (inh_contacts if (allow_inherited_recurring and all_rec and inh_ftr_text) else [])
+        haystack = f"{target_full} {inh_ftr_text}".strip() if (allow_inherited_recurring and all_rec) else target_full
+        missing_lits = _literals_missing(by_zone["footer_contact"], haystack, haystack.lower())
+        if not effective_contacts or missing_lits:
+            omissions.append(
+                {
+                    "zone": "footer_contact",
+                    "expected_count": len(by_zone["footer_contact"]),
+                    "missing_literals": missing_lits,
+                    "reason": "Footer contact/address metadata was omitted",
+                }
+            )
+
+    if "signature_stamp" in by_zone:
+        missing_lits = _literals_missing(by_zone["signature_stamp"], target_full, target_lower)
+        has_stamp = bool(stamp_lines) or (not missing_lits and any(
+            len(tok) >= 4 and tok.lower() in target_lower
+            for src_text, _ in by_zone["signature_stamp"]
+            for tok in re.findall(r"[A-Za-zÀ-ÿ]{4,}", src_text)
+        ))
+        if not has_stamp or missing_lits:
+            omissions.append(
+                {
+                    "zone": "signature_stamp",
+                    "expected_count": len(by_zone["signature_stamp"]),
+                    "missing_literals": missing_lits,
+                    "reason": "Digital signature appearance stamp text was omitted",
+                }
+            )
+
+    if "footnote" in by_zone:
+        has_footnote = (doc.footer_stationery.present and legal_note_chars >= 6) or any(
+            p.size_role == "footnote" and len("".join(normalize_audit_text(p.plain_text()).split())) >= 6
+            for p in non_lead_paras
+        )
+        missing_lits = _literals_missing(by_zone["footnote"], target_full, target_lower)
+        if not has_footnote or missing_lits:
+            omissions.append(
+                {
+                    "zone": "footnote",
+                    "expected_count": len(by_zone["footnote"]),
+                    "missing_literals": missing_lits,
+                    "reason": "Source footnote was omitted",
+                }
+            )
+
+    for special_zone in ("annotation", "margin"):
+        if special_zone in by_zone:
+            missing_lits = _literals_missing(by_zone[special_zone], target_full, target_lower)
+            has_container = callout_present or (doc.footer_stationery.present and legal_note_chars >= 6) or bool(stamp_lines)
+            if missing_lits or not has_container:
+                omissions.append(
+                    {
+                        "zone": special_zone,
+                        "expected_count": len(by_zone[special_zone]),
+                        "missing_literals": missing_lits,
+                        "reason": f"Source {special_zone} content was omitted",
+                    }
+                )
+
+    if "header" in by_zone:
+        all_rec = all(rec for _, rec in by_zone["header"])
+        has_header_content = bool(doc.header_stationery.center_institution_lines) or bool(doc.regions)
+        can_inherit = allow_inherited_recurring and doc.continuation_from_previous and all_rec and bool(inh_hdr_text)
+        haystack = f"{target_full} {inh_hdr_text}".strip() if can_inherit else target_full
+        missing_lits = _literals_missing(by_zone["header"], haystack, haystack.lower())
+        if (not has_header_content and not can_inherit) or missing_lits:
+            omissions.append(
+                {
+                    "zone": "header",
+                    "expected_count": len(by_zone["header"]),
+                    "missing_literals": missing_lits,
+                    "reason": "Meaningful top header text/identifiers were omitted",
+                }
+            )
+
+    return omissions
+
+
 def parse_and_validate_structural_page(
     raw_output: str,
     *,
@@ -692,6 +906,7 @@ def parse_and_validate_structural_page(
     source_text: str = "",
     expected_ar_tokens: Sequence[str] = (),
     visual_ink_row_ratio: float | None = None,
+    expected_peripheral_items: Sequence[Any] = (),
 ) -> tuple[PageStructuralDocument, str, dict[str, Any]]:
     """Parse Gemini structural JSON, normalize leaf strings, and validate fidelity & token locks."""
     if not isinstance(raw_output, str) or len(raw_output.encode("utf-8", errors="replace")) > MAX_STRUCTURAL_RESPONSE_BYTES:
@@ -737,6 +952,10 @@ def parse_and_validate_structural_page(
         return f"{lead_ws}{norm_text}{trail_ws}"
 
     doc = _apply_leaf_text_transform(doc, transform_text)
+    if doc.footer_stationery.legal_note or doc.footer_stationery.court_contact_lines:
+        doc.footer_stationery.present = True
+    if doc.header_stationery.top_left_stamp_lines or doc.header_stationery.center_institution_lines:
+        doc.header_stationery.present = True
     flat_text = flatten_structural_text(doc, unwrap_tokens=False)
     unwrapped_flat = flatten_structural_text(doc, unwrap_tokens=True)
 
@@ -837,6 +1056,21 @@ def parse_and_validate_structural_page(
             retry_kind="completeness",
             details={"sequence_gaps": seq_gaps},
         )
+
+    if expected_peripheral_items:
+        peripheral_omissions = audit_page_peripheral_coverage(doc, expected_peripheral_items)
+        if peripheral_omissions:
+            first = peripheral_omissions[0]
+            first_zone = str(first.get("zone") or "footer_note")
+            raise StructuralValidationError(
+                f"missing_peripheral_{first_zone}",
+                retry_kind="completeness",
+                details={
+                    "zone": first_zone,
+                    "omissions": peripheral_omissions,
+                    "reason": "; ".join(str(item.get("reason") or "") for item in peripheral_omissions),
+                },
+            )
 
     if lang in (TargetLang.EN, TargetLang.FR):
         res = validate_enfr(flat_text, lang=lang)

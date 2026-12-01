@@ -1735,3 +1735,151 @@ def test_continuous_despacho_section_caches_estimated_word_pages_not_source_page
     assert "SECTIONPAGES" in footer2
     assert ">1<" in footer2
     assert ">4<" not in footer2
+
+
+def test_peripheral_extraction_validation_retry_and_section_dedup(tmp_path: Path) -> None:
+    from zipfile import ZipFile
+    from legalpdf_translate.gemini_structural_schema import (
+        FooterStationerySpec,
+        HeaderStationerySpec,
+        PageRegionSpec,
+        PageStructuralDocument,
+        StructuralValidationError,
+        StyledParagraph,
+        build_structural_retry_prompt,
+        parse_and_validate_structural_page,
+    )
+    from legalpdf_translate.source_structural_evidence import (
+        PeripheralSourceItem,
+        extract_source_structural_evidence,
+    )
+    from legalpdf_translate.structural_docx_assembler import StructuralPageBundle, assemble_structural_docx
+
+    # 1. Synthetic multi-zone PDF: top header, margin note, lower body text, bottom footer note, FreeText annotation
+    pdf_path = tmp_path / "peripheral_sample.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=595, height=842)
+        page.insert_text((72, 42), "Tribunal Judicial da Comarca Exemplo", fontsize=10)
+        page.insert_text((72, 220), "Corpo principal da decisão judicial sobre o processo em curso.", fontsize=11)
+        # Body text near bottom at same 11pt size must NOT be misclassified as footer_note
+        page.insert_text((72, 755), "Última linha normal do corpo do texto sem ser rodapé.", fontsize=11)
+        # Small-font footnote below short rule
+        page.draw_line((72, 772), (200, 772))
+        page.insert_text((72, 784), "1 Nota de rodapé explicativa importante.", fontsize=8)
+        # Rotated vertical margin note
+        page.insert_text((28, 500), "Cota lateral processo 154/26.6GACUB", fontsize=8, rotate=90)
+        # True bottom non-counter instruction + pure counter
+        page.insert_text((72, 810), "Indicar na resposta a referência deste documento e o n.º de processo", fontsize=8.5)
+        page.insert_text((500, 822), "Pág. 1", fontsize=8.5)
+        # FreeText annotation / text box
+        annot = page.add_freetext_annot(fitz.Rect(340, 120, 520, 165), "Caixa de texto: Urgente 2026-12-01")
+        annot.update()
+        pdf.save(pdf_path)
+
+    ev = extract_source_structural_evidence(pdf_path, 0)
+    zones = {item.zone: item.text for item in ev.peripheral_items}
+    assert "footer_note" in zones
+    assert "Indicar na resposta" in zones["footer_note"]
+    assert "footnote" in zones
+    assert "margin" in zones
+    assert "annotation" in zones
+    assert "Última linha normal" not in " ".join(it.text for it in ev.peripheral_items)
+    hints = ev.prompt_hints()
+    assert hints["footer_meaningful_note_count"] >= 1
+    assert hints["footnote_count"] >= 1
+    assert hints["annotation_text_count"] >= 1
+    assert "Indicar na resposta" not in json.dumps(hints)
+
+    # 2. Validation rejects omitted footer_note and builds repair retry prompt
+    raw_omitted = json.dumps(
+        {
+            "page_archetype": "citius_notification",
+            "document_starts_here": True,
+            "footer_stationery": {"present": True, "page_counter_template": "الصفحة {page}", "legal_note": ""},
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [{"text": "النص الأساسي للإشعار.", "size_role": "body"}],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    footer_only_items = (
+        PeripheralSourceItem(
+            zone="footer_note",
+            text="Indicar na resposta a referência deste documento e o n.º de processo",
+            bbox_norm=(0.12, 0.95, 0.75, 0.97),
+            recurring_candidate=False,
+        ),
+    )
+    with pytest.raises(StructuralValidationError) as exc_info:
+        parse_and_validate_structural_page(
+            raw_omitted,
+            lang=TargetLang.AR,
+            source_text="Corpo principal.\nIndicar na resposta a referência deste documento e o n.º de processo\nPág. 1",
+            expected_peripheral_items=footer_only_items,
+        )
+    assert exc_info.value.code == "missing_peripheral_footer_note"
+    retry_prompt = build_structural_retry_prompt(
+        original_prompt="PROMPT",
+        defect_code=exc_info.value.code,
+        defect_reason="Missing footer instruction",
+        lang=TargetLang.AR,
+    )
+    assert "CRITICAL PERIPHERAL COMPLETENESS RULE" in retry_prompt
+
+    # 3. Section assembler distinguishes Page 1-only legal_note from continuation pages without duplicating it
+    b1 = StructuralPageBundle(
+        1,
+        PageStructuralDocument(
+            page_archetype="despacho",
+            document_starts_here=True,
+            continuation_from_previous=False,
+            header_stationery=HeaderStationerySpec(
+                present=True,
+                center_institution_lines=["النيابة العامة"],
+                top_left_stamp_lines=["توقيع رئيسي"],
+            ),
+            footer_stationery=FooterStationerySpec(
+                present=True,
+                court_contact_lines=["[[Cuba]] | الهاتف: [[284090100]]"],
+                legal_note="ملاحظة خاصة بالصفحة الأولى فقط.",
+                page_counter_template="{page} / {total}",
+            ),
+            regions=[PageRegionSpec(kind="flow_block", flow_items=[StyledParagraph(text="فقرة أولى.")])],
+        ),
+    )
+    b2 = StructuralPageBundle(
+        2,
+        PageStructuralDocument(
+            page_archetype="despacho",
+            document_starts_here=False,
+            continuation_from_previous=True,
+            header_stationery=HeaderStationerySpec(
+                present=True,
+                center_institution_lines=["النيابة العامة"],
+                top_left_stamp_lines=["توقيع صفحة ختامية"],
+            ),
+            footer_stationery=FooterStationerySpec(
+                present=True,
+                court_contact_lines=["[[Cuba]] | الهاتف: [[284090100]]"],
+                legal_note="ملاحظة خاصة بالصفحة الأخيرة.",
+                page_counter_template="{page} / {total}",
+            ),
+            regions=[PageRegionSpec(kind="flow_block", flow_items=[StyledParagraph(text="فقرة ثانية.")])],
+        ),
+    )
+    sec_docx = tmp_path / "dedup_footer_note.docx"
+    assemble_structural_docx([b1, b2], sec_docx, lang=TargetLang.AR, page_breaks=True)
+    with ZipFile(sec_docx) as zf:
+        first_ftr = zf.read("word/firstFooter1.xml").decode("utf-8", errors="ignore") if "word/firstFooter1.xml" in zf.namelist() else ""
+        # python-docx names first-page footer either footer1.xml/footer2.xml
+        all_ftr_xml = "\n".join(zf.read(n).decode("utf-8", errors="ignore") for n in zf.namelist() if "footer" in n)
+        doc_xml = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+    assert "ملاحظة خاصة بالصفحة الأولى فقط" in all_ftr_xml
+    assert all_ftr_xml.count("ملاحظة خاصة بالصفحة الأولى فقط") == 1
+    assert "284090100" in all_ftr_xml
+    assert "ملاحظة خاصة بالصفحة الأخيرة" in doc_xml
+    assert "توقيع صفحة ختامية" in doc_xml
+    _ = first_ftr

@@ -118,6 +118,11 @@ def test_build_open_powershell_command_uses_exact_resolved_path(tmp_path: Path, 
         "_resolve_powershell_path",
         lambda: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
     )
+    monkeypatch.setattr(
+        word_automation,
+        "_resolve_winword_path",
+        lambda: r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+    )
 
     command = word_automation._build_powershell_command(docx_path, align_right_and_save=False)
 
@@ -125,8 +130,68 @@ def test_build_open_powershell_command_uses_exact_resolved_path(tmp_path: Path, 
     assert "-Sta" in command
     script = command[-1]
     assert str(docx_path.resolve()).replace("'", "''") in script
-    assert "Documents.Open($target)" in script
+    assert "Start-Process -FilePath $winwordExe -ArgumentList @('/w'" in script
+    assert "FindWordWindow" in script
+    assert "SetForegroundWindow" in script
+    assert "New-Object -ComObject Word.Application" not in script
     assert "ParagraphFormat.Alignment = 2" not in script
+
+
+def test_open_docx_in_word_tracks_foreground_background_and_not_visible_states(tmp_path: Path, monkeypatch) -> None:
+    docx_path = tmp_path / "arabic.docx"
+    docx_path.write_bytes(b"docx")
+
+    monkeypatch.setattr(word_automation, "_is_windows_host", lambda: True)
+    monkeypatch.setattr(
+        word_automation,
+        "_resolve_powershell_path",
+        lambda: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    )
+
+    monkeypatch.setattr(
+        word_automation.subprocess,
+        "Popen",
+        lambda *args, **kwargs: _FakePopen(
+            returncode=0,
+            stdout=(
+                "LEGALPDF_WORD_HELPER_OWNER:app_owned\n"
+                "LEGALPDF_WORD_HELPER_PID:4242\n"
+                "LEGALPDF_WORD_WINDOW_FOUND:true\n"
+                "LEGALPDF_WORD_FOREGROUND:false\n"
+                "LEGALPDF_WORD_ACTIVATION_STATE:opened_background\n"
+                "LEGALPDF_WORD_PHASE:complete\n"
+                "OK\n"
+            ),
+            stderr="",
+        ),
+    )
+    bg_result = word_automation.open_docx_in_word(docx_path)
+    assert bg_result.ok is True
+    assert bg_result.window_found is True
+    assert bg_result.foreground_verified is False
+    assert bg_result.activation_state == "opened_background"
+    assert "background" in bg_result.message.lower()
+
+    monkeypatch.setattr(
+        word_automation.subprocess,
+        "Popen",
+        lambda *args, **kwargs: _FakePopen(
+            returncode=2,
+            stdout=(
+                "LEGALPDF_WORD_WINDOW_FOUND:false\n"
+                "LEGALPDF_WORD_FOREGROUND:false\n"
+                "LEGALPDF_WORD_ACTIVATION_STATE:not_visible\n"
+                "LEGALPDF_WORD_PHASE:window_not_visible\n"
+            ),
+            stderr="Microsoft Word did not display a visible window for arabic.docx.",
+        ),
+    )
+    hidden_result = word_automation.open_docx_in_word(docx_path)
+    assert hidden_result.ok is False
+    assert hidden_result.failure_code == "window_not_visible"
+    assert hidden_result.window_found is False
+    assert hidden_result.foreground_verified is False
+    assert hidden_result.activation_state == "not_visible"
 
 
 def test_build_align_save_powershell_command_sets_alignment_and_save(tmp_path: Path, monkeypatch) -> None:

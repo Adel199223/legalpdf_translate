@@ -14,6 +14,9 @@ export function blankArabicReviewState() {
     poll_interval_ms: 500,
     quiet_period_ms: 1500,
     auto_open_pending: false,
+    window_found: false,
+    foreground_verified: false,
+    activation_state: "",
   };
 }
 
@@ -32,6 +35,9 @@ export function normalizeArabicReviewState(value) {
     save_detected: Boolean(value.save_detected),
     fallback_used: Boolean(value.fallback_used),
     auto_open_pending: Boolean(value.auto_open_pending),
+    window_found: Boolean(value.window_found),
+    foreground_verified: Boolean(value.foreground_verified),
+    activation_state: String(value.activation_state || "").trim(),
     poll_interval_ms: Number.isFinite(Number(value.poll_interval_ms)) ? Math.max(100, Number(value.poll_interval_ms)) : 500,
     quiet_period_ms: Number.isFinite(Number(value.quiet_period_ms)) ? Math.max(100, Number(value.quiet_period_ms)) : 1500,
     job_id: String(value.job_id || "").trim(),
@@ -218,12 +224,16 @@ export function deriveTranslationCompletionPresentation(options = {}) {
           : "Open the translated DOCX in Word, make any alignment or formatting fixes, save it, then return here.",
       chipLabel: review.required && review.resolved
         ? "Done"
-        : review.status === "waiting_for_save"
-          ? "Waiting"
-          : "Required",
+        : review.status === "attention" && review.activation_state === "not_visible"
+          ? "Check Word"
+          : review.activation_state === "opened_background"
+            ? "Word in background"
+            : review.status === "waiting_for_save"
+              ? "Waiting"
+              : "Required",
       chipTone: review.required && review.resolved
         ? "ok"
-        : review.status === "attention" || review.status === "missing"
+        : review.status === "attention" || review.status === "missing" || review.activation_state === "opened_background"
           ? "warn"
           : "info",
       docxLabel: "Translated DOCX",

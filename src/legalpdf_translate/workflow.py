@@ -4049,8 +4049,54 @@ class TranslationWorkflow:
         decisions_opt_in = bool(
             config.gemini_decisions_advisory_enabled and self._translation_provider == "gemini"
         )
+        structural_peripheral_omissions: list[dict[str, Any]] = []
+        quality_page_rows: list[tuple[int, Mapping[str, Any]]] = list(page_rows)
+        if self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL:
+            try:
+                from .gemini_structural_runner import load_structural_bundles, structural_pages_available
+                from .source_structural_evidence import extract_source_structural_evidence
+                from .translation_audit import audit_structural_bundles
+
+                structural_page_nums = [
+                    pnum for pnum, _ in page_rows
+                ]
+                if structural_pages_available(paths.pages_dir, structural_page_nums):
+                    bundles = load_structural_bundles(
+                        run_dir=paths.run_dir,
+                        pages_dir=paths.pages_dir,
+                        page_numbers=structural_page_nums,
+                    )
+                    src_periph_map = {}
+                    if str(config.pdf_path).lower().endswith(".pdf") and config.pdf_path.exists():
+                        for pnum in structural_page_nums:
+                            src_periph_map[pnum] = extract_source_structural_evidence(config.pdf_path, pnum - 1).peripheral_items
+                    bundle_audit = audit_structural_bundles(
+                        bundles,
+                        source_peripheral_by_page=src_periph_map,
+                    )
+                    structural_peripheral_omissions = list(bundle_audit.get("peripheral_omissions") or [])
+                    if structural_peripheral_omissions:
+                        omissions_by_page: dict[int, list[str]] = {}
+                        for entry in structural_peripheral_omissions:
+                            ep = int(entry.get("page_number") or 0)
+                            ez = str(entry.get("zone") or "")
+                            if ep > 0 and ez:
+                                omissions_by_page.setdefault(ep, []).append(ez)
+                        enriched_rows: list[tuple[int, Mapping[str, Any]]] = []
+                        for pnum, page_map in page_rows:
+                            zones = omissions_by_page.get(pnum)
+                            if zones:
+                                updated_map = dict(page_map)
+                                updated_map["peripheral_omission_count"] = len(zones)
+                                updated_map["peripheral_omitted_zones"] = zones
+                                enriched_rows.append((pnum, updated_map))
+                            else:
+                                enriched_rows.append((pnum, page_map))
+                        quality_page_rows = enriched_rows
+            except Exception:  # noqa: BLE001
+                structural_peripheral_omissions = []
         quality_risk_payload = build_quality_risk_summary(
-            page_rows,
+            quality_page_rows,
             target_lang=config.target_lang.value,
             decisions_advisory_enabled=decisions_opt_in,
             decisions_accountant=self._dispatch_accounting,
@@ -4226,6 +4272,8 @@ class TranslationWorkflow:
             "quality_risk_score": quality_risk_payload.get("quality_risk_score", 0.0),
             "review_queue_count": quality_risk_payload.get("review_queue_count", 0),
             "review_queue": quality_risk_payload.get("review_queue", []),
+            "peripheral_omission_count": len(structural_peripheral_omissions),
+            "peripheral_omissions": structural_peripheral_omissions,
             **(
                 {"decisions_advisory": quality_risk_payload["decisions_advisory"]}
                 if "decisions_advisory" in quality_risk_payload

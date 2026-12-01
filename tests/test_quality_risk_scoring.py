@@ -227,3 +227,26 @@ def test_quality_risk_integrity_suspect_pages_enter_review_queue() -> None:
     queue_entry = summary["review_queue"][0]
     assert queue_entry["recommended_action"] == "manual_review"
     assert "extraction_integrity_suspect" in queue_entry["reasons"]
+
+
+def test_quality_risk_omitted_peripheral_content_triggers_manual_review() -> None:
+    summary = build_quality_risk_summary(
+        [
+            (
+                1,
+                {
+                    "status": "done",
+                    "source_route": "direct_text",
+                    "image_used": True,
+                    "peripheral_omission_count": 1,
+                },
+            )
+        ],
+        target_lang="AR",
+    )
+
+    assert summary["review_queue_count"] == 1
+    assert summary["quality_risk_score"] >= 0.45
+    queue_entry = summary["review_queue"][0]
+    assert queue_entry["recommended_action"] == "manual_review"
+    assert "peripheral_content_omitted" in queue_entry["reasons"]

@@ -168,3 +168,51 @@ def test_audit_structural_bundles_includes_header_footer_and_missing_legal_artic
     assert report["missing_identifier_count"] == 0
     assert report["missing_legal_articles"] == ["312"]
     assert report["missing_legal_article_count"] == 1
+
+
+def test_audit_structural_bundles_detects_omitted_peripheral_footer_note_and_allows_clean_page() -> None:
+    from legalpdf_translate.gemini_structural_schema import PageStructuralDocument
+    from legalpdf_translate.source_structural_evidence import PeripheralSourceItem
+    from legalpdf_translate.structural_docx_assembler import StructuralPageBundle
+    from legalpdf_translate.translation_audit import audit_structural_bundles
+
+    omitted_doc = PageStructuralDocument.model_validate(
+        {
+            "page_archetype": "citius_notification",
+            "document_starts_here": True,
+            "footer_stationery": {
+                "present": True,
+                "page_counter_template": "الصفحة {page}",
+                "legal_note": "",
+            },
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [{"text": "نص الإشعار الرئيسي."}],
+                }
+            ],
+        }
+    )
+    periph = {
+        1: (
+            PeripheralSourceItem(
+                zone="footer_note",
+                text="Indicar na resposta a referência deste documento e o n.º de processo",
+                bbox_norm=(0.1, 0.96, 0.52, 0.97),
+                recurring_candidate=False,
+            ),
+        )
+    }
+    bad_report = audit_structural_bundles([StructuralPageBundle(1, omitted_doc)], source_peripheral_by_page=periph)
+    assert bad_report["peripheral_omission_count"] == 1
+    assert bad_report["peripheral_omissions"][0]["zone"] == "footer_note"
+
+    fixed_doc = omitted_doc.model_copy(
+        update={
+            "footer_stationery": omitted_doc.footer_stationery.model_copy(
+                update={"legal_note": "يرجى ذكر مرجع هذه الوثيقة ورقم القضية في الرد."}
+            )
+        }
+    )
+    good_report = audit_structural_bundles([StructuralPageBundle(1, fixed_doc)], source_peripheral_by_page=periph)
+    assert good_report["peripheral_omission_count"] == 0

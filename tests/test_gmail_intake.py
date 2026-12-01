@@ -2607,3 +2607,176 @@ def test_gmail_batch_prepare_disambiguates_repeated_attachment_filenames(tmp_pat
     assert starts == [2, 4]
     assert saved[0] != saved[1]
     assert all(path.is_file() for path in saved)
+
+
+def test_gmail_extension_picker_strips_hover_action_labels_and_preserves_multi_attachments() -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required for content.js DOM tests.")
+    content_js_path = Path(__file__).resolve().parents[1] / "extensions" / "gmail_intake" / "content.js"
+    script = f"""
+import fs from "node:fs";
+import vm from "node:vm";
+
+class HTMLElement {{}}
+function makeEl(tag) {{
+  const listeners = new Map();
+  const children = [];
+  const attrs = {{}};
+  const el = Object.assign(new HTMLElement(), {{
+    tagName: tag.toUpperCase(),
+    id: "",
+    type: "",
+    textContent: "",
+    style: {{ cssText: "" }},
+    children,
+    parentNode: null,
+    setAttribute(k, v) {{ attrs[k] = String(v); }},
+    getAttribute(k) {{ return attrs[k] || ""; }},
+    appendChild(child) {{ child.parentNode = el; children.push(child); return child; }},
+    append(...items) {{ for (const item of items) el.appendChild(item); }},
+    remove() {{
+      if (el.parentNode) {{
+        el.parentNode.children = el.parentNode.children.filter((c) => c !== el);
+        el.parentNode = null;
+      }}
+    }},
+    addEventListener(type, fn) {{
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    }},
+    dispatch(type, evt = {{}}) {{
+      for (const fn of listeners.get(type) || []) fn(evt);
+    }},
+    querySelector() {{ return null; }},
+    querySelectorAll() {{ return []; }},
+  }});
+  return el;
+}}
+
+const rootEl = makeEl("html");
+let listener = null;
+
+function makeNoisyAttachmentCandidate(msgId, legacyId, sender, cards) {{
+  return Object.assign(new HTMLElement(), {{
+    textContent: "Body",
+    innerText: "Body",
+    offsetParent: {{}},
+    getBoundingClientRect() {{ return {{ width: 400, height: 120 }}; }},
+    closest(sel) {{
+      return sel === "[data-legacy-thread-id]" ? {{ getAttribute: () => "thread-777" }} : null;
+    }},
+    getAttribute(attr) {{
+      if (attr === "data-message-id") return msgId;
+      if (attr === "data-legacy-message-id") return legacyId;
+      return "";
+    }},
+    querySelector(sel) {{
+      if (sel.includes("gD")) return {{ getAttribute: () => sender, textContent: sender }};
+      if (sel.includes("g3")) return {{ getAttribute: () => "Sep 26, 2026", textContent: "Sep 26" }};
+      if (sel === "div.a3s") return {{ textContent: "Please translate attached filings." }};
+      return null;
+    }},
+    querySelectorAll(sel) {{
+      if (sel === "[download_url]") {{
+        return cards.map((card) => ({{
+          textContent: card.noisyText,
+          getAttribute: (a) => (a === "download_url" ? card.downloadUrl || "" : ""),
+          querySelector: (q) => (q === ".aV3" && card.innerLabel ? {{ textContent: card.innerLabel }} : null),
+        }}));
+      }}
+      return [];
+    }},
+  }});
+}}
+
+const candidates = [
+  makeNoisyAttachmentCandidate("#m1", "msg-111", "cuba.judicial@tribunais.org.pt", [
+    {{
+      downloadUrl: "application/pdf:traduzir.pdf:https://mail.google.com/mail/u/0?att=1",
+      noisyText: "Preview attachment traduzir.pdf traduzir.pdf Edit with Google DocsDownloadAdd to Drive",
+      innerLabel: "traduzir.pdf",
+    }},
+    {{
+      downloadUrl: "application/pdf:anexo%20final%202.pdf:https://mail.google.com/mail/u/0?att=2",
+      noisyText: "Preview attachment anexo final 2.pdf DownloadAdd to Drive",
+      innerLabel: "anexo final 2.pdf",
+    }},
+    {{
+      downloadUrl: "",
+      noisyText: "Add to Drive",
+      innerLabel: "",
+    }},
+  ]),
+  makeNoisyAttachmentCandidate("#m2", "msg-222", "other@example.pt", [
+    {{
+      downloadUrl: "",
+      noisyText: "Download attachment Despacho%20Final.pdf (210 KB) Edit with Google Docs",
+      innerLabel: "",
+    }},
+  ]),
+];
+
+const document = {{
+  documentElement: rootEl,
+  title: "Urgent filing - Gmail",
+  createElement: makeEl,
+  getElementById(id) {{ return rootEl.children.find((c) => c.id === id) || null; }},
+  querySelector(sel) {{
+    if (sel === "h2.hP") return {{ textContent: "Urgent filing" }};
+    if (sel === "[data-thread-perm-id]") return {{ getAttribute: () => "#thread-f:777" }};
+    return null;
+  }},
+  querySelectorAll(sel) {{
+    return sel === "[data-message-id][data-legacy-message-id]" ? candidates : [];
+  }},
+  addEventListener() {{}},
+  removeEventListener() {{}},
+}};
+
+const context = {{
+  HTMLElement,
+  window: {{
+    location: {{ href: "https://mail.google.com/mail/u/0/#inbox/FMfcgzMultiClean" }},
+    getComputedStyle: () => ({{ display: "block", visibility: "visible" }}),
+    addEventListener() {{}},
+    dispatchEvent() {{}},
+  }},
+  document,
+  CustomEvent: class CustomEvent {{ constructor(type, init) {{ this.type = type; this.detail = init?.detail; }} }},
+  setTimeout,
+  clearTimeout,
+  chrome: {{
+    runtime: {{
+      onMessage: {{ addListener(fn) {{ listener = fn; }} }},
+      sendMessage() {{}},
+    }},
+  }},
+}};
+
+vm.runInNewContext(fs.readFileSync({json.dumps(str(content_js_path))}, "utf8"), context);
+const pickPromise = new Promise((resolve) => listener({{ type: "gmail-intake-extract" }}, null, resolve));
+const picker = rootEl.children.find((c) => c.id === "legalpdf-gmail-message-picker");
+const buttons = picker.children[0].children[1].children;
+const labels = buttons.map((btn) => btn.children.map((ch) => ch.textContent));
+buttons[0].dispatch("click");
+const picked = await pickPromise;
+console.log(JSON.stringify({{ labels, picked }}));
+"""
+    completed = subprocess.run(
+        [node, "--input-type=module", "-"],
+        input=script,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout)
+    first_att_line = [line for line in payload["labels"][0] if line.startswith("Attachments")][0]
+    second_att_line = [line for line in payload["labels"][1] if line.startswith("Attachments")][0]
+    assert first_att_line == "Attachments (2): traduzir.pdf, anexo final 2.pdf"
+    assert "Preview attachment" not in first_att_line
+    assert "Edit with Google Docs" not in first_att_line
+    assert "Add to Drive" not in first_att_line
+    assert second_att_line == "Attachments (1): Despacho%20Final.pdf"
+    assert payload["picked"]["ok"] is True
+    assert payload["picked"]["context"]["message_id"] == "msg-111"
