@@ -2257,3 +2257,102 @@ def test_incomplete_source_identifiers_details_reason_and_ocr_token_tolerance() 
         )
     assert missing_date_exc.value.code == "incomplete_source_identifiers"
     assert "14-10-2026" in missing_date_exc.value.details.get("reason", "")
+
+
+def test_structural_ocr_visual_repair_for_case_suffix_articles_ordinals_and_trailing_periods() -> None:
+    from legalpdf_translate.gemini_structural_schema import StructuralValidationError, parse_and_validate_structural_page
+
+    # 1. Trailing punctuation in locked tokens (`34/2004.`, `2026.`) matches unwrapped `34/2004`, `2026` even when source_is_ocr=False
+    direct_raw = json.dumps(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": True,
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {"text": "عملاً بأحكام القانون رقم [[34/2004]] الصادر في سنة [[2026]] في هذا الملف القضائي."}
+                    ],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    doc_direct, _, _ = parse_and_validate_structural_page(
+        direct_raw,
+        lang=TargetLang.AR,
+        source_text="Nos termos da Lei 34/2004. do ano 2026.",
+        expected_ar_tokens=["34/2004.", "2026."],
+        source_is_ocr=False,
+    )
+    assert doc_direct.page_archetype == "despacho"
+
+    # 2. OCR artifacts (`101/26.5GACIJB`, `art.0 2830`, `art.0 2870`, `64.0`) pass when Gemini emits visual readings (`101/26.5GACUB`, `283`, `287`, `64`)
+    ocr_src = (
+        "Processo 101/26.5GACIJB nos termos do art.0 2830 e art.0 2870 do CPP e art. 64.0 n.0 3."
+    )
+    ocr_visual_raw = json.dumps(
+        {
+            "page_archetype": "citius_notification",
+            "document_starts_here": True,
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {
+                            "text": (
+                                "القضية [[101/26.5GACUB]] بمقتضى المادة [[283]] والمادة [[287]] "
+                                "والمادة [[64]] الفقرة [[3]] من قانون الإجراءات الجنائية في هذا الإشعار القضائي."
+                            )
+                        }
+                    ],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    ocr_tokens = ["101/26.5GACIJB", "art.0", "2830", "2870", "64.0", "n.0"]
+    doc_ocr, _, _ = parse_and_validate_structural_page(
+        ocr_visual_raw,
+        lang=TargetLang.AR,
+        source_text=ocr_src,
+        expected_ar_tokens=ocr_tokens,
+        source_is_ocr=True,
+    )
+    assert doc_ocr.page_archetype == "citius_notification"
+
+    # Non-OCR mode strictly rejects the visual repair
+    with pytest.raises(StructuralValidationError) as non_ocr_exc:
+        parse_and_validate_structural_page(
+            ocr_visual_raw,
+            lang=TargetLang.AR,
+            source_text=ocr_src,
+            expected_ar_tokens=ocr_tokens,
+            source_is_ocr=False,
+        )
+    assert non_ocr_exc.value.code == "incomplete_source_identifiers"
+
+    # Even with source_is_ocr=True, genuinely omitting `283` or `64` still fails
+    missing_283_raw = ocr_visual_raw.replace("[[283]]", "[[999]]")
+    with pytest.raises(StructuralValidationError) as miss_283_exc:
+        parse_and_validate_structural_page(
+            missing_283_raw,
+            lang=TargetLang.AR,
+            source_text=ocr_src,
+            expected_ar_tokens=ocr_tokens,
+            source_is_ocr=True,
+        )
+    assert miss_283_exc.value.code == "ar_token_violation"
+    assert "2830" in miss_283_exc.value.details.get("reason", "")
+
+    missing_64_raw = ocr_visual_raw.replace("[[64]]", "[[88]]")
+    with pytest.raises(StructuralValidationError) as miss_64_exc:
+        parse_and_validate_structural_page(
+            missing_64_raw,
+            lang=TargetLang.AR,
+            source_text=ocr_src,
+            expected_ar_tokens=ocr_tokens,
+            source_is_ocr=True,
+        )
+    assert miss_64_exc.value.code == "incomplete_source_identifiers"
+    assert "64" in miss_64_exc.value.details.get("reason", "")

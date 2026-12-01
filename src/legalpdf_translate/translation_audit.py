@@ -17,6 +17,7 @@ _EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", re.IGNORECASE)
 _CITIUS_PLACEHOLDER_RE = re.compile(r"![A-Za-zÀ-ÿ0-9_]+!")
 _MONETARY_AMOUNT_RE = re.compile(r"\b\d+(?:[.\s]\d{3})*(?:,\d{1,2})?\s?(?:€|EUR)\b")
 _HYPHEN_ARTICLE_RE = re.compile(r"\b(\d{1,4})(?:\s*\.\s*[ºª°]|\s*[ºª°])?-\s*([A-Za-z])\b")
+_CASE_NUMBER_PARTS_RE = re.compile(r"^(\d{1,6}/\d{2}\.\d)([A-Za-z0-9]{2,})$")
 _LEGAL_ARTICLE_SPAN_RE = re.compile(
     r"\bart(?:igos?|s?)\.?\s*[º°]?\s*\d{1,4}(?:\s*\.?\s*[º°])?"
     r"(?:\s*(?:,|e)\s*(?!n\.?\s*[º°])\d{1,4}(?:\s*\.?\s*[º°])?)*",
@@ -60,7 +61,31 @@ def extract_exact_identifiers(text: str) -> dict[str, Counter[str]]:
     return {key: Counter(vals) for key, vals in raw_categories.items() if vals}
 
 
-def find_missing_exact_identifiers(source_text: str, target_text: str) -> dict[str, list[str]]:
+def ocr_case_number_key(token: str) -> tuple[str, str] | None:
+    """Fold only OCR visual confusions in a case-number court suffix while keeping the numeric prefix exact."""
+    clean = normalize_audit_text(token)
+    m = _CASE_NUMBER_PARTS_RE.fullmatch(clean)
+    if not m:
+        return None
+    prefix, suffix = m.groups()
+    folded = suffix.upper()
+    folded = folded.replace("1", "I").replace("L", "I").replace("|", "I").replace("0", "O")
+    folded = folded.replace("IJ", "U").replace("RN", "M").replace("VV", "W").replace("CL", "D")
+    return prefix, folded
+
+
+def ocr_citius_placeholder_key(token: str) -> str:
+    """Fold l/1/| to i inside !Placeholder! strings for OCR-backed visual-authority comparison."""
+    clean = normalize_audit_text(token).casefold()
+    return clean.replace("l", "i").replace("1", "i").replace("|", "i")
+
+
+def find_missing_exact_identifiers(
+    source_text: str,
+    target_text: str,
+    *,
+    source_is_ocr: bool = False,
+) -> dict[str, list[str]]:
     """Return exact identifier occurrences present in source_text but missing from target_text."""
     src_cats = extract_exact_identifiers(source_text)
     if not src_cats:
@@ -73,18 +98,44 @@ def find_missing_exact_identifiers(source_text: str, target_text: str) -> dict[s
     for cat, src_counts in src_cats.items():
         tgt_counts = tgt_cats.get(cat, Counter())
         cat_missing: list[str] = []
-        for token, expected_count in src_counts.items():
-            actual_count = tgt_counts.get(token, 0)
-            if actual_count >= expected_count:
-                continue
-            # Also accept direct substring presence at least once when punctuation slightly alters regex boundaries
-            if actual_count == 0:
-                haystack = tgt_lower if cat == "emails" else tgt_norm
-                needle = token.lower() if cat == "emails" else token
-                if needle in haystack:
+        key_fn = (
+            ocr_case_number_key
+            if source_is_ocr and cat == "case_numbers"
+            else (ocr_citius_placeholder_key if source_is_ocr and cat == "citius_placeholders" else None)
+        )
+        if key_fn is not None:
+            tgt_folded: Counter[Any] = Counter()
+            for tgt_tok, tgt_cnt in tgt_counts.items():
+                k = key_fn(tgt_tok)
+                if k is not None:
+                    tgt_folded[k] += tgt_cnt
+            for token, expected_count in src_counts.items():
+                src_key = key_fn(token)
+                actual_count = tgt_folded.get(src_key, 0) if src_key is not None else tgt_counts.get(token, 0)
+                if actual_count > 0:
+                    matched = min(expected_count, actual_count)
+                    if src_key is not None:
+                        tgt_folded[src_key] -= matched
+                    rem = expected_count - matched
+                else:
+                    haystack = tgt_lower if cat == "emails" else tgt_norm
+                    needle = token.lower() if cat == "emails" else token
+                    rem = 0 if needle in haystack else expected_count
+                for _ in range(rem):
+                    cat_missing.append(token)
+        else:
+            for token, expected_count in src_counts.items():
+                actual_count = tgt_counts.get(token, 0)
+                if actual_count >= expected_count:
                     continue
-            for _ in range(expected_count - max(actual_count, 0)):
-                cat_missing.append(token)
+                # Also accept direct substring presence at least once when punctuation slightly alters regex boundaries
+                if actual_count == 0:
+                    haystack = tgt_lower if cat == "emails" else tgt_norm
+                    needle = token.lower() if cat == "emails" else token
+                    if needle in haystack:
+                        continue
+                for _ in range(expected_count - max(actual_count, 0)):
+                    cat_missing.append(token)
         if cat_missing:
             missing[cat] = cat_missing
     return missing
@@ -98,6 +149,8 @@ def extract_legal_article_numbers(text: str) -> list[str]:
     seen: list[str] = []
     for span_match in _LEGAL_ARTICLE_SPAN_RE.finditer(norm):
         for num in _ARTICLE_NUM_IN_SPAN_RE.findall(span_match.group(0)):
+            if not num.lstrip("0"):
+                continue
             if num not in seen:
                 seen.append(num)
     return seen
