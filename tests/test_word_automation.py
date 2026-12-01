@@ -130,11 +130,58 @@ def test_build_open_powershell_command_uses_exact_resolved_path(tmp_path: Path, 
     assert "-Sta" in command
     script = command[-1]
     assert str(docx_path.resolve()).replace("'", "''") in script
+    assert "$dq = [string][char]34" in script
+    assert "Replace(([char]34)" not in script
     assert "Start-Process -FilePath $winwordExe -ArgumentList @('/w'" in script
     assert "FindWordWindow" in script
     assert "SetForegroundWindow" in script
+    assert "SwitchToThisWindow" in script
+    assert "SetWindowPos" in script
+    assert "AddSeconds(22.0)" in script
     assert "New-Object -ComObject Word.Application" not in script
     assert "ParagraphFormat.Alignment = 2" not in script
+
+
+def test_open_word_powershell_script_parses_and_quotes_cleanly_in_powershell(tmp_path: Path) -> None:
+    if not word_automation._is_windows_host():
+        pytest.skip("Windows-only PowerShell 5.1 syntax verification.")
+    powershell = word_automation._resolve_powershell_path()
+    if powershell is None:
+        pytest.skip("powershell.exe is unavailable.")
+
+    docx_path = tmp_path / "arabic doc's (test).docx"
+    docx_path.write_bytes(b"docx")
+    script = word_automation._build_word_open_powershell_script(docx_path)
+    ps1_path = tmp_path / "open_word_syntax_check.ps1"
+    ps1_path.write_text(script, encoding="utf-8-sig")
+
+    resolved = str(docx_path.resolve())
+    ps_check = "\n".join(
+        [
+            "$ErrorActionPreference = 'Stop'",
+            f"$scriptFile = '{word_automation._quote_powershell_single(str(ps1_path))}'",
+            "$tokens = $null",
+            "$errors = $null",
+            "$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptFile, [ref]$tokens, [ref]$errors)",
+            "if ($null -eq $ast -or $errors.Count -gt 0) {",
+            "    $errors | ForEach-Object { Write-Error $_.Message }",
+            "    exit 1",
+            "}",
+            f"$target = '{word_automation._quote_powershell_single(resolved)}'",
+            "$dq = [string][char]34",
+            "$quotedArg = $dq + $target.Replace($dq, ('\\' + $dq)) + $dq",
+            "Write-Output $quotedArg",
+        ]
+    )
+    completed = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", ps_check],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    assert completed.stdout.strip() == f'"{resolved}"'
 
 
 def test_open_docx_in_word_tracks_foreground_background_and_not_visible_states(tmp_path: Path, monkeypatch) -> None:
