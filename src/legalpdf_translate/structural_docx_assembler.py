@@ -1512,9 +1512,20 @@ def assemble_structural_docx(
                     break
 
         cont_header_spec: HeaderStationerySpec | None = None
+        cont_footer_spec: FooterStationerySpec | None = None
         cont_banner_region = None
         stripped_regions_by_member: dict[int, list] = {}
+        has_page1_only_footer_note = False
         if len(group) > 1:
+            lead_legal_note = " ".join((footer_spec.legal_note or "").split()).strip()
+            if footer_spec.present and lead_legal_note:
+                cont_same_note = all(
+                    " ".join((m.document.footer_stationery.legal_note or "").split()).strip() == lead_legal_note
+                    for m in group[1:]
+                )
+                if not cont_same_note:
+                    has_page1_only_footer_note = True
+                    cont_footer_spec = footer_spec.model_copy(update={"legal_note": ""})
             for member_idx, member in enumerate(group[1:], start=1):
                 if (
                     lead.document.page_archetype == "form_record"
@@ -1543,12 +1554,20 @@ def assemble_structural_docx(
                             cont_header_spec = header_spec.model_copy(update={"top_left_stamp_lines": []})
                         else:
                             cont_header_spec = m_hs
+            if (
+                cont_header_spec is None
+                and has_page1_only_footer_note
+                and header_spec.present
+                and any(m.document.header_stationery.present for m in group[1:])
+            ):
+                cont_header_spec = header_spec.model_copy(update={"top_left_stamp_lines": []}) if header_spec.top_left_stamp_lines else header_spec
 
         different_first_page = bool(
             len(group) > 1
             and (
                 cont_banner_region is not None
                 or cont_header_spec is not None
+                or has_page1_only_footer_note
                 or (
                     lead.document.page_archetype == "form_record"
                     and header_spec.present
@@ -1604,6 +1623,61 @@ def assemble_structural_docx(
                     top_left_crest_asset=None,
                     compact=(bundle.document.page_archetype in {"citius_notification", "form_record"}),
                 )
+            if member_idx > 0:
+                lead_stamp = tuple(" ".join(s.split()) for s in (header_spec.top_left_stamp_lines or []) if " ".join(s.split()))
+                m_stamp = tuple(" ".join(s.split()) for s in (bundle.document.header_stationery.top_left_stamp_lines or []) if " ".join(s.split()))
+                if m_stamp and m_stamp != lead_stamp:
+                    stamp_block = PageRegionSpec(
+                        kind="flow_block",
+                        flow_items=[
+                            StyledParagraph(
+                                text=line,
+                                item_type="paragraph",
+                                align="left" if not _is_rtl_target_lang(lang) else "right",
+                                border="box" if idx == 0 and len(m_stamp) == 1 else "none",
+                                size_role="footnote",
+                            )
+                            for idx, line in enumerate(bundle.document.header_stationery.top_left_stamp_lines)
+                            if line.strip()
+                        ],
+                    )
+                    _render_region(
+                        document,
+                        stamp_block,
+                        usable_twips=usable_twips,
+                        lang=lang,
+                        strip_bidi_controls=strip_bidi_controls,
+                        font_name=font_name,
+                        sizes_map=sizes_map,
+                        top_left_crest_asset=None,
+                        compact=True,
+                    )
+                lead_note_norm = " ".join((footer_spec.legal_note or "").split()).strip()
+                m_note_norm = " ".join((bundle.document.footer_stationery.legal_note or "").split()).strip()
+                if m_note_norm and m_note_norm != lead_note_norm:
+                    note_block = PageRegionSpec(
+                        kind="flow_block",
+                        flow_items=[
+                            StyledParagraph(
+                                text=bundle.document.footer_stationery.legal_note,
+                                item_type="paragraph",
+                                align="center",
+                                border="top_bottom",
+                                size_role="footnote",
+                            )
+                        ],
+                    )
+                    _render_region(
+                        document,
+                        note_block,
+                        usable_twips=usable_twips,
+                        lang=lang,
+                        strip_bidi_controls=strip_bidi_controls,
+                        font_name=font_name,
+                        sizes_map=sizes_map,
+                        top_left_crest_asset=None,
+                        compact=True,
+                    )
 
         section_body_elements = [
             child
@@ -1666,7 +1740,7 @@ def assemble_structural_docx(
             )
             _render_stationery_footer(
                 section,
-                footer_spec,
+                cont_footer_spec if cont_footer_spec is not None else footer_spec,
                 lang=lang,
                 strip_bidi_controls=strip_bidi_controls,
                 font_name=font_name,

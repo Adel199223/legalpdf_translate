@@ -52,6 +52,9 @@ def _word_result_payload(result: WordAutomationResult) -> dict[str, Any]:
         "cleanup_attempted": bool(result.cleanup_attempted),
         "cleanup_succeeded": bool(result.cleanup_succeeded),
         "cleanup_details": result.cleanup_details,
+        "window_found": bool(getattr(result, "window_found", False)),
+        "foreground_verified": bool(getattr(result, "foreground_verified", False)),
+        "activation_state": str(getattr(result, "activation_state", "") or ""),
     }
 
 
@@ -126,6 +129,9 @@ class _ArabicReviewSession:
     )
     fallback_used: bool = False
     opened_once: bool = False
+    window_found: bool = False
+    foreground_verified: bool = False
+    activation_state: str = ""
 
 
 class ArabicDocxReviewManager:
@@ -266,6 +272,9 @@ class ArabicDocxReviewManager:
             "poll_interval_ms": int(session.poll_interval_ms),
             "quiet_period_ms": int(session.quiet_period_ms),
             "auto_open_pending": not session.opened_once and not session.resolved,
+            "window_found": bool(session.window_found),
+            "foreground_verified": bool(session.foreground_verified),
+            "activation_state": session.activation_state,
         }
 
     def idle_payload(self) -> dict[str, Any]:
@@ -284,6 +293,9 @@ class ArabicDocxReviewManager:
             "poll_interval_ms": int(self._poll_interval_ms),
             "quiet_period_ms": int(self._quiet_period_ms),
             "auto_open_pending": False,
+            "window_found": False,
+            "foreground_verified": False,
+            "activation_state": "",
         }
 
     def state_for_workspace(
@@ -354,16 +366,34 @@ class ArabicDocxReviewManager:
             session.opened_once = True
             result = open_docx_in_word(session.docx_path)
             diagnostics["word_action"] = _word_result_payload(result)
+            session.window_found = bool(getattr(result, "window_found", False))
+            session.foreground_verified = bool(getattr(result, "foreground_verified", False))
+            session.activation_state = str(getattr(result, "activation_state", "") or "")
             if result.ok:
                 session.status = "awaiting_save"
-                session.message = (
-                    "DOCX opened in Word. Align or edit it manually, then save and the app will continue automatically."
-                )
+                if session.activation_state == "opened_background":
+                    session.message = (
+                        "DOCX is open in Word, but Windows kept this window in front. "
+                        "Switch to Microsoft Word on the taskbar to align or edit it manually, "
+                        "then save and the app will continue automatically."
+                    )
+                else:
+                    session.message = (
+                        "DOCX opened in Word. Align or edit it manually, then save and the app will continue automatically."
+                    )
                 session.fallback_used = False
                 session.updated_at = _utc_now_iso()
                 return (self._payload_from_session_locked(session), diagnostics)
 
             fallback_message = _clean_text(result.message) or "Word automation failed."
+            if result.failure_code == "window_not_visible":
+                session.status = "attention"
+                session.activation_state = "not_visible"
+                session.message = (
+                    f"{fallback_message} Open the DOCX manually in Word or use 'Continue without changes' / 'I saved the Word file' after reviewing."
+                )
+                session.updated_at = _utc_now_iso()
+                return (self._payload_from_session_locked(session), diagnostics)
             if os.name == "nt" and hasattr(os, "startfile"):
                 try:
                     os.startfile(str(session.docx_path))  # type: ignore[attr-defined]

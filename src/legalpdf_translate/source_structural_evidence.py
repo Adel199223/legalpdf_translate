@@ -28,6 +28,16 @@ class HeaderCrestAsset:
 
 
 @dataclass(frozen=True, slots=True)
+class PeripheralSourceItem:
+    """Meaningful non-counter peripheral element detected outside primary flowing body."""
+
+    zone: str
+    text: str
+    bbox_norm: tuple[float, float, float, float]
+    recurring_candidate: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class SourceStructuralEvidence:
     """Sanitized deterministic layout evidence for a single source page."""
 
@@ -57,13 +67,29 @@ class SourceStructuralEvidence:
     suggested_archetype: str
     crest_asset: HeaderCrestAsset | None = field(default=None, repr=False)
     signature_stamp_lines: tuple[str, ...] = field(default=(), repr=False)
+    peripheral_items: tuple[PeripheralSourceItem, ...] = field(default=(), repr=False)
+    annotation_text_lines: tuple[str, ...] = field(default=(), repr=False)
+    margin_note_lines: tuple[str, ...] = field(default=(), repr=False)
 
     def prompt_hints(self) -> dict[str, Any]:
         """Return a safe JSON-serializable structural summary with zero document prose."""
         payload = asdict(self)
         payload.pop("crest_asset", None)
         stamp_lines = payload.pop("signature_stamp_lines", ())
+        peripheral = payload.pop("peripheral_items", ()) or ()
+        payload.pop("annotation_text_lines", None)
+        payload.pop("margin_note_lines", None)
         payload["signature_stamp_line_count"] = len(stamp_lines or ())
+        counts: dict[str, int] = {}
+        for item in peripheral:
+            zone = str(item.get("zone") or "") if isinstance(item, dict) else str(getattr(item, "zone", "") or "")
+            if zone:
+                counts[zone] = counts.get(zone, 0) + 1
+        payload["footer_meaningful_note_count"] = counts.get("footer_note", 0)
+        payload["footer_contact_line_count"] = counts.get("footer_contact", 0)
+        payload["footnote_count"] = counts.get("footnote", 0)
+        payload["margin_note_count"] = counts.get("margin", 0)
+        payload["annotation_text_count"] = counts.get("annotation", 0)
         return payload
 
 
@@ -363,6 +389,282 @@ def extract_pdf_signature_stamps(
             has_top_left_sig = True
 
     return tuple(lines), has_top_left_sig
+
+
+_PURE_RULE_OR_PUNCT_RE = re.compile(r"^[\s_.\-*~=|/\\•·–—]+$")
+_PURE_PAGE_COUNTER_RE = re.compile(
+    r"^\s*(?:p[áa]g\.?|p[áa]gina|page|fls?\.?|folha)?\s*\d{1,4}"
+    r"(?:\s*(?:/|de|of)\s*\d{1,4})?\s*$",
+    re.IGNORECASE,
+)
+_CONTACT_LINE_RE = re.compile(
+    r"(@|\b(?:telef|tel\.?|fax|e-?mail|mail|www\.|http)\b|\b\d{4}-\d{3}\b"
+    r"|\b(?:largo|rua|av\.?|avenida|pra[çc]a)\b)",
+    re.IGNORECASE,
+)
+_FOOTNOTE_PREFIX_RE = re.compile(
+    r"^\s*(?:\(\s*\d{1,2}\s*\)|\[\s*\d{1,2}\s*\]|\*{1,2}|nota\b|note\b|\d{1,2}[.)]\s|\d{1,2}\s+(?=[A-Za-zÀ-ÿ]))",
+    re.IGNORECASE,
+)
+_TEXT_ANNOT_TYPES = {"FreeText", "Text", "Stamp", "Popup", "Caret"}
+
+
+def _is_pure_page_counter_or_rule(text: str) -> bool:
+    cleaned = " ".join(str(text or "").split()).strip()
+    if not cleaned:
+        return True
+    if cleaned.upper() in _SIG_PLACEHOLDER_LABELS:
+        return True
+    if _PURE_RULE_OR_PUNCT_RE.match(cleaned):
+        return True
+    if _PURE_PAGE_COUNTER_RE.match(cleaned):
+        return True
+    return False
+
+
+def _is_contact_footer_line(text: str) -> bool:
+    return bool(_CONTACT_LINE_RE.search(str(text or "")))
+
+
+def _norm_bbox(bbox: tuple[float, float, float, float], *, page_w: float, page_h: float) -> tuple[float, float, float, float]:
+    w = page_w if page_w > 0 else 1.0
+    h = page_h if page_h > 0 else 1.0
+    return (
+        _round3(_clamp(float(bbox[0]) / w, 0.0, 1.0)),
+        _round3(_clamp(float(bbox[1]) / h, 0.0, 1.0)),
+        _round3(_clamp(float(bbox[2]) / w, 0.0, 1.0)),
+        _round3(_clamp(float(bbox[3]) / h, 0.0, 1.0)),
+    )
+
+
+def _extract_ap_lines_for_xref(doc: fitz.Document, xref: int) -> list[str]:
+    ap_xrefs: list[int] = []
+    try:
+        ap_kind, ap_val = doc.xref_get_key(xref, "AP/N")
+    except Exception:  # noqa: BLE001
+        ap_kind, ap_val = "", ""
+    if ap_kind == "xref" and ap_val:
+        m = _INDIRECT_REF_RE.search(ap_val)
+        if m:
+            ap_xrefs.append(int(m.group(1)))
+    elif ap_kind == "dict" and ap_val:
+        ap_xrefs.extend(int(ref) for ref in _INDIRECT_REF_RE.findall(ap_val))
+    if not ap_xrefs:
+        try:
+            obj_txt = doc.xref_object(xref)
+        except Exception:  # noqa: BLE001
+            obj_txt = ""
+        ap_match = _AP_N_REF_RE.search(obj_txt)
+        if ap_match:
+            ap_xrefs.append(int(ap_match.group(1)))
+    lines: list[str] = []
+    visited: set[int] = set()
+    for ap_xref in ap_xrefs:
+        for item in _collect_signature_ap_lines(doc, ap_xref, visited=visited):
+            if item not in lines:
+                lines.append(item)
+    return lines
+
+
+def extract_pdf_peripheral_items(
+    doc: fitz.Document,
+    page: fitz.Page,
+    *,
+    page_w: float,
+    page_h: float,
+    text_blocks: list[dict[str, Any]],
+    dominant_body_size: float | None,
+    signature_stamp_lines: tuple[str, ...],
+    horiz_rule_y_ratios: tuple[float, ...],
+) -> tuple[tuple[PeripheralSourceItem, ...], tuple[str, ...], tuple[str, ...]]:
+    """Extract non-counter footer notes, contact footers, footnotes, margins, annotations, and signature stamps."""
+    items: list[PeripheralSourceItem] = []
+    seen_keys: set[tuple[str, str]] = set()
+    annotation_lines: list[str] = []
+    margin_lines: list[str] = []
+
+    def _add_item(zone: str, text: str, bbox: tuple[float, float, float, float], *, recurring: bool = False) -> None:
+        cleaned = " ".join(str(text or "").split()).strip()
+        if not cleaned or _is_pure_page_counter_or_rule(cleaned):
+            return
+        alpha_words = [w for w in re.findall(r"[^\W\d_]{2,}", cleaned, flags=re.UNICODE)]
+        alnum_count = sum(ch.isalnum() for ch in cleaned)
+        if not alpha_words and alnum_count < 6:
+            return
+        key = (zone, cleaned.casefold())
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        items.append(
+            PeripheralSourceItem(
+                zone=zone,
+                text=cleaned,
+                bbox_norm=_norm_bbox(bbox, page_w=page_w, page_h=page_h),
+                recurring_candidate=recurring,
+            )
+        )
+        if zone == "annotation" and cleaned not in annotation_lines:
+            annotation_lines.append(cleaned)
+        elif zone == "margin" and cleaned not in margin_lines:
+            margin_lines.append(cleaned)
+
+    # 1. Digital signature appearance stamps
+    for line in signature_stamp_lines:
+        _add_item("signature_stamp", line, (0.0, 0.0, page_w * 0.45, page_h * 0.14), recurring=False)
+
+    # Collect normalized full embedded text lines for deduplicating widget values already present
+    embedded_lines_norm: set[str] = set()
+    body_text_candidates: list[tuple[float, float, float, float]] = []
+    for blk in text_blocks:
+        bbox = blk.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        bx0, by0, bx1, by1 = [float(v) for v in bbox]
+        bw = bx1 - bx0
+        if bw > 0.16 * page_w and by1 > 0.14 * page_h and by0 < 0.94 * page_h:
+            body_text_candidates.append((bx0, by0, bx1, by1))
+        for ln in blk.get("lines") or []:
+            ln_text = " ".join("".join(str(sp.get("text") or "") for sp in (ln.get("spans") or [])).split()).strip()
+            if ln_text:
+                embedded_lines_norm.add(ln_text.casefold())
+
+    # 2. PDF annotations (FreeText text boxes, sticky notes, non-signature stamps, etc.)
+    try:
+        annots = list(page.annots() or [])
+    except Exception:  # noqa: BLE001
+        annots = []
+    for annot in annots:
+        axref = int(getattr(annot, "xref", 0) or 0)
+        annot_type = ""
+        raw_type = getattr(annot, "type", None)
+        if isinstance(raw_type, (list, tuple)) and len(raw_type) >= 2:
+            annot_type = str(raw_type[1] or "")
+        if axref > 0:
+            try:
+                obj_txt = doc.xref_object(axref)
+                if "/FT /Sig" in obj_txt or "/FT/Sig" in obj_txt:
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+        rect = getattr(annot, "rect", None)
+        abox = (
+            (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+            if rect is not None
+            else (0.0, 0.0, page_w, page_h)
+        )
+        raw_texts: list[str] = []
+        info = getattr(annot, "info", None) or {}
+        if isinstance(info, dict):
+            content = str(info.get("content") or "").strip()
+            if content:
+                raw_texts.extend(content.splitlines())
+        if annot_type in _TEXT_ANNOT_TYPES or raw_texts:
+            try:
+                direct_txt = str(annot.get_text("text") or "").strip()
+                if direct_txt:
+                    raw_texts.extend(direct_txt.splitlines())
+            except Exception:  # noqa: BLE001
+                pass
+            if axref > 0:
+                raw_texts.extend(_extract_ap_lines_for_xref(doc, axref))
+        for raw_line in raw_texts:
+            cleaned = " ".join(str(raw_line or "").split()).strip()
+            if cleaned:
+                _add_item("annotation", cleaned, abox, recurring=False)
+
+    # 3. Non-signature interactive widgets (text boxes / form fields) whose values aren't already flattened
+    try:
+        widgets = list(page.widgets() or [])
+    except Exception:  # noqa: BLE001
+        widgets = []
+    for widget in widgets:
+        ftype = getattr(widget, "field_type", None)
+        fstr = str(getattr(widget, "field_type_string", "") or "").lower()
+        if ftype == getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", 6) or "sig" in fstr:
+            continue
+        fval = str(getattr(widget, "field_value", "") or "").strip()
+        if not fval:
+            continue
+        rect = getattr(widget, "rect", None)
+        wbox = (
+            (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+            if rect is not None
+            else (0.0, 0.0, page_w, page_h)
+        )
+        for line in fval.splitlines():
+            cleaned = " ".join(line.split()).strip()
+            if cleaned and cleaned.casefold() not in embedded_lines_norm:
+                _add_item("annotation", cleaned, wbox, recurring=False)
+
+    if page_w <= 0 or page_h <= 0:
+        return tuple(items), tuple(annotation_lines), tuple(margin_lines)
+
+    # Check if there is a separator rule in the footnote band (0.68..0.935)
+    footnote_rules_y = [r * page_h for r in horiz_rule_y_ratios if 0.68 <= r <= 0.935]
+
+    # 4. Inspect page text lines in footer, footnote, margin, and top header bands
+    for blk in text_blocks:
+        bbox = blk.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        bx0, by0, bx1, by1 = [float(v) for v in bbox]
+        bw = bx1 - bx0
+        for ln in blk.get("lines") or []:
+            spans = [sp for sp in (ln.get("spans") or []) if str(sp.get("text") or "").strip()]
+            if not spans:
+                continue
+            ln_txt = " ".join("".join(str(sp.get("text") or "") for sp in spans).split()).strip()
+            if not ln_txt or _is_pure_page_counter_or_rule(ln_txt):
+                continue
+            ln_bbox = ln.get("bbox") or bbox
+            lx0, ly0, lx1, ly1 = [float(v) for v in ln_bbox]
+            l_dir = ln.get("dir") or (1.0, 0.0)
+            is_rotated_vertical = abs(float(l_dir[1])) > 0.7 if len(l_dir) >= 2 else False
+            sizes = sorted(float(sp.get("size") or 0.0) for sp in spans if float(sp.get("size") or 0.0) > 0.0)
+            ln_size = sizes[len(sizes) // 2] if sizes else (dominant_body_size or 10.0)
+            is_smaller_than_body = (
+                dominant_body_size is not None
+                and dominant_body_size >= 8.5
+                and ln_size <= (dominant_body_size - 1.2)
+            )
+
+            # Vertical rotated marginalia or narrow side-margin annotations
+            in_left_margin = lx1 <= 0.11 * page_w
+            in_right_margin = lx0 >= 0.89 * page_w
+            overlaps_body_x = any(
+                (min(lx1, bx[2]) - max(lx0, bx[0])) > 6.0 and abs(ly0 - bx[1]) <= 24.0
+                for bx in body_text_candidates
+            )
+            if (is_rotated_vertical and ly1 > 0.12 * page_h and ly0 < 0.94 * page_h) or (
+                (in_left_margin or in_right_margin)
+                and 0.14 * page_h <= ly0
+                and ly1 <= 0.92 * page_h
+                and bw <= 0.14 * page_w
+                and not overlaps_body_x
+            ):
+                _add_item("margin", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
+                continue
+
+            # Footnote band (0.72..0.948*page_h): check BEFORE footer_note when smaller font + rule/marker cue
+            if 0.72 * page_h <= ly0 < 0.948 * page_h and is_smaller_than_body:
+                below_rule = any(ry <= ly0 for ry in footnote_rules_y)
+                if below_rule or _FOOTNOTE_PREFIX_RE.match(ln_txt):
+                    _add_item("footnote", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
+                    continue
+
+            # True bottom footer band (y0 >= 0.948*page_h) or smaller-font footer band (y0 >= 0.88*page_h)
+            if ly0 >= 0.948 * page_h or (ly0 >= 0.88 * page_h and is_smaller_than_body):
+                if _is_contact_footer_line(ln_txt):
+                    _add_item("footer_contact", ln_txt, (lx0, ly0, lx1, ly1), recurring=True)
+                else:
+                    _add_item("footer_note", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
+                continue
+
+            # Top header band (y1 <= 0.145*page_h)
+            if ly1 <= 0.145 * page_h:
+                _add_item("header", ln_txt, (lx0, ly0, lx1, ly1), recurring=(ly0 >= 0.06 * page_h))
+
+    return tuple(items), tuple(annotation_lines), tuple(margin_lines)
 
 
 def _extract_nonblank_crest_image(doc: fitz.Document, page: fitz.Page, *, page_w: float, page_h: float) -> tuple[HeaderCrestAsset | None, bool, bool]:
@@ -760,6 +1062,18 @@ def extract_source_structural_evidence(path: Path, page_index: int) -> SourceStr
             horiz_rule_count=len(horiz_rules),
             top_margin_pt=est_top,
         )
+        peripheral_items, annotation_text_lines, margin_note_lines = extract_pdf_peripheral_items(
+            doc,
+            page,
+            page_w=page_w,
+            page_h=page_h,
+            text_blocks=text_blocks,
+            dominant_body_size=dominant_body_size,
+            signature_stamp_lines=sig_stamp_lines,
+            horiz_rule_y_ratios=horiz_rules[:12],
+        )
+        if any(item.zone in {"footer_note", "footer_contact"} for item in peripheral_items):
+            footer_zone_present = True
         return SourceStructuralEvidence(
             page_number=page_index + 1,
             page_width_pt=_round1(page_w),
@@ -792,4 +1106,7 @@ def extract_source_structural_evidence(path: Path, page_index: int) -> SourceStr
             suggested_archetype=archetype,
             crest_asset=crest_asset,
             signature_stamp_lines=sig_stamp_lines,
+            peripheral_items=peripheral_items,
+            annotation_text_lines=annotation_text_lines,
+            margin_note_lines=margin_note_lines,
         )

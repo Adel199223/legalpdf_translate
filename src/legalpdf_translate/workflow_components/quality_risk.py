@@ -66,6 +66,8 @@ def _recommended_action(*, status: str, reasons: list[str]) -> str:
         return "manual_review"
     if "extraction_integrity_suspect" in reason_set:
         return "manual_review"
+    if "peripheral_content_omitted" in reason_set:
+        return "manual_review"
     if "ocr_required_not_used" in reason_set:
         return "rerun_with_ocr"
     if "numeric_mismatch" in reason_set or "citation_structure_drift" in reason_set:
@@ -118,6 +120,7 @@ def build_quality_risk_summary(
         extraction_integrity_suspect = _to_bool(page.get("extraction_integrity_suspect", False))
         visual_recovery_used = _to_bool(page.get("visual_recovery_used", False))
         visual_recovery_failed = _to_bool(page.get("visual_recovery_failed", False))
+        peripheral_omission_count = max(0, _to_int(page.get("peripheral_omission_count", 0)))
 
         score = 0.0
         reasons: list[str] = []
@@ -192,6 +195,9 @@ def build_quality_risk_summary(
         elif visual_recovery_used:
             score += 0.08
             reasons.append("visual_recovery_used")
+        if peripheral_omission_count > 0:
+            score += min(0.55, 0.40 + (0.10 * float(max(0, peripheral_omission_count - 1))))
+            reasons.append("peripheral_content_omitted")
 
         if arabic_mode or page.get("diagnostic_evidence_basis"):
             if numeric_mismatches > 0:
@@ -231,6 +237,7 @@ def build_quality_risk_summary(
             or "parser_failed" in reasons
             or "outside_text_detected" in reasons
             or "extraction_integrity_suspect" in reasons
+            or "peripheral_content_omitted" in reasons
             or "visual_recovery_failed" in reasons
             or "numeric_mismatch" in reasons
             or ("citation_structure_drift" in reasons and citation_mismatches >= (1 if page.get("diagnostic_evidence_basis") else 45))

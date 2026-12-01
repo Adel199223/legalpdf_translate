@@ -148,18 +148,45 @@ def audit_structural_bundles(
     bundles: Sequence[Any],
     *,
     source_pages_text: Mapping[int, str] | None = None,
+    source_peripheral_by_page: Mapping[int, Sequence[Any]] | None = None,
 ) -> dict[str, Any]:
     """Audit assembled structural page bundles for parity, continuity, and typography regressions."""
+    from .gemini_structural_schema import audit_page_peripheral_coverage
+
     all_lines: list[str] = []
     header_footer_lines: list[str] = []
     arabic_ordinal_headings = 0
     roman_headings = 0
     glued_waw_hits = 0
     split_seam_count = 0
+    peripheral_omissions: list[dict[str, Any]] = []
+    current_section_header = None
+    current_section_footer = None
 
     prev_tail_para_text = ""
     for idx, bundle in enumerate(bundles):
         doc = bundle.document
+        if idx == 0 or getattr(doc, "document_starts_here", False):
+            current_section_header = getattr(doc, "header_stationery", None)
+            current_section_footer = getattr(doc, "footer_stationery", None)
+        else:
+            if not getattr(current_section_header, "present", False) and getattr(getattr(doc, "header_stationery", None), "present", False):
+                current_section_header = getattr(doc, "header_stationery", None)
+            if not getattr(current_section_footer, "present", False) and getattr(getattr(doc, "footer_stationery", None), "present", False):
+                current_section_footer = getattr(doc, "footer_stationery", None)
+        if source_peripheral_by_page is not None:
+            page_num = int(getattr(bundle, "page_number", idx + 1) or (idx + 1))
+            expected_items = source_peripheral_by_page.get(page_num) or ()
+            if expected_items:
+                page_omissions = audit_page_peripheral_coverage(
+                    doc,
+                    expected_items,
+                    inherited_header=current_section_header,
+                    inherited_footer=current_section_footer,
+                    allow_inherited_recurring=bool(idx > 0 and getattr(doc, "continuation_from_previous", False)),
+                )
+                for item in page_omissions:
+                    peripheral_omissions.append({"page_number": page_num, **item})
         first_body_para_text = ""
         last_body_para_text = ""
         page_lines: list[str] = []
@@ -254,4 +281,6 @@ def audit_structural_bundles(
         "roman_headings": roman_headings,
         "glued_waw_latin_hits": glued_waw_hits,
         "raw_split_sentence_seams": split_seam_count,
+        "peripheral_omissions": peripheral_omissions,
+        "peripheral_omission_count": len(peripheral_omissions),
     }

@@ -119,6 +119,61 @@ def test_arabic_review_detects_manual_save_after_quiet_period(tmp_path: Path) ->
     assert third["fingerprint_changed"] is True
 
 
+def test_arabic_review_open_surfaces_background_and_not_visible_word_states(tmp_path: Path, monkeypatch) -> None:
+    docx_path = tmp_path / "translated_ar.docx"
+    docx_path.write_bytes(b"docx")
+    manager = ArabicDocxReviewManager()
+
+    monkeypatch.setattr(
+        browser_arabic_review,
+        "open_docx_in_word",
+        lambda path: WordAutomationResult(
+            ok=True,
+            action="open",
+            message="Word document opened in the background; switch to Microsoft Word on the taskbar.",
+            window_found=True,
+            foreground_verified=False,
+            activation_state="opened_background",
+        ),
+    )
+    bg_payload, _ = manager.open_review(
+        runtime_mode="live",
+        workspace_id="gmail-intake",
+        job=_completed_ar_job(docx_path, job_id="tx-bg"),
+    )
+    assert bg_payload["status"] == "awaiting_save"
+    assert bg_payload["activation_state"] == "opened_background"
+    assert bg_payload["window_found"] is True
+    assert bg_payload["foreground_verified"] is False
+    assert "taskbar" in bg_payload["message"].lower()
+
+    called_startfile: list[str] = []
+    monkeypatch.setattr(
+        browser_arabic_review,
+        "open_docx_in_word",
+        lambda path: WordAutomationResult(
+            ok=False,
+            action="open",
+            message="Microsoft Word did not display a visible window.",
+            failure_code="window_not_visible",
+            window_found=False,
+            foreground_verified=False,
+            activation_state="not_visible",
+        ),
+    )
+    monkeypatch.setattr(browser_arabic_review.os, "startfile", lambda p: called_startfile.append(str(p)), raising=False)
+    hidden_payload, _ = manager.open_review(
+        runtime_mode="live",
+        workspace_id="gmail-intake",
+        job=_completed_ar_job(docx_path, job_id="tx-hidden"),
+    )
+    assert hidden_payload["status"] == "attention"
+    assert hidden_payload["activation_state"] == "not_visible"
+    assert hidden_payload["fallback_used"] is False
+    assert called_startfile == []
+    assert "did not display a visible window" in hidden_payload["message"]
+
+
 def test_job_requires_arabic_review_is_false_for_non_ar_job(tmp_path: Path) -> None:
     docx_path = tmp_path / "translated_en.docx"
     docx_path.write_bytes(b"docx")

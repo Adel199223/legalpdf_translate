@@ -104,6 +104,86 @@
     };
   }
 
+  function parseDownloadUrlFilename(downloadUrl) {
+    const raw = String(downloadUrl || "").trim();
+    if (!raw) {
+      return "";
+    }
+    const firstColon = raw.indexOf(":");
+    const httpIdx = raw.indexOf(":https://");
+    const altHttpIdx = httpIdx >= 0 ? httpIdx : raw.indexOf(":http://");
+    if (firstColon > 0 && altHttpIdx > firstColon) {
+      const encodedName = raw.slice(firstColon + 1, altHttpIdx).trim();
+      if (encodedName) {
+        try {
+          return decodeURIComponent(encodedName).trim();
+        } catch {
+          return encodedName;
+        }
+      }
+    }
+    return "";
+  }
+
+  function cleanAttachmentLabel(raw) {
+    let text = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!text) {
+      return "";
+    }
+    text = text
+      .replace(/^Preview attachment\s+/i, "")
+      .replace(/^Download attachment\s+/i, "")
+      .replace(/\s*(?:Edit with Google Docs|Open with [^]+?Download|Save to Drive|Organize in Drive|Add to Drive|Scanned by Gmail|Preview)\b.*$/i, "")
+      .replace(/\s*\b(?:Download|Add to Drive|Save to Drive)\b\s*$/i, "")
+      .replace(/\s*\(\s*\d+(?:[.,]\d+)?\s*(?:B|KB|MB|GB)\s*\)\s*$/i, "")
+      .replace(/\s+\d+(?:[.,]\d+)?\s*(?:B|KB|MB|GB)\s*$/i, "")
+      .trim();
+    if (
+      !text ||
+      /^(?:Download|Add to Drive|Save to Drive|Organize in Drive|Edit with Google Docs|Preview|Open with)$/i.test(text)
+    ) {
+      return "";
+    }
+    return text;
+  }
+
+  function extractAttachmentNamesFromCandidate(candidate) {
+    const names = [];
+    const seen = new Set();
+    const pushName = (rawName) => {
+      const cleaned = cleanAttachmentLabel(rawName);
+      if (!cleaned) {
+        return;
+      }
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) {
+        return;
+      }
+      seen.add(key);
+      names.push(cleaned);
+    };
+
+    const downloadNodes = Array.from(candidate.querySelectorAll("[download_url]"));
+    for (const node of downloadNodes) {
+      const fromUrl = parseDownloadUrlFilename(node.getAttribute?.("download_url"));
+      if (fromUrl) {
+        pushName(fromUrl);
+        continue;
+      }
+      const labelNode = node.querySelector?.(".aV3");
+      pushName(labelNode ? labelNode.textContent : node.textContent);
+    }
+
+    if (names.length === 0) {
+      const fallbackNodes = Array.from(candidate.querySelectorAll(".aZo .aV3, a[aria-label*='Download']"));
+      for (const node of fallbackNodes) {
+        pushName(node.textContent || node.getAttribute?.("aria-label") || "");
+      }
+    }
+
+    return names.slice(0, 6);
+  }
+
   function summarizeCandidateNode(candidate, index) {
     const messageId = candidate.getAttribute("data-legacy-message-id")?.trim() ?? "";
     const senderNode = candidate.querySelector("span.gD[email], .gD");
@@ -112,12 +192,7 @@
     const senderLabel = senderEmail && senderEmail !== senderName ? `${senderName} <${senderEmail}>` : senderName;
     const dateNode = candidate.querySelector("span.g3[title], span.g3");
     const dateLabel = dateNode?.getAttribute("title")?.trim() || dateNode?.textContent?.trim() || "";
-    const attachmentNames = Array.from(
-      candidate.querySelectorAll("[download_url], .aZo .aV3, a[aria-label*='Download']")
-    )
-      .map((el) => (el.textContent || "").trim())
-      .filter((txt, idx, arr) => txt !== "" && !txt.startsWith("Add to Drive") && arr.indexOf(txt) === idx)
-      .slice(0, 4);
+    const attachmentNames = extractAttachmentNamesFromCandidate(candidate);
     const bodyText = (candidate.querySelector("div.a3s")?.textContent || "").replace(/\s+/g, " ").trim();
     const snippet = bodyText.length > 120 ? `${bodyText.slice(0, 117)}...` : bodyText;
     return {
