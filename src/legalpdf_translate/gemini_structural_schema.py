@@ -484,6 +484,7 @@ def build_structural_retry_prompt(
     defect_reason: str,
     lang: TargetLang,
     expected_ar_tokens: Sequence[str] = (),
+    source_is_ocr: bool = False,
 ) -> str:
     hints = [
         original_prompt,
@@ -502,7 +503,11 @@ def build_structural_retry_prompt(
             "CRITICAL ARABIC RULE: Every Latin word, acronym, name, address, barcode, and number must remain inside [[...]] tokens, "
             "all required tokens must appear intact, and ZERO Latin letters or digits may appear outside [[...]]."
         )
-        if tokens:
+        if source_is_ocr:
+            hints.append(
+                "Because this page uses OCR alongside the attached high-detail page image, verify every name, case number, reference, date, address, and barcode directly against the attached page image and wrap each intact inside [[...]]."
+            )
+        elif tokens:
             hints.append("Required tokens to preserve: " + " | ".join(f"[[{t}]]" for t in tokens[:60]))
     elif defect_code == "empty_structural_body":
         hints.append(
@@ -1041,7 +1046,7 @@ def parse_and_validate_structural_page(
             core,
             lang=lang,
             strip_trailing_spaces=not preserve_edge_ws,
-            expected_ar_tokens=expected_tokens_list if lang == TargetLang.AR else None,
+            expected_ar_tokens=expected_tokens_list if (lang == TargetLang.AR and not source_is_ocr) else None,
         )
         norm_stats["autofix_count"] += int(count or 0)
         return f"{lead_ws}{norm_text}{trail_ws}"
@@ -1217,30 +1222,31 @@ def parse_and_validate_structural_page(
                 retry_kind="ar_tokens",
                 details={"reason": res.reason or "", "kind": res.kind or "", **(res.details or {})},
             )
-        normalized_source = normalize_audit_text(source_text) if source_text.strip() else ""
-        missing_high_signal = [
-            tok
-            for tok in expected_tokens_list
-            if len(tok) >= 4
-            and (any(ch.isdigit() for ch in tok) or "@" in tok or "/" in tok)
-            and " " not in tok
-            and not _is_ocr_token_satisfied_in_target(
-                tok,
-                normalized_target,
-                source_is_ocr=source_is_ocr,
-                normalized_source=normalized_source,
-            )
-        ]
-        if missing_high_signal:
-            raise StructuralValidationError(
-                "ar_token_violation",
-                retry_kind="ar_tokens",
-                details={
-                    "reason": f"missing_high_signal_ar_identifiers: {', '.join(missing_high_signal[:10])}",
-                    "missing_count": len(missing_high_signal),
-                    "missing_tokens": missing_high_signal[:12],
-                },
-            )
+        if not source_is_ocr:
+            normalized_source = normalize_audit_text(source_text) if source_text.strip() else ""
+            missing_high_signal = [
+                tok
+                for tok in expected_tokens_list
+                if len(tok) >= 4
+                and (any(ch.isdigit() for ch in tok) or "@" in tok or "/" in tok)
+                and " " not in tok
+                and not _is_ocr_token_satisfied_in_target(
+                    tok,
+                    normalized_target,
+                    source_is_ocr=source_is_ocr,
+                    normalized_source=normalized_source,
+                )
+            ]
+            if missing_high_signal:
+                raise StructuralValidationError(
+                    "ar_token_violation",
+                    retry_kind="ar_tokens",
+                    details={
+                        "reason": f"missing_high_signal_ar_identifiers: {', '.join(missing_high_signal[:10])}",
+                        "missing_count": len(missing_high_signal),
+                        "missing_tokens": missing_high_signal[:12],
+                    },
+                )
     else:
         res = validate_enfr(flat_text, lang=None)
         if not res.ok:
