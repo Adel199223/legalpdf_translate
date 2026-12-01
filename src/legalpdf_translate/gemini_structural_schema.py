@@ -105,18 +105,18 @@ class InlineRun(BaseModel):
 class StyledParagraph(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    item_type: ParagraphItemType = Field(default="paragraph")
     text: str = Field(
         default="",
-        description="Translated paragraph text when uniform styling applies. Required on every non-rule content item unless using mixed-style runs.",
+        description="REQUIRED translated text string for this paragraph/cell/item. Set to '' ONLY when using mixed-style runs or on divider_stars/horizontal_rule.",
     )
-    bold: bool = Field(default=False)
-    italic: bool = Field(default=False)
-    underline: bool = Field(default=False)
     runs: list[InlineRun] = Field(
         default_factory=list,
         description="Use ONLY when bold/italic/underline switches within the same paragraph.",
     )
-    item_type: ParagraphItemType = Field(default="paragraph")
+    bold: bool = Field(default=False)
+    italic: bool = Field(default=False)
+    underline: bool = Field(default=False)
     align: AlignKind = Field(default="left")
     indent_style: IndentStyle = Field(default="none")
     first_line_indent_cm: float = Field(default=0.0)
@@ -350,6 +350,22 @@ def _inline_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
                 out[key] = resolve(value)
         if out.get("type") == "object" and "properties" in out:
             out["additionalProperties"] = False
+            prop_keys = set((out.get("properties") or {}).keys())
+            existing_req = list(out.get("required") or [])
+            extra_req: list[str] = []
+            if {"item_type", "text", "runs", "size_role"} <= prop_keys:
+                extra_req = ["text"]
+            elif "paragraphs" in prop_keys and "align" in prop_keys:
+                extra_req = ["paragraphs"]
+            elif prop_keys == {"cells"}:
+                extra_req = ["cells"]
+            elif {"page_archetype", "document_starts_here", "regions"} <= prop_keys:
+                extra_req = ["page_archetype", "document_starts_here", "regions"]
+            for req_key in extra_req:
+                if req_key not in existing_req:
+                    existing_req.append(req_key)
+            if existing_req:
+                out["required"] = existing_req
         return out
 
     cleaned = resolve(deepcopy(schema))
@@ -409,7 +425,7 @@ def build_structural_system_instructions(lang: TargetLang | str) -> str:
         "   - 'despacho': Repeating top text stationery (agency title, top-left electronic signature stamp; always center_crest_present=false with no logo/crest images) goes in header_stationery (NOT repeated inside flow body!). Repeating bottom address goes in footer_stationery.court_contact_lines, any page-bottom legal notice/instruction goes in footer_stationery.legal_note, and page counter goes in footer_stationery.page_counter_template='Page {page} of {total}' (or translated equivalent with {page}/{total}). The full-width 1x3 (or 1x2) case/proceeding/reference band directly under header goes in kind='metadata_rule_band' with border_style='top_bottom_only' or 'top_bottom_inside_v'. Main narrative prose uses item_type='paragraph', align='justify', indent_style='first_line', first_line_indent_cm=1.25. Numbered/bulleted items use list_number/list_bullet with indent_style='hanging'. Section dividers like '* * *' use item_type='divider_stars'. Use font_preference='times_12' for EN/FR.\n"
         "   - 'form_record': Structured police/agency records -> bordered tables use kind='table' with border_style='full_grid' (or 'none' when source rows are borderless), accurate col_widths_pct, row cells with bold labels + values. Section headers with underlines/rules use heading_1/heading_2 with border='bottom'. Top agency text masthead belongs in header_stationery ONLY on page 1 of the form (always center_crest_present=false; never transfer logos or emblems), and continuation running top headers (e.g. 'NPP/NUIPC... | Polícia...') must go in header_stationery (NOT inside regions!). Put page footer notes in footer_stationery.legal_note and counter using literal {page}/{total} in footer_stationery.page_counter_template.\n"
         "3. Multi-document PDFs & page seams: set document_starts_here=true ONLY on page 1 OR when a brand-new legal document begins on this page (e.g. a Dispatch starts after a 2-page Citius Notification). Set continuation_from_previous=true when continuing running prose/form from the previous page; ALWAYS include every opening split-sentence continuation line at the top of the page AND never stop early at a '*' / '* * *' divider (translate all following paragraphs and closing signature blocks), while omitting duplicate body metadata_rule_band headers or duplicate top running page headers from regions. If 'adjacent_page_seam_context' is provided in source_geometry_hints, use it ONLY as read-only grammar/gender/terminology/numbering context for split sentences across page boundaries — NEVER copy or duplicate adjacent-page lines into this page.\n"
-        "4. KEEP JSON COMPACT: omit optional defaulted formatting flags (bold:false, italic:false, underline:false, indents at 0, border:'none', shading:'none', keep_with_next:false) and empty runs:[], NEVER omit `text` (or `runs`) on content items (paragraph, title, heading_1, heading_2, list_bullet, list_number, callout_box, barcode_line, signature_block), and NEVER return empty `regions: []` on a page that has visible body paragraphs, tables, or signatures alongside `footer_stationery`.\n\n"
+        "4. KEEP JSON COMPACT & COMPLETE: every StyledParagraph MUST populate `text` (set `text: \"\"` ONLY when using `runs` for mid-paragraph style changes or on `divider_stars`/`horizontal_rule`), populate ALL visible regions (`metadata_rule_band`, `two_col_panel`, `table`, `flow_block`), and omit only unused false boolean flags and empty `runs: []` arrays. NEVER return empty `regions: []` on a page that has visible body paragraphs, tables, or signatures alongside `footer_stationery`.\n\n"
         + lang_rules
         + "\n\n"
         + FIDELITY_GUIDANCE
@@ -486,11 +502,17 @@ def build_structural_retry_prompt(
         )
         if tokens:
             hints.append("Required tokens to preserve: " + " | ".join(f"[[{t}]]" for t in tokens[:60]))
+    elif defect_code == "empty_structural_body":
+        hints.append(
+            "CRITICAL JSON REPAIR: Your previous JSON included StyledParagraph objects missing non-empty `text`/`runs`, "
+            "or omitted body regions! Re-emit ALL regions (`metadata_rule_band`, `two_col_panel`, `table`, `flow_block`) "
+            "with non-empty translated `text` (or `runs`) in EVERY content item, metadata cell, table cell, list item, "
+            "heading, and signature."
+        )
     elif defect_code in {
         "incomplete_source_coverage",
         "incomplete_source_identifiers",
         "incomplete_visual_page_coverage",
-        "empty_structural_body",
     }:
         hints.append(
             "CRITICAL COMPLETENESS RULE: Include ALL body paragraphs, numbered items, table rows, headings, "

@@ -563,6 +563,7 @@ def _sample_arabic_form_page_json() -> dict:
 
 
 def test_gemini_structural_json_schema_is_inline_and_strict() -> None:
+    from legalpdf_translate.gemini_structural_schema import build_structural_retry_prompt
     fmt = gemini_structural_response_format()
     assert fmt["type"] == "json_schema"
     assert fmt["strict"] is True
@@ -570,6 +571,28 @@ def test_gemini_structural_json_schema_is_inline_and_strict() -> None:
     assert "$defs" not in raw
     assert "$ref" not in raw
     assert "regions" in fmt["schema"]["properties"]
+    assert set(fmt["schema"]["required"]) >= {"page_archetype", "document_starts_here", "regions"}
+    region_props = fmt["schema"]["properties"]["regions"]["items"]["properties"]
+    flow_item = region_props["flow_items"]["items"]
+    meta_cell = region_props["metadata_cells"]["items"]
+    meta_para = meta_cell["properties"]["paragraphs"]["items"]
+    table_row = region_props["table_rows"]["items"]
+    table_para = table_row["properties"]["cells"]["items"]["properties"]["paragraphs"]["items"]
+    assert "text" in flow_item["required"]
+    assert "text" in meta_para["required"]
+    assert "text" in table_para["required"]
+    assert "paragraphs" in meta_cell["required"]
+    assert "cells" in table_row["required"]
+    flow_keys = list(flow_item["properties"].keys())
+    assert flow_keys.index("item_type") < flow_keys.index("text")
+    empty_retry = build_structural_retry_prompt(
+        original_prompt="PROMPT",
+        defect_code="empty_structural_body",
+        defect_reason="No body prose extracted",
+        lang=TargetLang.AR,
+    )
+    assert "CRITICAL JSON REPAIR:" in empty_retry
+    assert "non-empty translated" in empty_retry
 
 
 def test_source_structural_evidence_handles_vector_outlined_and_crest_pdfs(tmp_path: Path) -> None:
