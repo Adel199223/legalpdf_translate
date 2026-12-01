@@ -12,6 +12,7 @@ from .arabic_pre_tokenize import (
     is_portuguese_month_date_token,
     pretokenize_arabic_source,
 )
+from .docx_writer import unwrap_internal_placeholders
 from .gemini_structural_schema import (
     PageStructuralDocument,
     StructuralValidationError,
@@ -273,31 +274,42 @@ def execute_structural_page(
     evidence = extract_source_structural_evidence(config.pdf_path, page_number - 1)
     resolved_expected_tokens: list[str] = list(expected_ar_tokens or [])
     effective_source_text = source_text
-    peripheral_headers: list[str] = []
-    if evidence.signature_stamp_lines:
-        norm_src = " ".join(effective_source_text.split()).casefold()
-        extra_sigs = [
-            s
-            for s in evidence.signature_stamp_lines
-            if " ".join(s.split()).casefold() not in norm_src
+    norm_src = " ".join(unwrap_internal_placeholders(effective_source_text).split()).casefold()
+
+    def _missing_peripheral_lines(candidates: Sequence[str]) -> list[str]:
+        return [
+            line
+            for line in candidates
+            if " ".join(str(line or "").split()).casefold() not in norm_src
         ]
+
+    peripheral_blocks: list[tuple[str, list[str]]] = []
+    if evidence.signature_stamp_lines:
+        extra_sigs = _missing_peripheral_lines(evidence.signature_stamp_lines)
         if extra_sigs:
-            peripheral_headers.append(
-                "[DIGITAL SIGNATURE STAMP (top-left)]:\n" + "\n".join(extra_sigs)
-            )
+            peripheral_blocks.append(("[DIGITAL SIGNATURE STAMP (top-left)]:", extra_sigs))
     if evidence.annotation_text_lines:
-        norm_src = " ".join(effective_source_text.split()).casefold()
-        extra_annots = [a for a in evidence.annotation_text_lines if a.casefold() not in norm_src]
+        extra_annots = _missing_peripheral_lines(evidence.annotation_text_lines)
         if extra_annots:
-            peripheral_headers.append("[ANNOTATION / TEXT BOX]:\n" + "\n".join(extra_annots))
+            peripheral_blocks.append(("[ANNOTATION / TEXT BOX]:", extra_annots))
     if evidence.margin_note_lines:
-        norm_src = " ".join(effective_source_text.split()).casefold()
-        extra_margins = [m for m in evidence.margin_note_lines if m.casefold() not in norm_src]
+        extra_margins = _missing_peripheral_lines(evidence.margin_note_lines)
         if extra_margins:
-            peripheral_headers.append("[MARGINAL NOTE]:\n" + "\n".join(extra_margins))
-    if peripheral_headers:
-        prefix = "\n\n".join(peripheral_headers)
+            peripheral_blocks.append(("[MARGINAL NOTE]:", extra_margins))
+    if peripheral_blocks:
+        rendered_blocks: list[str] = []
+        for header_tag, body_lines in peripheral_blocks:
+            body_text = "\n".join(body_lines)
+            if config.target_lang == TargetLang.AR and expected_ar_tokens is not None:
+                body_text = pretokenize_arabic_source(body_text)
+                for tok in extract_locked_tokens(body_text):
+                    if not is_portuguese_month_date_token(tok) and tok not in resolved_expected_tokens:
+                        resolved_expected_tokens.append(tok)
+            rendered_blocks.append(f"{header_tag}\n{body_text}")
+        prefix = "\n\n".join(rendered_blocks)
         effective_source_text = f"{prefix}\n\n{effective_source_text}" if effective_source_text.strip() else prefix
+        if config.target_lang == TargetLang.AR and expected_ar_tokens is not None:
+            page_metadata["ar_locked_tokens_expected"] = int(len(resolved_expected_tokens))
     if config.target_lang == TargetLang.AR and effective_source_text.strip() and expected_ar_tokens is None:
         effective_source_text = pretokenize_arabic_source(effective_source_text)
         resolved_expected_tokens = [
