@@ -14,10 +14,12 @@ from .arabic_pre_tokenize import extract_locked_tokens
 from .docx_writer import sanitize_bidi_controls, unwrap_internal_placeholders
 from .output_normalize import normalize_output_text_with_stats
 from .translation_audit import (
+    _CASE_NUMBER_RE,
     find_missing_exact_identifiers,
     find_missing_legal_articles,
     find_numbered_sequence_gaps,
     normalize_audit_text,
+    ocr_case_number_key,
 )
 from .translation_fidelity import FIDELITY_GUIDANCE
 from .types import TargetLang
@@ -925,25 +927,59 @@ def audit_page_peripheral_coverage(
 
 _OCR_SLASH_CONFUSION_CHARS = frozenset({"1", "l", "I", "|"})
 _OCR_ZERO_CONFUSION_RE = re.compile(r"(?<=\d)[Oo]+|(?<=\d[hH])[Oo]+|[Oo]+(?=\d)")
+_OCR_ORDINAL_MARKER_TOKENS = frozenset({"art.0", "arts.0", "n.0", "n.o", "art.o", "arts.o"})
 
 
-def _is_ocr_token_satisfied_in_target(token: str, normalized_target: str, *, source_is_ocr: bool) -> bool:
-    """Check whether an expected AR locked token (or exact single-glyph OCR confusion repair) appears in output."""
+def _is_ocr_token_satisfied_in_target(
+    token: str,
+    normalized_target: str,
+    *,
+    source_is_ocr: bool,
+    normalized_source: str = "",
+) -> bool:
+    """Check whether an expected AR locked token (or exact visual OCR repair) appears in output."""
     tok_norm = normalize_audit_text(token)
     if not tok_norm:
         return True
     if tok_norm in normalized_target:
         return True
-    slash_collapsed = re.sub(r"\s*/\s*", "/", tok_norm)
+    tok_trimmed = tok_norm.rstrip(".,;:")
+    if not tok_trimmed:
+        return True
+    if tok_trimmed in normalized_target:
+        return True
+    slash_collapsed = re.sub(r"\s*/\s*", "/", tok_trimmed)
     if slash_collapsed in normalized_target:
         return True
     if not source_is_ocr:
         return False
 
-    bases = [tok_norm]
-    if any(ch.isdigit() for ch in tok_norm):
-        o_repaired = _OCR_ZERO_CONFUSION_RE.sub(lambda m: "0" * len(m.group(0)), tok_norm)
-        if o_repaired != tok_norm:
+    if tok_trimmed.lower() in _OCR_ORDINAL_MARKER_TOKENS:
+        return True
+
+    if re.fullmatch(r"\d{1,4}\.0", tok_trimmed):
+        return bool(re.search(rf"(?<!\d){re.escape(tok_trimmed[:-2])}(?!\d)", normalized_target))
+
+    if (
+        re.fullmatch(r"\d{2,3}0", tok_trimmed)
+        and normalized_source
+        and re.search(
+            rf"\barts?\.?\s*[º°0o]?\s*(?:[\w,.\s]{{0,20}})?{re.escape(tok_trimmed)}\b",
+            normalized_source,
+            re.IGNORECASE,
+        )
+    ):
+        return bool(re.search(rf"(?<!\d){re.escape(tok_trimmed[:-1])}(?!\d)", normalized_target))
+
+    src_case_key = ocr_case_number_key(tok_trimmed)
+    if src_case_key is not None:
+        if any(ocr_case_number_key(m) == src_case_key for m in _CASE_NUMBER_RE.findall(normalized_target)):
+            return True
+
+    bases = [tok_trimmed]
+    if any(ch.isdigit() for ch in tok_trimmed):
+        o_repaired = _OCR_ZERO_CONFUSION_RE.sub(lambda m: "0" * len(m.group(0)), tok_trimmed)
+        if o_repaired != tok_trimmed:
             if o_repaired in normalized_target:
                 return True
             bases.append(o_repaired)
@@ -1103,7 +1139,11 @@ def parse_and_validate_structural_page(
             )
 
     if source_text.strip():
-        missing_exact = find_missing_exact_identifiers(source_text, unwrapped_flat)
+        missing_exact = find_missing_exact_identifiers(
+            source_text,
+            unwrapped_flat,
+            source_is_ocr=source_is_ocr,
+        )
         if missing_exact:
             missing_vals: list[str] = []
             for vals in missing_exact.values():
@@ -1177,13 +1217,19 @@ def parse_and_validate_structural_page(
                 retry_kind="ar_tokens",
                 details={"reason": res.reason or "", "kind": res.kind or "", **(res.details or {})},
             )
+        normalized_source = normalize_audit_text(source_text) if source_text.strip() else ""
         missing_high_signal = [
             tok
             for tok in expected_tokens_list
             if len(tok) >= 4
             and (any(ch.isdigit() for ch in tok) or "@" in tok or "/" in tok)
             and " " not in tok
-            and not _is_ocr_token_satisfied_in_target(tok, normalized_target, source_is_ocr=source_is_ocr)
+            and not _is_ocr_token_satisfied_in_target(
+                tok,
+                normalized_target,
+                source_is_ocr=source_is_ocr,
+                normalized_source=normalized_source,
+            )
         ]
         if missing_high_signal:
             raise StructuralValidationError(

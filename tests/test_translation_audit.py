@@ -219,3 +219,40 @@ def test_audit_structural_bundles_detects_omitted_peripheral_footer_note_and_all
     )
     good_report = audit_structural_bundles([StructuralPageBundle(1, fixed_doc)], source_peripheral_by_page=periph)
     assert good_report["peripheral_omission_count"] == 0
+
+
+def test_ocr_visual_authority_exact_identifiers_and_article_zero_filtering() -> None:
+    from legalpdf_translate.translation_audit import (
+        extract_legal_article_numbers,
+        find_missing_exact_identifiers,
+    )
+
+    # OCR `art.0` must not emit nonexistent article "0"
+    assert extract_legal_article_numbers("Nos termos do art.0 2830 e art. 196.º.") == ["196"]
+    assert extract_legal_article_numbers("Nos termos do art.0 2830 do CPP.") == []
+
+    ocr_src = (
+        "Processo n.º 101/26.5GACIJB data 14-10-2026 postal 7800-597 "
+        "email beja.ministeriopublico@tribunais.org.pt !lntervenienteFiliação! !lntervenienteNlF!"
+    )
+    accurate_tgt = (
+        "القضية 101/26.5GACUB بتاريخ 14-10-2026 الرمز 7800-597 "
+        "البريد beja.ministeriopublico@tribunais.org.pt !IntervenienteFiliação! !IntervenienteNIF!"
+    )
+    # Non-OCR mode stays strict
+    strict_missing = find_missing_exact_identifiers(ocr_src, accurate_tgt, source_is_ocr=False)
+    assert "case_numbers" in strict_missing
+    assert "citius_placeholders" in strict_missing
+
+    # OCR visual-authority mode accepts IJ<->U case suffix and l<->I Citius placeholders
+    assert find_missing_exact_identifiers(ocr_src, accurate_tgt, source_is_ocr=True) == {}
+
+    # Different numeric prefix or omitted date/postal/email still fail even with source_is_ocr=True
+    wrong_prefix = accurate_tgt.replace("101/26.5GACUB", "102/26.5GACUB")
+    assert "case_numbers" in find_missing_exact_identifiers(ocr_src, wrong_prefix, source_is_ocr=True)
+    missing_date = accurate_tgt.replace("14-10-2026", "01-01-2026")
+    assert "dates" in find_missing_exact_identifiers(ocr_src, missing_date, source_is_ocr=True)
+    missing_postal = accurate_tgt.replace("7800-597", "7000-000")
+    assert "postal_codes" in find_missing_exact_identifiers(ocr_src, missing_postal, source_is_ocr=True)
+    missing_email = accurate_tgt.replace("beja.ministeriopublico@tribunais.org.pt", "other@tribunais.org.pt")
+    assert "emails" in find_missing_exact_identifiers(ocr_src, missing_email, source_is_ocr=True)
