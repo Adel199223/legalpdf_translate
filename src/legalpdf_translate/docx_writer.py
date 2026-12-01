@@ -26,6 +26,9 @@ from docx.shared import Cm, Pt, RGBColor
 from .types import TargetLang
 
 _LRM = "\u200e"
+_RLM = "\u200f"
+_RTL_BULLET_PREFIX_RE = re.compile(r"^(?P<prefix>\s*[-–—•▪]\s+)(?P<rest>.+?)(?P<eol>\r?\n)?$")
+_RTL_TRAIL_PUNCT_RE = re.compile(r"(?P<core>.+?)(?P<punct>[.;:,!?؛،]+)\s*$")
 _RTL_LANG_BIDI_CODES = {
     "AR": "ar-SA",
     "HE": "he-IL",
@@ -183,6 +186,33 @@ def _keep_latin_composite_spaces_ltr(segments: list[tuple[str, str]]) -> list[tu
                 result[separator] = ("ltr", result[separator][1])
         index = end + 1
     return _merge_directional_runs(result)
+
+
+def _keep_hyphen_joined_ltr_tokens_ltr(segments: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Keep bare hyphenated LTR compound tokens (e.g. `08-01-2026`, `54-68-Já`, `82-A`) in one LTR run."""
+    result: list[tuple[str, str]] = []
+    index = 0
+    while index < len(segments):
+        kind, chunk = segments[index]
+        if kind != "ltr":
+            result.append((kind, chunk))
+            index += 1
+            continue
+        while (
+            index + 2 < len(segments)
+            and segments[index + 1][0] != "ltr"
+            and segments[index + 1][1] in {"-", "\u2011"}
+            and segments[index + 2][0] == "ltr"
+        ):
+            prev_vis = sanitize_bidi_controls(chunk)
+            next_vis = sanitize_bidi_controls(segments[index + 2][1])
+            if not (prev_vis and next_vis and prev_vis[-1].isalnum() and next_vis[0].isalnum()):
+                break
+            chunk = f"{chunk}{segments[index + 1][1]}{segments[index + 2][1]}"
+            index += 2
+        result.append(("ltr", chunk))
+        index += 1
+    return result
 
 
 def _segment_directional_runs(text: str) -> tuple[list[tuple[str, str]], bool]:
@@ -475,7 +505,10 @@ def _segment_rtl_placeholder_aware_line(
         pieces.extend(tail_runs)
 
     merged_segments = _keep_latin_composite_spaces_ltr(
-        _merge_directional_runs(_keep_clock_separators_ltr(pieces)))
+        _keep_hyphen_joined_ltr_tokens_ltr(
+            _merge_directional_runs(_keep_clock_separators_ltr(pieces))
+        )
+    )
     has_rtl = any(kind == "rtl" for kind, _ in merged_segments)
     has_ltr = any(kind == "ltr" for kind, _ in merged_segments)
     if has_rtl and has_ltr:
@@ -523,13 +556,32 @@ def _segment_rtl_placeholder_aware_runs(
             unwrapped = unwrap_internal_placeholders(line)
             if strip_bidi_controls:
                 unwrapped = sanitize_bidi_controls(unwrapped)
-            pieces.append(("ltr", unwrapped))
+            bullet_match = _RTL_BULLET_PREFIX_RE.match(unwrapped)
+            if bullet_match:
+                prefix = bullet_match.group("prefix")
+                rest = bullet_match.group("rest")
+                eol = bullet_match.group("eol") or ""
+                trail_match = _RTL_TRAIL_PUNCT_RE.match(rest)
+                core_part = trail_match.group("core") if trail_match else rest
+                trail_punct = f"{trail_match.group('punct') if trail_match else ''}{eol}"
+                core_runs, _ = _segment_rtl_placeholder_aware_line(
+                    core_part,
+                    strip_bidi_controls=strip_bidi_controls,
+                )
+                pieces.append(("rtl", prefix))
+                pieces.extend(core_runs or [("ltr", core_part)])
+                if trail_punct:
+                    pieces.append(("rtl", trail_punct))
+            else:
+                pieces.append(("ltr", unwrapped))
         else:
             line_runs, _ = _segment_rtl_placeholder_aware_line(
                 line, strip_bidi_controls=strip_bidi_controls,
             )
             pieces.extend(line_runs)
-    pieces = _keep_phone_triplet_spaces_ltr(_keep_numeric_slash_separators_ltr(pieces))
+    pieces = _keep_hyphen_joined_ltr_tokens_ltr(
+        _keep_phone_triplet_spaces_ltr(_keep_numeric_slash_separators_ltr(pieces))
+    )
     kinds = {kind for kind, _ in pieces}
     return pieces, "rtl" in kinds and "ltr" in kinds
 
@@ -1262,11 +1314,27 @@ def _append_block_text(paragraph, text: str, *, lang: TargetLang | str, strip_bi
     else:
         runs, mixed = [("ltr", sanitize_bidi_controls(text) if strip_bidi_controls else text)], False
     count = 0
-    for kind, chunk in runs:
+    for idx, (kind, chunk) in enumerate(runs):
         if not chunk:
             continue
         if kind == "ltr" and mixed:
             chunk = _wrap_ltr_run_with_lrm(chunk)
+        elif rtl and mixed and kind == "rtl":
+            if (
+                idx == 0
+                and idx + 1 < len(runs)
+                and runs[idx + 1][0] == "ltr"
+                and re.fullmatch(r"\s*[-–—•▪]\s*", chunk)
+                and _RLM not in chunk
+            ):
+                chunk = f"{chunk}{_RLM}"
+            elif (
+                idx > 0
+                and runs[idx - 1][0] == "ltr"
+                and re.fullmatch(r"[\s.;:,!?؛،]+", chunk)
+                and _RLM not in chunk
+            ):
+                chunk = f"{_RLM}{chunk}"
         run = paragraph.add_run(chunk)
         _set_font_properties(run, name=name, size=size)
         if bold:

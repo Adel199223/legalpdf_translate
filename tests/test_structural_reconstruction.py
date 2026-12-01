@@ -2451,3 +2451,240 @@ def test_ocr_visual_authority_blocks_noisy_token_override_and_retry_echo() -> No
                 source_is_ocr=True,
             )
         assert exc.value.code == expected_code
+
+
+def test_ocr_ordinal_chain_passes_attempt_1_without_dot_zero() -> None:
+    from legalpdf_translate.gemini_structural_schema import StructuralValidationError, parse_and_validate_structural_page
+
+    ocr_src = (
+        "Processo 10/26.8PBBJA. Em cumprimento do disposto no artigo 64.0, n.0 3, do Código de Processo Penal, "
+        "nos termos do artigo 64.0, n.0 4 e dos artigos 16.0, n.0 2, alínea b), e 283.0, n.0s 1 e 2. "
+        "TAS 1,701 g/L."
+    )
+    clean_ar_json = json.dumps(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": False,
+            "continuation_from_previous": True,
+            "regions": [
+                {
+                    "kind": "flow_block",
+                    "flow_items": [
+                        {
+                            "text": (
+                                "القضية [[10/26.8PBBJA]]. عملاً بأحكام المادة [[64]]، رقم [[3]]، والمادة [[64]] رقم [[4]]، "
+                                "والمادتين [[16]]، رقم [[2]]، الفقرة ([[b]])، و [[283]]، رقمي [[1]] و [[2]]، "
+                                "من قانون الإجراءات الجنائية بنسبة كحول [[1,701]] غرام/لتر."
+                            )
+                        }
+                    ],
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    doc, flat_text, _ = parse_and_validate_structural_page(
+        clean_ar_json,
+        lang=TargetLang.AR,
+        source_text=ocr_src,
+        expected_ar_tokens=["10/26.8PBBJA", "64.0", "16.0", "283.0", "1,701"],
+        source_is_ocr=True,
+    )
+    assert doc.continuation_from_previous is True
+    assert "64.0" not in flat_text and "16.0" not in flat_text and "283.0" not in flat_text
+    assert "64" in flat_text and "16" in flat_text and "283" in flat_text and "1,701" in flat_text
+
+    # Omitting an article from the multi-article chain (283) must still fail validation
+    with pytest.raises(StructuralValidationError) as miss_exc:
+        parse_and_validate_structural_page(
+            clean_ar_json.replace("[[283]]", "[[999]]"),
+            lang=TargetLang.AR,
+            source_text=ocr_src,
+            expected_ar_tokens=["10/26.8PBBJA", "64.0", "16.0", "283.0", "1,701"],
+            source_is_ocr=True,
+        )
+    assert miss_exc.value.code == "incomplete_source_identifiers"
+    assert "283" in miss_exc.value.details.get("missing_legal_articles", [])
+
+
+def test_continuation_footer_placement_and_running_header_deduplication(tmp_path: Path) -> None:
+    from zipfile import ZipFile
+    from legalpdf_translate.gemini_structural_schema import (
+        FooterStationerySpec,
+        HeaderStationerySpec,
+        MetadataBandCellSpec,
+        PageRegionSpec,
+        PageStructuralDocument,
+        StyledParagraph,
+    )
+    from legalpdf_translate.structural_docx_assembler import StructuralPageBundle, assemble_structural_docx
+
+    p1 = StructuralPageBundle(
+        1,
+        PageStructuralDocument(
+            page_archetype="despacho",
+            document_starts_here=True,
+            continuation_from_previous=False,
+            header_stationery=HeaderStationerySpec(
+                present=True,
+                style="court_despacho_stationery",
+                top_left_stamp_lines=["تم التوقيع بتاريخ [[05-03-2025]]"],
+                center_institution_lines=[
+                    "النيابة العامة - نيابة الجمهورية لدائرة [[Beja]] ([[Ministério Público - Procuradoria da República da Comarca de Beja]])",
+                    "المجلس الأعلى (PGR)",
+                ],
+                sub_line="[[Largo Eng. Duarte Pacheco]]",
+            ),
+            footer_stationery=FooterStationerySpec(present=False),
+            regions=[
+                PageRegionSpec(
+                    kind="metadata_rule_band",
+                    metadata_cells=[
+                        MetadataBandCellSpec(paragraphs=[StyledParagraph(text="القضية: [[480/23.6GCBJA]]")]),
+                        MetadataBandCellSpec(paragraphs=[StyledParagraph(text="المرجع: [[35149566]]")]),
+                    ],
+                ),
+                PageRegionSpec(
+                    kind="flow_block",
+                    flow_items=[
+                        StyledParagraph(item_type="heading_1", text="تحقيق"),
+                        StyledParagraph(text="الفقرة الأولى من لائحة الاتهام."),
+                    ],
+                ),
+            ],
+        ),
+    )
+    # Page 2 has repeated القضية/المرجع placed mistakenly into top_left_stamp_lines + body mention of the case number
+    p2 = StructuralPageBundle(
+        2,
+        PageStructuralDocument(
+            page_archetype="despacho",
+            document_starts_here=False,
+            continuation_from_previous=True,
+            header_stationery=HeaderStationerySpec(
+                present=True,
+                style="court_despacho_stationery",
+                top_left_stamp_lines=["القضية: [[480/23.6GCBJA]]", "المرجع: [[35149566]]"],
+                center_institution_lines=["النيابة العامة - نيابة الجمهورية لدائرة [[Beja]]"],
+            ),
+            footer_stationery=FooterStationerySpec(present=False),
+            regions=[
+                PageRegionSpec(
+                    kind="flow_block",
+                    flow_items=[
+                        StyledParagraph(text="وفي صلب الدعوى رقم [[480/23.6GCBJA]] والمرجع [[35149566]] يثبت ارتكاب المتهم للفعل."),
+                    ],
+                )
+            ],
+        ),
+    )
+    # Page 3 has a page-specific closing note in footer_stationery (NOT present on P1/P2/P4)
+    closing_note = "نص مُعدّ بواسطة الحاسوب وتمت مراجعته بالكامل من قِبل الموقِّعة في التاريخ المثبت في التوقيع الإلكتروني."
+    p3 = StructuralPageBundle(
+        3,
+        PageStructuralDocument(
+            page_archetype="despacho",
+            document_starts_here=False,
+            continuation_from_previous=True,
+            header_stationery=HeaderStationerySpec(present=True, style="court_despacho_stationery"),
+            footer_stationery=FooterStationerySpec(present=True, legal_note=closing_note),
+            regions=[
+                PageRegionSpec(
+                    kind="flow_block",
+                    flow_items=[StyledParagraph(text="يُعمل بأحكام المادة [[283]] رقم [[5]].")],
+                )
+            ],
+        ),
+    )
+    # Page 4 has leaked leading running headers + legitimate new different-case mention + closing signature
+    p4 = StructuralPageBundle(
+        4,
+        PageStructuralDocument(
+            page_archetype="despacho",
+            document_starts_here=False,
+            continuation_from_previous=True,
+            header_stationery=HeaderStationerySpec(present=True, style="court_despacho_stationery"),
+            footer_stationery=FooterStationerySpec(present=False),
+            regions=[
+                PageRegionSpec(
+                    kind="flow_block",
+                    flow_items=[
+                        StyledParagraph(text="القضية: [[480/23.6GCBJA]]"),
+                        StyledParagraph(text="المرجع: [[35149566]]"),
+                        StyledParagraph(item_type="heading_1", text="التحقيق"),
+                        StyledParagraph(text="القضية المرتبطة: [[999/25.0ZZTST]]"),
+                        StyledParagraph(item_type="signature_block", text="[[Beja]]، وكيلة الجمهورية"),
+                    ],
+                )
+            ],
+        ),
+    )
+    out = tmp_path / "doc_c_dedup.docx"
+    assemble_structural_docx([p1, p2, p3, p4], out, lang=TargetLang.AR, page_breaks=True)
+
+    with ZipFile(out) as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8")
+        hdr_xml = "\n".join(zf.read(n).decode("utf-8") for n in zf.namelist() if "header" in n)
+        ftr_xml = "\n".join(zf.read(n).decode("utf-8") for n in zf.namelist() if "footer" in n)
+
+    # 1. Page 3 closing note must NOT be hoisted into footer*.xml, and must appear AFTER Page 3 body and BEFORE Page 4 signature
+    assert "نص مُعدّ بواسطة الحاسوب" not in ftr_xml
+    idx_p3 = doc_xml.index("283")
+    idx_note = doc_xml.index("نص مُعدّ بواسطة الحاسوب")
+    idx_sig = doc_xml.index("وكيلة الجمهورية")
+    assert idx_p3 < idx_note < idx_sig
+
+    # 2. Repeated running headers from P2 top_left_stamp_lines and P4 leading items are removed; body prose & unique case survive
+    assert "وفي صلب الدعوى رقم" in doc_xml
+    assert "999/25.0ZZTST" in doc_xml
+    assert doc_xml.count("35149566") == 2  # Once in P1 metadata_rule_band, once inside P2 legitimate body prose
+    assert "التحقيق" not in doc_xml
+
+    # 3. Redundant parenthesized Portuguese court gloss is removed while (PGR) acronym stays intact; no forced page breaks
+    import re
+    hdr_plain = re.sub(r"<[^>]+>", "", hdr_xml).replace("\u200e", "").replace("\u200f", "")
+    assert "Ministério Público - Procuradoria da República da Comarca de Beja" not in hdr_plain
+    assert "(PGR)" in hdr_plain
+    assert 'w:type="page"' not in doc_xml
+
+
+def test_list_bullet_visible_glyph_license_plate_and_footnote_cohesion(tmp_path: Path) -> None:
+    from zipfile import ZipFile
+    from legalpdf_translate.gemini_structural_schema import PageRegionSpec, PageStructuralDocument, StyledParagraph
+    from legalpdf_translate.structural_docx_assembler import StructuralPageBundle, assemble_structural_docx
+
+    bundle = StructuralPageBundle(
+        1,
+        PageStructuralDocument(
+            page_archetype="citius_notification",
+            document_starts_here=True,
+            regions=[
+                PageRegionSpec(
+                    kind="two_col_panel",
+                    left_items=[StyledParagraph(item_type="list_bullet", indent_style="hanging", text="استخدم أداة المحاكاة")],
+                    right_items=[StyledParagraph(item_type="list_bullet", indent_style="hanging", text="- عنصر مسبوق بشرطة")],
+                ),
+                PageRegionSpec(
+                    kind="flow_block",
+                    flow_items=[
+                        StyledParagraph(text="تحمل لوحة التسجيل [[54-68]]-[[Já]] وبتاريخ [[08-01]]-[[2026]]."),
+                        StyledParagraph(item_type="horizontal_rule", text=""),
+                        StyledParagraph(size_role="footnote", text="[[1]] حجم عمل كبير:"),
+                        StyledParagraph(item_type="list_bullet", size_role="footnote", text="— البند الأول"),
+                        StyledParagraph(item_type="list_bullet", size_role="footnote", text="— البند الأخير"),
+                    ],
+                ),
+            ],
+        ),
+    )
+    out = tmp_path / "bullets_and_footnote.docx"
+    assemble_structural_docx([bundle], out, lang=TargetLang.AR, page_breaks=False)
+
+    with ZipFile(out) as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8")
+
+    # list_bullet without marker gains "• "; item starting with "-" does not gain "• "
+    assert "• استخدم" in doc_xml or "• </w:t>" in doc_xml
+    assert "• - عنصر" not in doc_xml
+    assert "54‑68‑Já" in doc_xml or ("<w:noBreakHyphen/>" in doc_xml and "54" in doc_xml and "Já" in doc_xml)
+    assert "w:keepNext" in doc_xml

@@ -19,13 +19,16 @@ from docx.shared import Cm, Pt, RGBColor
 
 from .docx_writer import (
     _LRM,
+    _RLM,
     _append_block_text,
     _classify_directional_char,
     _ensure_primary_compatibility_mode15,
     _is_rtl_target_lang,
     _set_ltr_run_props,
+    _set_rtl_run_props,
     _set_rtl_visual_alignment,
     _verify_docx_visible_content,
+    sanitize_bidi_controls,
     save_document_atomic,
     unwrap_internal_placeholders,
 )
@@ -52,6 +55,9 @@ _ATOMIC_HYPHEN_PATTERNS = (
     re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),
     re.compile(r"\b\d{4}-\d{3}\b"),
     re.compile(r"\b\d{1,4}-[A-Za-z]\b"),
+    re.compile(r"\b\d{2}-\d{2}-[A-Za-zÀ-ÿ]{2}\b"),
+    re.compile(r"\b[A-Za-zÀ-ÿ]{2}-\d{2}-[A-Za-zÀ-ÿ]{2}\b"),
+    re.compile(r"\b\d{2}-[A-Za-zÀ-ÿ]{2}-\d{2}\b"),
 )
 _GLUED_WAW_RE = re.compile(
     r"(^|[\s،,؛;(«\"])و(?=([\u2066\u2067\u2068]?\[\[[A-Za-zÀ-ÖØ-öø-ÿ]|[A-Za-zÀ-ÖØ-öø-ÿ]))"
@@ -185,10 +191,24 @@ def _estimate_generated_section_pages(
     return max(1, total_pages)
 
 
+_SPLIT_WRAPPER_HYPHEN = r"(?:\u2069?\]\])?-(?:\u2066?\[\[)?"
+_CROSS_TOKEN_ATOMIC_HYPHEN_PATTERNS = (
+    re.compile(rf"(?<!\d)\d{{1,2}}{_SPLIT_WRAPPER_HYPHEN}\d{{1,2}}{_SPLIT_WRAPPER_HYPHEN}\d{{2,4}}(?!\d)"),
+    re.compile(rf"(?<!\d)\d{{4}}{_SPLIT_WRAPPER_HYPHEN}\d{{2}}{_SPLIT_WRAPPER_HYPHEN}\d{{2}}(?!\d)"),
+    re.compile(rf"(?<!\d)\d{{4}}{_SPLIT_WRAPPER_HYPHEN}\d{{3}}(?!\d)"),
+    re.compile(rf"(?<!\d)\d{{1,4}}{_SPLIT_WRAPPER_HYPHEN}[A-Za-z](?![A-Za-z])"),
+    re.compile(rf"(?<!\d)\d{{2}}{_SPLIT_WRAPPER_HYPHEN}\d{{2}}{_SPLIT_WRAPPER_HYPHEN}[A-Za-zÀ-ÿ]{{2}}(?![A-Za-zÀ-ÿ])"),
+    re.compile(rf"(?<![A-Za-zÀ-ÿ])[A-Za-zÀ-ÿ]{{2}}{_SPLIT_WRAPPER_HYPHEN}\d{{2}}{_SPLIT_WRAPPER_HYPHEN}[A-Za-zÀ-ÿ]{{2}}(?![A-Za-zÀ-ÿ])"),
+    re.compile(rf"(?<!\d)\d{{2}}{_SPLIT_WRAPPER_HYPHEN}[A-Za-zÀ-ÿ]{{2}}{_SPLIT_WRAPPER_HYPHEN}\d{{2}}(?!\d)"),
+)
+
+
 def _protect_atomic_hyphens(text: str) -> str:
-    """Replace ASCII hyphens with Unicode U+2011 inside dates, postcodes, and article suffixes."""
+    """Replace ASCII hyphens with Unicode U+2011 inside dates, postcodes, plates, and article suffixes."""
     out = text
     for pattern in _ATOMIC_HYPHEN_PATTERNS:
+        out = pattern.sub(lambda m: m.group(0).replace("-", _NON_BREAKING_HYPHEN), out)
+    for pattern in _CROSS_TOKEN_ATOMIC_HYPHEN_PATTERNS:
         out = pattern.sub(lambda m: m.group(0).replace("-", _NON_BREAKING_HYPHEN), out)
     return out
 
@@ -536,6 +556,9 @@ def _set_paragraph_alignment(
     paragraph.alignment = _alignment_enum(align, rtl=False, explicit_override=explicit_override)
 
 
+_BULLET_PREFIX_RE = re.compile(r"^[•▪◦‣⁃\-–—*]\s*")
+
+
 def _render_styled_paragraph(
     paragraph,
     spec: StyledParagraph,
@@ -547,6 +570,7 @@ def _render_styled_paragraph(
     in_table_cell: bool = False,
     compact: bool = False,
     allow_physical_left: bool = False,
+    force_keep_with_next: bool = False,
 ) -> None:
     rtl = _is_rtl_target_lang(lang)
     _set_paragraph_bidi(paragraph, rtl=rtl)
@@ -568,6 +592,8 @@ def _render_styled_paragraph(
         pfmt.space_before = Pt(0)
         pfmt.space_after = Pt(2)
         pfmt.line_spacing = Pt(2.0)
+        if spec.keep_with_next or force_keep_with_next:
+            pfmt.keep_with_next = True
         _set_paragraph_borders(paragraph, "bottom")
         r = paragraph.add_run("")
         _apply_run_typography(r, font_name=font_name, size_pt=1.0)
@@ -588,9 +614,14 @@ def _render_styled_paragraph(
         indent_cm = spec.first_line_indent_cm if spec.first_line_indent_cm > 0 else 1.25
         pfmt.first_line_indent = Cm(indent_cm)
     elif spec.indent_style == "hanging":
-        left_cm = spec.left_indent_cm if spec.left_indent_cm > 0 else 1.2
-        pfmt.left_indent = Cm(left_cm)
-        pfmt.first_line_indent = Cm(-0.55)
+        if in_table_cell:
+            left_cm = spec.left_indent_cm if 0 < spec.left_indent_cm <= 0.7 else 0.55
+            pfmt.left_indent = Cm(left_cm)
+            pfmt.first_line_indent = Cm(-0.35)
+        else:
+            left_cm = spec.left_indent_cm if spec.left_indent_cm > 0 else 1.2
+            pfmt.left_indent = Cm(left_cm)
+            pfmt.first_line_indent = Cm(-0.55)
     elif spec.indent_style == "left_block":
         left_cm = spec.left_indent_cm if spec.left_indent_cm > 0 else 1.5
         pfmt.left_indent = Cm(left_cm)
@@ -617,12 +648,17 @@ def _render_styled_paragraph(
         pfmt.space_after = Pt(2 if compact else 4)
         pfmt.line_spacing = 1.08 if compact else 1.12
         pfmt.keep_together = True
+    elif spec.size_role == "footnote":
+        pfmt.space_before = Pt(0)
+        pfmt.space_after = Pt(1.5)
+        pfmt.line_spacing = 1.05
+        pfmt.widow_control = True
     else:
         pfmt.space_before = Pt(0)
         pfmt.space_after = Pt((2.5 if compact else 4) if spec.item_type in {"list_bullet", "list_number"} else (3.0 if compact else 5))
         pfmt.line_spacing = 1.08 if compact else 1.15
 
-    if spec.keep_with_next:
+    if spec.keep_with_next or force_keep_with_next:
         pfmt.keep_with_next = True
 
     border = spec.border
@@ -640,6 +676,20 @@ def _render_styled_paragraph(
     )
 
     runs_list = spec.effective_runs()
+    if (
+        spec.item_type == "list_bullet"
+        and plain_para_check
+        and not _BULLET_PREFIX_RE.match(plain_para_check)
+    ):
+        first_dir = next(
+            (d for d in (_classify_directional_char(ch) for ch in plain_para_check) if d in {"rtl", "ltr"}),
+            "",
+        )
+        bullet_text = f"• {_RLM}" if (rtl and first_dir == "ltr") else "• "
+        bullet_run = paragraph.add_run(bullet_text)
+        _apply_run_typography(bullet_run, font_name=font_name, size_pt=size_pt)
+        if rtl:
+            _set_rtl_run_props(bullet_run, bidi_lang="ar-SA")
     for run_idx, run_spec in enumerate(runs_list):
         plain_run = unwrap_internal_placeholders(run_spec.text)
         if not plain_run.strip():
@@ -847,6 +897,29 @@ def _usable_header_crest(crest_asset: HeaderCrestAsset | None) -> HeaderCrestAss
     return None
 
 
+_PT_INSTITUTION_GLOSS_RE = re.compile(
+    r"\b(?:minist[eé]rio|tribunal|procuradoria|ju[ií]zo|rep[uú]blica|comarca|"
+    r"pol[ií]cia|guarda|sec[cç][aã]o|dire[cç][aã]o|instituto|conservat[oó]ria)\b",
+    re.IGNORECASE,
+)
+_TRAILING_PAREN_GLOSS_RE = re.compile(r"\s*\(([^()]{8,})\)\s*$")
+
+
+def _clean_redundant_rtl_institution_gloss(line: str) -> str:
+    """Strip redundant trailing parenthesized Portuguese institution names from Arabic header lines."""
+    raw = str(line or "")
+    match = _TRAILING_PAREN_GLOSS_RE.search(raw)
+    if not match:
+        return raw
+    prefix_plain = sanitize_bidi_controls(unwrap_internal_placeholders(raw[: match.start()]))
+    if not any("\u0600" <= ch <= "\u06ff" for ch in prefix_plain):
+        return raw
+    inner_plain = " ".join(sanitize_bidi_controls(unwrap_internal_placeholders(match.group(1))).split()).strip()
+    if len(inner_plain.split()) < 3 or not _PT_INSTITUTION_GLOSS_RE.search(inner_plain):
+        return raw
+    return raw[: match.start()].rstrip()
+
+
 def _render_stationery_header(
     section,
     header_spec: HeaderStationerySpec,
@@ -865,9 +938,14 @@ def _render_stationery_header(
 
     _ = crest_asset
     rtl = _is_rtl_target_lang(lang)
+    center_lines = (
+        [_clean_redundant_rtl_institution_gloss(ln) for ln in header_spec.center_institution_lines]
+        if rtl
+        else list(header_spec.center_institution_lines)
+    )
     has_left_stamp = bool(header_spec.top_left_stamp_lines)
     has_center_block = bool(
-        header_spec.center_institution_lines
+        center_lines
         or header_spec.sub_line
     )
 
@@ -875,7 +953,7 @@ def _render_stationery_header(
         # Clear default paragraph only visually by keeping compact 1x3 layout table
         p0 = target_part.paragraphs[0]
         p0._element.getparent().remove(p0._element)
-        widths = _normalize_col_widths_twips([28, 44, 28], 3, usable_width_twips)
+        widths = _normalize_col_widths_twips([25, 50, 25], 3, usable_width_twips)
         table = target_part.add_table(rows=1, cols=3, width=Pt(usable_width_twips / _MARGIN_TWIPS_PER_PT))
         _configure_table_grid(
             table,
@@ -906,7 +984,7 @@ def _render_stationery_header(
         center_cell = table.cell(0, 1)
         center_cell.vertical_alignment = WD_ALIGN_VERTICAL.TOP
         need_first = True
-        for idx, line in enumerate(header_spec.center_institution_lines):
+        for idx, line in enumerate(center_lines):
             p = center_cell.paragraphs[0] if need_first else center_cell.add_paragraph()
             need_first = False
             _set_paragraph_bidi(p, rtl=rtl)
@@ -936,7 +1014,7 @@ def _render_stationery_header(
         return
 
     need_first = True
-    for idx, line in enumerate(header_spec.center_institution_lines):
+    for idx, line in enumerate(center_lines):
         p = target_part.paragraphs[0] if need_first else target_part.add_paragraph()
         need_first = False
         _set_paragraph_bidi(p, rtl=rtl)
@@ -1306,7 +1384,31 @@ def _render_region(
         return
 
     # Default: flow_block
-    for item in region.flow_items:
+    flow_items = list(region.flow_items)
+    footnote_keep_indices: set[int] = set()
+    idx = 0
+    while idx < len(flow_items):
+        item = flow_items[idx]
+        if (
+            item.item_type == "horizontal_rule"
+            and idx + 1 < len(flow_items)
+            and flow_items[idx + 1].size_role == "footnote"
+        ):
+            footnote_keep_indices.add(idx)
+            idx += 1
+            continue
+        if item.size_role == "footnote":
+            end = idx + 1
+            while end < len(flow_items) and flow_items[end].size_role == "footnote":
+                end += 1
+            if end - idx >= 2:
+                footnote_keep_indices.add(idx)
+                footnote_keep_indices.add(end - 2)
+            idx = end
+            continue
+        idx += 1
+
+    for idx, item in enumerate(flow_items):
         p = document.add_paragraph("")
         _render_styled_paragraph(
             p,
@@ -1317,6 +1419,7 @@ def _render_region(
             sizes_map=sizes_map,
             in_table_cell=False,
             compact=compact,
+            force_keep_with_next=(idx in footnote_keep_indices),
         )
 
 
@@ -1362,6 +1465,225 @@ def _strip_leading_continuation_banner(regions: list, *, archetype: str) -> tupl
             else:
                 remaining[0] = remaining[0].model_copy(update={"flow_items": items[1:]})
     return first, remaining
+
+
+_HEADER_CASE_CODE_RE = re.compile(r"\b\d{1,6}/\d{2}\.\d[A-Za-z0-9]{2,}\b")
+_HEADER_NUMERIC_ID_RE = re.compile(r"(?<!\d)\d{5,}(?!\d)")
+_RUNNING_HEADER_LABELED_ID_RE = re.compile(
+    r"^\s*(?:القضية|رقم\s+القضية|الملف|رقم\s+الملف|المرجع|رقم\s+المرجع|"
+    r"Processo|Proc\.?|Refer[êe]ncia|Ref\.?|Case|Reference|R[ée]f[ée]rence|NUIPC|NPP)\s*[:\-]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_header_id_tokens(text: str, *, allow_four_digit: bool = False) -> set[str]:
+    clean = " ".join(sanitize_bidi_controls(unwrap_internal_placeholders(text or "")).split()).strip()
+    if not clean:
+        return set()
+    tokens = {m.upper() for m in _HEADER_CASE_CODE_RE.findall(clean)}
+    tokens.update(_HEADER_NUMERIC_ID_RE.findall(clean))
+    if allow_four_digit:
+        tokens.update(re.findall(r"(?<!\d)\d{4,}(?!\d)", clean))
+    return tokens
+
+
+def _normalize_heading_cmp(text: str) -> str:
+    clean = " ".join(sanitize_bidi_controls(unwrap_internal_placeholders(text or "")).split()).strip()
+    clean = clean.rstrip(":").strip().casefold()
+    return clean
+
+
+def _strip_arabic_definite_article(text: str) -> str:
+    words = text.split()
+    if not words:
+        return text
+    stripped = [w[2:] if len(w) > 3 and w.startswith("ال") else w for w in words]
+    return " ".join(stripped)
+
+
+def _collect_section_header_context(
+    lead: StructuralPageBundle,
+    group: Sequence[StructuralPageBundle],
+) -> tuple[set[str], set[str], set[str]]:
+    seen_ids: set[str] = set()
+    seen_lines: set[str] = set()
+    seen_titles: set[str] = set()
+
+    lead_hs = lead.document.header_stationery
+    if lead_hs.present:
+        for ln in (*(lead_hs.top_left_stamp_lines or ()), *(lead_hs.center_institution_lines or ()), lead_hs.sub_line):
+            norm = _normalize_heading_cmp(ln)
+            if norm:
+                seen_lines.add(norm)
+            seen_ids.update(_extract_header_id_tokens(ln, allow_four_digit=bool(_RUNNING_HEADER_LABELED_ID_RE.match(norm))))
+
+    for reg_idx, reg in enumerate(lead.document.regions):
+        if reg.kind == "metadata_rule_band":
+            for cell in reg.metadata_cells:
+                for p in cell.paragraphs:
+                    txt = p.plain_text()
+                    seen_ids.update(_extract_header_id_tokens(txt, allow_four_digit=True))
+        elif reg.kind == "two_col_panel" and reg_idx == 0:
+            for p in (*(reg.left_items or ()), *(reg.right_items or ())):
+                txt = p.plain_text()
+                seen_ids.update(_extract_header_id_tokens(txt, allow_four_digit=bool(_RUNNING_HEADER_LABELED_ID_RE.match(txt.strip()))))
+        elif reg.kind == "flow_block":
+            for f_idx, p in enumerate(reg.flow_items):
+                if p.item_type == "title" or (p.item_type == "heading_1" and reg_idx <= 1 and f_idx == 0):
+                    norm = _normalize_heading_cmp(p.plain_text())
+                    if norm and len(norm.split()) <= 4:
+                        seen_titles.add(norm)
+                        seen_titles.add(_strip_arabic_definite_article(norm))
+
+    for member in group[1:]:
+        m_sub = getattr(member.document.header_stationery, "sub_line", "") or ""
+        for part in m_sub.split("|"):
+            norm = _normalize_heading_cmp(part)
+            if norm and len(norm.split()) <= 4 and not any(ch.isdigit() for ch in norm):
+                seen_titles.add(norm)
+                seen_titles.add(_strip_arabic_definite_article(norm))
+
+    return seen_ids, seen_titles, seen_lines
+
+
+def _is_repeated_running_header_line(
+    text: str,
+    *,
+    seen_ids: set[str],
+    seen_titles: set[str],
+    seen_lines: set[str],
+) -> bool:
+    plain = " ".join(sanitize_bidi_controls(unwrap_internal_placeholders(text or "")).split()).strip()
+    if not plain or len(plain) > 90 or len(plain.split()) > 10:
+        return False
+    if "|" in plain:
+        parts = [part.strip() for part in plain.split("|") if part.strip()]
+        if len(parts) >= 2 and all(
+            _is_repeated_running_header_line(part, seen_ids=seen_ids, seen_titles=seen_titles, seen_lines=seen_lines)
+            for part in parts
+        ):
+            return True
+    labeled = _RUNNING_HEADER_LABELED_ID_RE.match(plain)
+    if labeled:
+        ids = _extract_header_id_tokens(labeled.group(1), allow_four_digit=True)
+        return bool(ids and seen_ids and ids.issubset(seen_ids))
+    norm = _normalize_heading_cmp(plain)
+    if not norm:
+        return False
+    if norm in seen_lines:
+        return True
+    if len(norm.split()) <= 4 and not plain.endswith((".", "!", "؟", "?")):
+        if norm in seen_titles or _strip_arabic_definite_article(norm) in seen_titles:
+            return True
+    return False
+
+
+def _strip_leading_continuation_running_headers(
+    regions: list,
+    *,
+    seen_ids: set[str],
+    seen_titles: set[str],
+    seen_lines: set[str],
+) -> list:
+    if not regions or not (seen_ids or seen_titles or seen_lines):
+        return regions
+    remaining = list(regions)
+    dropped_any = False
+    while remaining:
+        head = remaining[0]
+        if head.kind == "metadata_rule_band":
+            band_text = " ".join(p.plain_text() for c in head.metadata_cells for p in c.paragraphs)
+            band_ids = _extract_header_id_tokens(band_text, allow_four_digit=True)
+            if band_ids and band_ids.issubset(seen_ids):
+                remaining.pop(0)
+                dropped_any = True
+                continue
+            break
+        if head.kind != "flow_block":
+            break
+        items = list(head.flow_items)
+        idx = 0
+        while idx < len(items):
+            item = items[idx]
+            if item.item_type == "horizontal_rule" and dropped_any:
+                idx += 1
+                continue
+            if _is_repeated_running_header_line(
+                item.plain_text(),
+                seen_ids=seen_ids,
+                seen_titles=seen_titles,
+                seen_lines=seen_lines,
+            ):
+                idx += 1
+                dropped_any = True
+                continue
+            break
+        if idx == 0:
+            break
+        if idx >= len(items):
+            remaining.pop(0)
+            continue
+        remaining[0] = head.model_copy(update={"flow_items": items[idx:]})
+        break
+    return remaining
+
+
+def _filter_continuation_stamp_lines(
+    lines: Sequence[str],
+    *,
+    seen_ids: set[str],
+    seen_titles: set[str],
+    seen_lines: set[str],
+) -> list[str]:
+    return [
+        ln
+        for ln in (lines or ())
+        if ln.strip()
+        and not _is_repeated_running_header_line(
+            ln,
+            seen_ids=seen_ids,
+            seen_titles=seen_titles,
+            seen_lines=seen_lines,
+        )
+    ]
+
+
+def _pick_recurring_section_footer(
+    lead: StructuralPageBundle,
+    group: Sequence[StructuralPageBundle],
+) -> FooterStationerySpec:
+    footer_spec = lead.document.footer_stationery
+    if footer_spec.present:
+        return footer_spec
+    rec_contacts: list[str] = []
+    rec_counter = ""
+    note_counts: dict[str, int] = {}
+    note_raw_by_norm: dict[str, str] = {}
+    for member in group:
+        m_ftr = member.document.footer_stationery
+        if not m_ftr.present:
+            continue
+        if not rec_contacts and m_ftr.court_contact_lines:
+            rec_contacts = [ln for ln in m_ftr.court_contact_lines if ln.strip()]
+        if not rec_counter and (m_ftr.page_counter_template or "").strip():
+            rec_counter = m_ftr.page_counter_template
+        norm_note = " ".join((m_ftr.legal_note or "").split()).strip()
+        if norm_note:
+            note_counts[norm_note] = note_counts.get(norm_note, 0) + 1
+            note_raw_by_norm.setdefault(norm_note, m_ftr.legal_note)
+    rec_note = ""
+    for norm_note, count in note_counts.items():
+        if count >= 2:
+            rec_note = note_raw_by_norm[norm_note]
+            break
+    if rec_contacts or rec_counter or rec_note:
+        return FooterStationerySpec(
+            present=True,
+            court_contact_lines=rec_contacts,
+            page_counter_template=rec_counter,
+            legal_note=rec_note,
+        )
+    return footer_spec
 
 
 def _normalize_section_page_seams(
@@ -1504,12 +1826,9 @@ def assemble_structural_docx(
                 if member.document.header_stationery.present:
                     header_spec = member.document.header_stationery
                     break
-        footer_spec = lead.document.footer_stationery
-        if not footer_spec.present:
-            for member in group:
-                if member.document.footer_stationery.present:
-                    footer_spec = member.document.footer_stationery
-                    break
+        footer_spec = _pick_recurring_section_footer(lead, group)
+        seen_header_ids, seen_running_titles, seen_header_lines = _collect_section_header_context(lead, group)
+        filtered_stamp_lines_by_member: dict[int, list[str]] = {}
 
         cont_header_spec: HeaderStationerySpec | None = None
         cont_footer_spec: FooterStationerySpec | None = None
@@ -1527,33 +1846,62 @@ def assemble_structural_docx(
                     has_page1_only_footer_note = True
                     cont_footer_spec = footer_spec.model_copy(update={"legal_note": ""})
             for member_idx, member in enumerate(group[1:], start=1):
+                kept = list(member.document.regions)
+                regions_changed = False
                 if (
                     lead.document.page_archetype == "form_record"
                     and member.document.continuation_from_previous
                 ):
-                    extracted, kept = _strip_leading_continuation_banner(
-                        list(member.document.regions),
+                    extracted, kept_after_banner = _strip_leading_continuation_banner(
+                        kept,
                         archetype=lead.document.page_archetype,
                     )
                     if extracted is not None:
-                        stripped_regions_by_member[member_idx] = kept
+                        kept = kept_after_banner
+                        regions_changed = True
                         if cont_banner_region is None:
                             cont_banner_region = extracted
+                if member.document.continuation_from_previous:
+                    kept_after_hdr = _strip_leading_continuation_running_headers(
+                        kept,
+                        seen_ids=seen_header_ids,
+                        seen_titles=seen_running_titles,
+                        seen_lines=seen_header_lines,
+                    )
+                    if kept_after_hdr != kept:
+                        kept = kept_after_hdr
+                        regions_changed = True
+                if regions_changed:
+                    stripped_regions_by_member[member_idx] = kept
+
+                raw_stamp_lines = list(member.document.header_stationery.top_left_stamp_lines or ())
+                kept_stamp_lines = (
+                    _filter_continuation_stamp_lines(
+                        raw_stamp_lines,
+                        seen_ids=seen_header_ids,
+                        seen_titles=seen_running_titles,
+                        seen_lines=seen_header_lines,
+                    )
+                    if member.document.continuation_from_previous
+                    else [ln for ln in raw_stamp_lines if ln.strip()]
+                )
+                filtered_stamp_lines_by_member[member_idx] = kept_stamp_lines
+
                 if cont_header_spec is None:
                     m_hs = member.document.header_stationery
                     if m_hs.present and (
-                        bool(header_spec.top_left_stamp_lines) != bool(m_hs.top_left_stamp_lines)
+                        bool(header_spec.top_left_stamp_lines) != bool(kept_stamp_lines)
                         or m_hs.style != header_spec.style
                     ):
                         if (
                             header_spec.present
                             and m_hs.style == header_spec.style
                             and bool(header_spec.top_left_stamp_lines)
-                            and not m_hs.top_left_stamp_lines
+                            and not kept_stamp_lines
                         ):
                             cont_header_spec = header_spec.model_copy(update={"top_left_stamp_lines": []})
                         else:
-                            cont_header_spec = m_hs
+                            cont_header_spec = m_hs.model_copy(update={"top_left_stamp_lines": kept_stamp_lines})
             if (
                 cont_header_spec is None
                 and has_page1_only_footer_note
@@ -1608,10 +1956,19 @@ def assemble_structural_docx(
                         for c in region.metadata_cells
                         for p in c.paragraphs
                     )
-                    if sig and member_idx > 0 and bundle.document.continuation_from_previous and sig in seen_meta_signatures:
+                    band_ids = _extract_header_id_tokens(sig, allow_four_digit=True)
+                    if (
+                        member_idx > 0
+                        and bundle.document.continuation_from_previous
+                        and (
+                            (sig and sig in seen_meta_signatures)
+                            or (band_ids and band_ids.issubset(seen_header_ids))
+                        )
+                    ):
                         continue
                     if sig:
                         seen_meta_signatures.add(sig)
+                        seen_header_ids.update(band_ids)
                 _render_region(
                     document,
                     region,
@@ -1625,7 +1982,11 @@ def assemble_structural_docx(
                 )
             if member_idx > 0:
                 lead_stamp = tuple(" ".join(s.split()) for s in (header_spec.top_left_stamp_lines or []) if " ".join(s.split()))
-                m_stamp = tuple(" ".join(s.split()) for s in (bundle.document.header_stationery.top_left_stamp_lines or []) if " ".join(s.split()))
+                member_stamp_lines = filtered_stamp_lines_by_member.get(
+                    member_idx,
+                    [ln for ln in (bundle.document.header_stationery.top_left_stamp_lines or []) if ln.strip()],
+                )
+                m_stamp = tuple(" ".join(s.split()) for s in member_stamp_lines if " ".join(s.split()))
                 if m_stamp and m_stamp != lead_stamp:
                     stamp_block = PageRegionSpec(
                         kind="flow_block",
@@ -1637,8 +1998,7 @@ def assemble_structural_docx(
                                 border="box" if idx == 0 and len(m_stamp) == 1 else "none",
                                 size_role="footnote",
                             )
-                            for idx, line in enumerate(bundle.document.header_stationery.top_left_stamp_lines)
-                            if line.strip()
+                            for idx, line in enumerate(member_stamp_lines)
                         ],
                     )
                     _render_region(
@@ -1654,7 +2014,31 @@ def assemble_structural_docx(
                     )
                 lead_note_norm = " ".join((footer_spec.legal_note or "").split()).strip()
                 m_note_norm = " ".join((bundle.document.footer_stationery.legal_note or "").split()).strip()
-                if m_note_norm and m_note_norm != lead_note_norm:
+                m_note_plain = " ".join(
+                    sanitize_bidi_controls(unwrap_internal_placeholders(m_note_norm)).split()
+                ).strip()
+                already_in_member_body = False
+                if m_note_plain:
+                    for reg in regions_for_member:
+                        paras = (
+                            list(reg.flow_items)
+                            if reg.kind == "flow_block"
+                            else (
+                                list(reg.left_items) + list(reg.right_items)
+                                if reg.kind == "two_col_panel"
+                                else [p for c in reg.metadata_cells for p in c.paragraphs]
+                                if reg.kind == "metadata_rule_band"
+                                else [p for r in reg.table_rows for c in r.cells for p in c.paragraphs]
+                            )
+                        )
+                        for p in paras:
+                            p_plain = " ".join(sanitize_bidi_controls(unwrap_internal_placeholders(p.plain_text())).split()).strip()
+                            if m_note_plain in p_plain:
+                                already_in_member_body = True
+                                break
+                        if already_in_member_body:
+                            break
+                if m_note_norm and m_note_norm != lead_note_norm and not already_in_member_body:
                     note_block = PageRegionSpec(
                         kind="flow_block",
                         flow_items=[
@@ -1662,7 +2046,7 @@ def assemble_structural_docx(
                                 text=bundle.document.footer_stationery.legal_note,
                                 item_type="paragraph",
                                 align="center",
-                                border="top_bottom",
+                                border="none",
                                 size_role="footnote",
                             )
                         ],

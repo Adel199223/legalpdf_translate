@@ -256,3 +256,84 @@ def test_ocr_visual_authority_exact_identifiers_and_article_zero_filtering() -> 
     assert "postal_codes" in find_missing_exact_identifiers(ocr_src, missing_postal, source_is_ocr=True)
     missing_email = accurate_tgt.replace("beja.ministeriopublico@tribunais.org.pt", "other@tribunais.org.pt")
     assert "emails" in find_missing_exact_identifiers(ocr_src, missing_email, source_is_ocr=True)
+
+
+def test_normalize_ocr_portuguese_ordinals_positive_and_negative_controls() -> None:
+    from legalpdf_translate.translation_audit import (
+        extract_legal_article_numbers,
+        normalize_ocr_portuguese_ordinals,
+    )
+
+    ocr_text = (
+        "Em cumprimento do disposto no artigo 64.0, n.0 3, e artigo 64.0, n.0\n"
+        "do Código de Processo Penal, nos termos dos artigos 16.0, n.0 2, alínea b),\n"
+        "e 283.0, n.0s 1 e 2, bem como art.0 82.0-A, após 1.0 interrogatório e no 3.0 dia útil.\n"
+        "Valores válidos: TAS de 1,701 g/L ou 1.701 g/L, km 2.5 km, peso 10.0 kg,\n"
+        "taxa 16.0%, coima de 102.00 € e 50.0 €, versão 2.0, data 2026.01.08,\n"
+        "processo 480/23.6GCBJA, processo 99/25.0ZZTST, valor isolado 64.0 sem contexto legal."
+    )
+    normalized = normalize_ocr_portuguese_ordinals(ocr_text)
+
+    # Positive statutory and ordinal repairs
+    assert "artigo 64.º, n.º 3" in normalized
+    assert "artigo 64.º, n.º\n" in normalized
+    assert "artigos 16.º, n.º 2, alínea b),\ne 283.º, n.ºs 1 e 2" in normalized
+    assert "art.º 82.º-A" in normalized
+    assert "1.º interrogatório" in normalized
+    assert "3.º dia útil" in normalized
+
+    # Negative controls MUST remain verbatim
+    for preserved in (
+        "1,701 g/L",
+        "1.701 g/L",
+        "2.5 km",
+        "10.0 kg",
+        "16.0%",
+        "102.00 €",
+        "50.0 €",
+        "versão 2.0",
+        "2026.01.08",
+        "480/23.6GCBJA",
+        "99/25.0ZZTST",
+        "valor isolado 64.0 sem contexto legal",
+    ):
+        assert preserved in normalized
+
+    # Multi-article citation chain extraction captures both 16 and 283 without capturing n.º clause digits
+    assert extract_legal_article_numbers(
+        "nos termos dos artigos 16.º, n.º 2, alínea b), e 283.º, n.ºs 1 e 2, do CPP."
+    ) == ["16", "283"]
+
+
+def test_pr353_ocr_equivalence_audit_guards_against_wrong_digits_and_non_ordinal_decimals() -> None:
+    from legalpdf_translate.gemini_structural_schema import _is_ocr_token_satisfied_in_target
+    from legalpdf_translate.translation_audit import find_missing_exact_identifiers, ocr_case_number_key
+
+    # CL->D works (multi-char splits precede L->I) while LJ does NOT collide with IJ->U
+    assert ocr_case_number_key("10/26.8CLBJA") == ("10/26.8", "DBJA")
+    assert ocr_case_number_key("10/26.8GACUB") == ocr_case_number_key("10/26.8GACIJB")
+    assert ocr_case_number_key("10/26.8GACLJB") != ocr_case_number_key("10/26.8GACUB")
+
+    # Wrong case digits / year / court code always fail even under source_is_ocr=True
+    src = "Processo 10/26.8PBBJA data 01-07-1990 CP 7800-597"
+    for wrong_tgt in (
+        "القضية 11/26.8PBBJA بتاريخ 01-07-1990 الرمز 7800-597",
+        "القضية 10/27.8PBBJA بتاريخ 01-07-1990 الرمز 7800-597",
+        "القضية 10/26.9PBBJA بتاريخ 01-07-1990 الرمز 7800-597",
+        "القضية 10/26.8GCBJA بتاريخ 01-07-1990 الرمز 7800-597",
+    ):
+        assert "case_numbers" in find_missing_exact_identifiers(src, wrong_tgt, source_is_ocr=True)
+
+    # Non-ordinal decimal truncation (12.0 kg -> 12 kg) is rejected; corroborated ordinal (artigo 64.0 -> 64) passes
+    assert not _is_ocr_token_satisfied_in_target(
+        "12.0",
+        "الوزن 12 كغ",
+        source_is_ocr=True,
+        normalized_source="peso líquido de 12.0 kg",
+    )
+    assert _is_ocr_token_satisfied_in_target(
+        "64.0",
+        "عملاً بالمادة 64 الفقرة 3",
+        source_is_ocr=True,
+        normalized_source="nos termos do artigo 64.0, n.0 3",
+    )

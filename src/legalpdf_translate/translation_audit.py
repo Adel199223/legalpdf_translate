@@ -20,10 +20,48 @@ _HYPHEN_ARTICLE_RE = re.compile(r"\b(\d{1,4})(?:\s*\.\s*[ºª°]|\s*[ºª°])?-\
 _CASE_NUMBER_PARTS_RE = re.compile(r"^(\d{1,6}/\d{2}\.\d)([A-Za-z0-9]{2,})$")
 _LEGAL_ARTICLE_SPAN_RE = re.compile(
     r"\bart(?:igos?|s?)\.?\s*[º°]?\s*\d{1,4}(?:\s*\.?\s*[º°])?"
-    r"(?:\s*(?:,|e)\s*(?!n\.?\s*[º°])\d{1,4}(?:\s*\.?\s*[º°])?)*",
+    r"(?:\s*(?:(?:,|;)(?:\s*(?:e|ou)\b)?|e\b|ou\b|a\b)\s*(?:"
+    r"n\.?\s*[º°]s?\s*\d{1,4}(?:\s*(?:,|e|ou|a)\s*\d{1,4})*"
+    r"|al[íi]neas?\s+[a-z]\)(?:\s*(?:,|e|ou)\s*[a-z]\))*"
+    r"|§\s*\d{1,4}(?:\s*\.?\s*[º°])?"
+    r"|\d{1,4}(?:\s*\.?\s*[º°])?"
+    r"))*",
+    re.IGNORECASE,
+)
+_SUBCLAUSE_STRIP_RE = re.compile(
+    r"\bn\.?\s*[º°]s?\s*\d{1,4}(?:\s*(?:,|e|ou|a)\s*\d{1,4})*|"
+    r"§\s*\d{1,4}(?:\s*\.?\s*[º°])?|"
+    r"\bal[íi]neas?\s+[a-z]\)(?:\s*(?:,|e|ou)\s*[a-z]\))*",
     re.IGNORECASE,
 )
 _ARTICLE_NUM_IN_SPAN_RE = re.compile(r"\b(\d{1,4})\b")
+
+_OCR_ART_MARKER_ZERO_RE = re.compile(r"\b([Aa]rts?)\.0(?!(?:\d|[.,]\d|[A-Za-z]))")
+_OCR_NUM_MARKER_ZERO_RE = re.compile(r"\b([Nn])\.0(s)?(?=\s|$|[,.;:)\]])")
+_OCR_WS = r"(?:[ \t]+|[ \t]*\r?\n[ \t]*)"
+_OCR_OPT_WS = r"(?:[ \t]*|[ \t]*\r?\n[ \t]*)"
+_OCR_CONNECTOR = rf"(?:(?:,|;)(?:{_OCR_OPT_WS}(?:e|ou)\b)?|/|e\b|ou\b|a\b)"
+_OCR_STATUTORY_CHAIN_RE = re.compile(
+    rf"\b(?:artigos?|arts?\.?(?:[ \t]*[º°])?){_OCR_WS}"
+    rf"\d{{1,4}}(?:\.0|\.?[º°])?(?:-[A-Za-z])?"
+    rf"(?:{_OCR_OPT_WS}{_OCR_CONNECTOR}{_OCR_OPT_WS}"
+    rf"(?:(?:dos?{_OCR_WS}|das?{_OCR_WS})?(?:artigos?|arts?\.?(?:[ \t]*[º°])?){_OCR_WS})?"
+    rf"(?:"
+    rf"n\.?\s*[º°0]s?{_OCR_OPT_WS}\d{{1,4}}(?:[ \t]*(?:,|e|ou|a)[ \t]*\d{{1,4}})*"
+    rf"|al[íi]neas?{_OCR_WS}[a-z]\)(?:[ \t]*(?:,|e|ou)[ \t]*[a-z]\))*"
+    rf"|§{_OCR_OPT_WS}\d{{1,4}}(?:\.0|\.?[º°])?"
+    rf"|par[áa]grafo{_OCR_WS}(?:\d{{1,4}}(?:\.0|\.?[º°])?|único)"
+    rf"|\d{{1,4}}(?:\.0|\.?[º°])?(?:-[A-Za-z])?"
+    rf"))*",
+    re.IGNORECASE,
+)
+_OCR_CHAIN_NUM_DOT_ZERO_RE = re.compile(
+    r"(?<![\d/])(\d{1,4})\.0(?!(?:\d|[.,]\d|[A-Za-z]|\s*(?:€|EUR|g/[lL]|mg|kg|km|cm|mm|ml|%|horas?\b|litros?\b|euros?\b|metros?\b|gramas?\b)))"
+)
+_OCR_JUDICIAL_ORDINAL_NOUN_RE = re.compile(
+    r"\b([1-9]\d?)\.0(?=[ \t]+(?:interrogat[óo]rio|ju[íi]zo|juiz|grau|inst[âa]ncia|arguido|arguida|outorgante|dia[ \t]+[úu]til|volume|apenso|par[áa]grafo|suplemento|aditamento)\b)",
+    re.IGNORECASE,
+)
 
 _NUMBERED_ITEM_HEAD_RE = re.compile(r"^\s*(\d{1,4})\.\s+\S")
 _TERMINAL_PUNCT_RE = re.compile(r"[.:;؛?؟!…»\"”]$")
@@ -69,8 +107,9 @@ def ocr_case_number_key(token: str) -> tuple[str, str] | None:
         return None
     prefix, suffix = m.groups()
     folded = suffix.upper()
-    folded = folded.replace("1", "I").replace("L", "I").replace("|", "I").replace("0", "O")
+    # Apply multi-character splits before single-character folding so CL->D is reachable and LJ does not fold to U.
     folded = folded.replace("IJ", "U").replace("RN", "M").replace("VV", "W").replace("CL", "D")
+    folded = folded.replace("1", "I").replace("L", "I").replace("|", "I").replace("0", "O")
     return prefix, folded
 
 
@@ -141,6 +180,30 @@ def find_missing_exact_identifiers(
     return missing
 
 
+def normalize_ocr_portuguese_ordinals(text: str) -> str:
+    """Repair Windows/local OCR `º -> 0` corruption strictly in Portuguese legal-ordinal contexts."""
+    if not text:
+        return text
+    cleaned = _OCR_ART_MARKER_ZERO_RE.sub(r"\1.º", text)
+    cleaned = _OCR_NUM_MARKER_ZERO_RE.sub(r"\1.º\2", cleaned)
+    cleaned = _OCR_STATUTORY_CHAIN_RE.sub(
+        lambda m: _OCR_CHAIN_NUM_DOT_ZERO_RE.sub(r"\1.º", m.group(0)),
+        cleaned,
+    )
+    cleaned = _OCR_JUDICIAL_ORDINAL_NOUN_RE.sub(r"\1.º", cleaned)
+    return cleaned
+
+
+def is_ocr_portuguese_ordinal_token(token: str, source_text: str) -> bool:
+    """Return True only when an OCR `N.0` token is corroborated as a Portuguese ordinal in source_text."""
+    clean_tok = normalize_audit_text(token).rstrip(".,;:")
+    m = re.fullmatch(r"(\d{1,4})\.0", clean_tok)
+    if not m or not source_text:
+        return False
+    norm_source = normalize_ocr_portuguese_ordinals(normalize_audit_text(source_text))
+    return bool(re.search(rf"(?<![\d/]){re.escape(m.group(1))}\s*\.?\s*[º°](?![\dA-Za-z])", norm_source))
+
+
 def extract_legal_article_numbers(text: str) -> list[str]:
     """Return unique article numbers cited in Portuguese legal text (e.g. `artigos 196.º e 312.º` -> `['196', '312']`)."""
     norm = normalize_audit_text(text)
@@ -148,7 +211,8 @@ def extract_legal_article_numbers(text: str) -> list[str]:
         return []
     seen: list[str] = []
     for span_match in _LEGAL_ARTICLE_SPAN_RE.finditer(norm):
-        for num in _ARTICLE_NUM_IN_SPAN_RE.findall(span_match.group(0)):
+        stripped_span = _SUBCLAUSE_STRIP_RE.sub(" ", span_match.group(0))
+        for num in _ARTICLE_NUM_IN_SPAN_RE.findall(stripped_span):
             if not num.lstrip("0"):
                 continue
             if num not in seen:
@@ -156,7 +220,12 @@ def extract_legal_article_numbers(text: str) -> list[str]:
     return seen
 
 
-def find_missing_legal_articles(source_text: str, target_text: str) -> list[str]:
+def find_missing_legal_articles(
+    source_text: str,
+    target_text: str,
+    *,
+    source_is_ocr: bool = False,
+) -> list[str]:
     """Return source legal article numbers absent from normalized target text."""
     articles = extract_legal_article_numbers(source_text)
     if not articles:
@@ -164,7 +233,15 @@ def find_missing_legal_articles(source_text: str, target_text: str) -> list[str]
     norm_target = normalize_audit_text(target_text)
     if not norm_target:
         return articles
-    return [num for num in articles if not re.search(rf"(?<!\d){re.escape(num)}(?!\d)", norm_target)]
+    missing: list[str] = []
+    for num in articles:
+        if re.search(rf"(?<!\d){re.escape(num)}(?!\d)", norm_target):
+            continue
+        if source_is_ocr and re.fullmatch(r"\d{2,3}0", num):
+            if re.search(rf"(?<!\d){re.escape(num[:-1])}(?!\d)", norm_target):
+                continue
+        missing.append(num)
+    return missing
 
 
 def find_numbered_sequence_gaps(lines: Sequence[str]) -> list[tuple[int, int, list[int]]]:
