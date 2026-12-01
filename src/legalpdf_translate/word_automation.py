@@ -258,12 +258,18 @@ namespace LegalPdfWordFocus {
         [DllImport("user32.dll")]
         public static extern bool FlashWindowEx(ref FLASHWINFO pwfi);
 
+        [DllImport("user32.dll")]
+        public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
         private static bool MatchesPrefix(string title, string prefix) {
             if (string.IsNullOrEmpty(title) || string.IsNullOrEmpty(prefix)) return false;
             if (!title.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
             if (title.Length == prefix.Length) return true;
             char next = title[prefix.Length];
-            return char.IsWhiteSpace(next) || next == '.' || next == '-' || next == '\u2022' || next == '[';
+            return char.IsWhiteSpace(next) || next == '.' || next == '-' || next == '\u2022' || next == '[' || next == '(';
         }
 
         public static IntPtr FindWordWindow(string stem, string fileName) {
@@ -313,6 +319,22 @@ namespace LegalPdfWordFocus {
                 if (attachedTarget) AttachThreadInput(curTid, targetTid, false);
                 if (attachedFg) AttachThreadInput(curTid, fgTid, false);
             }
+            if (GetForegroundWindow() != hwnd) {
+                SwitchToThisWindow(hwnd, true);
+            }
+            if (GetForegroundWindow() != hwnd) {
+                const uint SWP_NOSIZE = 0x0001;
+                const uint SWP_NOMOVE = 0x0002;
+                const uint SWP_SHOWWINDOW = 0x0040;
+                uint flags = SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW;
+                try {
+                    SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, flags);
+                } finally {
+                    SetWindowPos(hwnd, new IntPtr(-2), 0, 0, 0, 0, flags);
+                }
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            }
             return GetForegroundWindow() == hwnd;
         }
 
@@ -334,13 +356,14 @@ namespace LegalPdfWordFocus {
             "if ($hwnd -eq [IntPtr]::Zero) {",
             f"    {_word_phase_marker('launch_word')}",
             "    if (-not [string]::IsNullOrWhiteSpace($winwordExe) -and (Test-Path -LiteralPath $winwordExe)) {",
-            "        $quotedArg = ([char]34) + $target.Replace(([char]34), ('\\' + [char]34)) + ([char]34)",
+            "        $dq = [string][char]34",
+            "        $quotedArg = $dq + $target.Replace($dq, ('\\' + $dq)) + $dq",
             "        Start-Process -FilePath $winwordExe -ArgumentList @('/w', $quotedArg) | Out-Null",
             "    } else {",
             "        Start-Process -FilePath $target | Out-Null",
             "    }",
             f"    {_word_phase_marker('wait_for_window')}",
-            "    $deadline = [DateTime]::UtcNow.AddSeconds(8.0)",
+            "    $deadline = [DateTime]::UtcNow.AddSeconds(22.0)",
             "    while ([DateTime]::UtcNow -lt $deadline) {",
             "        $hwnd = [LegalPdfWordFocus.WindowHelper]::FindWordWindow($targetStem, $targetName)",
             "        if ($hwnd -ne [IntPtr]::Zero) { break }",
@@ -365,8 +388,10 @@ namespace LegalPdfWordFocus {
             "    [LegalPdfWordFocus.WindowHelper]::FlashTaskbar($hwnd)",
             "}",
             f"Write-Output '{_WORD_WINDOW_FOUND_PREFIX}true'",
-            f"Write-Output ('{_WORD_FOREGROUND_PREFIX}' + $(if ($isFg) {{ 'true' }} else {{ 'false' }}))",
-            f"Write-Output ('{_WORD_ACTIVATION_STATE_PREFIX}' + $(if ($isFg) {{ 'foreground' }} else {{ 'opened_background' }}))",
+            "$fgStr = if ($isFg) { 'true' } else { 'false' }",
+            "$actState = if ($isFg) { 'foreground' } else { 'opened_background' }",
+            f"Write-Output ('{_WORD_FOREGROUND_PREFIX}' + $fgStr)",
+            f"Write-Output ('{_WORD_ACTIVATION_STATE_PREFIX}' + $actState)",
             _word_phase_marker("complete"),
             "Write-Output 'OK'",
         ]
@@ -872,6 +897,7 @@ def _run_word_action(docx_path: Path, *, align_right_and_save: bool) -> WordAuto
             action=action,
             command=command,
             success_message=success_message,
+            timeout_seconds=35.0 if not align_right_and_save else 20.0,
         )
     finally:
         if temp_dir is not None:
