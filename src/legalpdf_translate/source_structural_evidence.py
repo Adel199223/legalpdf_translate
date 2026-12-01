@@ -65,6 +65,7 @@ class SourceStructuralEvidence:
     has_top_left_stamp: bool
     footer_zone_present: bool
     suggested_archetype: str
+    top_left_vector_signature_detected: bool = False
     crest_asset: HeaderCrestAsset | None = field(default=None, repr=False)
     signature_stamp_lines: tuple[str, ...] = field(default=(), repr=False)
     peripheral_items: tuple[PeripheralSourceItem, ...] = field(default=(), repr=False)
@@ -466,6 +467,43 @@ def _extract_ap_lines_for_xref(doc: fitz.Document, xref: int) -> list[str]:
     return lines
 
 
+def _reconstruct_line_text(spans: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> str:
+    """Reconstruct PDF line text preserving explicit whitespace spans and horizontal span gaps."""
+    parts: list[str] = []
+    prev_x1: float | None = None
+    prev_ended_space = True
+    for sp in spans:
+        raw_txt = str(sp.get("text") or "")
+        if not raw_txt:
+            continue
+        if not raw_txt.strip():
+            if parts and not prev_ended_space:
+                parts.append(" ")
+                prev_ended_space = True
+            sp_bbox = sp.get("bbox")
+            if isinstance(sp_bbox, (list, tuple)) and len(sp_bbox) == 4:
+                prev_x1 = float(sp_bbox[2])
+            continue
+        sp_bbox = sp.get("bbox")
+        sp_size = float(sp.get("size") or 9.0)
+        if (
+            parts
+            and not prev_ended_space
+            and not raw_txt[0].isspace()
+            and prev_x1 is not None
+            and isinstance(sp_bbox, (list, tuple))
+            and len(sp_bbox) == 4
+        ):
+            gap = float(sp_bbox[0]) - prev_x1
+            if gap >= max(0.8, 0.12 * sp_size):
+                parts.append(" ")
+        parts.append(raw_txt)
+        prev_ended_space = raw_txt[-1].isspace()
+        if isinstance(sp_bbox, (list, tuple)) and len(sp_bbox) == 4:
+            prev_x1 = float(sp_bbox[2])
+    return " ".join("".join(parts).split()).strip()
+
+
 def extract_pdf_peripheral_items(
     doc: fitz.Document,
     page: fitz.Page,
@@ -509,7 +547,11 @@ def extract_pdf_peripheral_items(
             margin_lines.append(cleaned)
 
     # 1. Digital signature appearance stamps
+    sig_lines_norm: set[str] = set()
     for line in signature_stamp_lines:
+        cleaned_sig = " ".join(str(line or "").split()).strip()
+        if cleaned_sig:
+            sig_lines_norm.add(cleaned_sig.casefold())
         _add_item("signature_stamp", line, (0.0, 0.0, page_w * 0.45, page_h * 0.14), recurring=False)
 
     # Collect normalized full embedded text lines for deduplicating widget values already present
@@ -524,7 +566,7 @@ def extract_pdf_peripheral_items(
         if bw > 0.16 * page_w and by1 > 0.14 * page_h and by0 < 0.94 * page_h:
             body_text_candidates.append((bx0, by0, bx1, by1))
         for ln in blk.get("lines") or []:
-            ln_text = " ".join("".join(str(sp.get("text") or "") for sp in (ln.get("spans") or [])).split()).strip()
+            ln_text = _reconstruct_line_text(ln.get("spans") or [])
             if ln_text:
                 embedded_lines_norm.add(ln_text.casefold())
 
@@ -601,8 +643,8 @@ def extract_pdf_peripheral_items(
 
     # Check if there is a separator rule in the footnote band (0.68..0.935)
     footnote_rules_y = [r * page_h for r in horiz_rule_y_ratios if 0.68 <= r <= 0.935]
-
-    # 4. Inspect page text lines in footer, footnote, margin, and top header bands
+    text_rule_re = re.compile(r"^[_─—–\-=]{8,}$")
+    candidate_lines: list[tuple[float, float, float, float, float, bool, float, str]] = []
     for blk in text_blocks:
         bbox = blk.get("bbox")
         if not bbox or len(bbox) != 4:
@@ -610,59 +652,88 @@ def extract_pdf_peripheral_items(
         bx0, by0, bx1, by1 = [float(v) for v in bbox]
         bw = bx1 - bx0
         for ln in blk.get("lines") or []:
-            spans = [sp for sp in (ln.get("spans") or []) if str(sp.get("text") or "").strip()]
+            raw_spans = ln.get("spans") or []
+            spans = [sp for sp in raw_spans if str(sp.get("text") or "").strip()]
             if not spans:
                 continue
-            ln_txt = " ".join("".join(str(sp.get("text") or "") for sp in spans).split()).strip()
-            if not ln_txt or _is_pure_page_counter_or_rule(ln_txt):
+            ln_txt = _reconstruct_line_text(raw_spans)
+            if not ln_txt:
                 continue
             ln_bbox = ln.get("bbox") or bbox
             lx0, ly0, lx1, ly1 = [float(v) for v in ln_bbox]
+            if text_rule_re.match(ln_txt.replace(" ", "")) and 0.68 * page_h <= ly0 <= 0.94 * page_h:
+                footnote_rules_y.append(ly0)
+                continue
+            if _is_pure_page_counter_or_rule(ln_txt):
+                continue
             l_dir = ln.get("dir") or (1.0, 0.0)
             is_rotated_vertical = abs(float(l_dir[1])) > 0.7 if len(l_dir) >= 2 else False
             sizes = sorted(float(sp.get("size") or 0.0) for sp in spans if float(sp.get("size") or 0.0) > 0.0)
             ln_size = sizes[len(sizes) // 2] if sizes else (dominant_body_size or 10.0)
-            is_smaller_than_body = (
-                dominant_body_size is not None
-                and dominant_body_size >= 8.5
-                and ln_size <= (dominant_body_size - 1.2)
-            )
+            candidate_lines.append((ly0, lx0, ly1, lx1, bw, is_rotated_vertical, ln_size, ln_txt))
 
-            # Vertical rotated marginalia or narrow side-margin annotations
-            in_left_margin = lx1 <= 0.11 * page_w
-            in_right_margin = lx0 >= 0.89 * page_w
-            overlaps_body_x = any(
-                (min(lx1, bx[2]) - max(lx0, bx[0])) > 6.0 and abs(ly0 - bx[1]) <= 24.0
-                for bx in body_text_candidates
-            )
-            if (is_rotated_vertical and ly1 > 0.12 * page_h and ly0 < 0.94 * page_h) or (
-                (in_left_margin or in_right_margin)
-                and 0.14 * page_h <= ly0
-                and ly1 <= 0.92 * page_h
-                and bw <= 0.14 * page_w
-                and not overlaps_body_x
-            ):
-                _add_item("margin", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
+    candidate_lines.sort(key=lambda row: (round(row[0], 1), round(row[1], 1)))
+    last_footnote_y1: float | None = None
+
+    # 4. Inspect page text lines in footer, footnote, margin, and top header bands
+    for ly0, lx0, ly1, lx1, bw, is_rotated_vertical, ln_size, ln_txt in candidate_lines:
+        is_smaller_than_body = (
+            dominant_body_size is not None
+            and dominant_body_size >= 8.5
+            and ln_size <= (dominant_body_size - 0.8)
+        )
+
+        # Vertical rotated marginalia or narrow side-margin annotations
+        in_left_margin = lx1 <= 0.11 * page_w
+        in_right_margin = lx0 >= 0.89 * page_w
+        overlaps_body_x = any(
+            (min(lx1, bx[2]) - max(lx0, bx[0])) > 6.0 and abs(ly0 - bx[1]) <= 24.0
+            for bx in body_text_candidates
+        )
+        if (is_rotated_vertical and ly1 > 0.12 * page_h and ly0 < 0.94 * page_h) or (
+            (in_left_margin or in_right_margin)
+            and 0.14 * page_h <= ly0
+            and ly1 <= 0.92 * page_h
+            and bw <= 0.14 * page_w
+            and not overlaps_body_x
+        ):
+            _add_item("margin", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
+            continue
+
+        # Footnote band (0.72..0.948*page_h): check BEFORE footer_note when smaller font + rule/marker/continuation cue
+        if 0.72 * page_h <= ly0 < 0.948 * page_h and is_smaller_than_body:
+            below_rule = any(ry <= ly0 for ry in footnote_rules_y)
+            contiguous_footnote = last_footnote_y1 is not None and 0.0 <= (ly0 - last_footnote_y1) <= 18.0
+            if below_rule or _FOOTNOTE_PREFIX_RE.match(ln_txt) or contiguous_footnote:
+                _add_item("footnote", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
+                last_footnote_y1 = ly1
                 continue
 
-            # Footnote band (0.72..0.948*page_h): check BEFORE footer_note when smaller font + rule/marker cue
-            if 0.72 * page_h <= ly0 < 0.948 * page_h and is_smaller_than_body:
-                below_rule = any(ry <= ly0 for ry in footnote_rules_y)
-                if below_rule or _FOOTNOTE_PREFIX_RE.match(ln_txt):
-                    _add_item("footnote", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
-                    continue
+        # Continuation lines of an active footnote crossing y0 >= 0.948*page_h
+        if (
+            ly0 >= 0.948 * page_h
+            and last_footnote_y1 is not None
+            and 0.0 <= (ly0 - last_footnote_y1) <= 8.0
+            and is_smaller_than_body
+            and not _is_contact_footer_line(ln_txt)
+        ):
+            _add_item("footnote", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
+            last_footnote_y1 = ly1
+            continue
 
-            # True bottom footer band (y0 >= 0.948*page_h) or smaller-font footer band (y0 >= 0.88*page_h)
-            if ly0 >= 0.948 * page_h or (ly0 >= 0.88 * page_h and is_smaller_than_body):
-                if _is_contact_footer_line(ln_txt):
-                    _add_item("footer_contact", ln_txt, (lx0, ly0, lx1, ly1), recurring=True)
-                else:
-                    _add_item("footer_note", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
+        # True bottom footer band (y0 >= 0.948*page_h) or smaller-font footer band (y0 >= 0.88*page_h)
+        if ly0 >= 0.948 * page_h or (ly0 >= 0.88 * page_h and is_smaller_than_body):
+            if _is_contact_footer_line(ln_txt):
+                _add_item("footer_contact", ln_txt, (lx0, ly0, lx1, ly1), recurring=True)
+            else:
+                _add_item("footer_note", ln_txt, (lx0, ly0, lx1, ly1), recurring=False)
+            continue
+
+        # Top header band (y1 <= 0.145*page_h)
+        if ly1 <= 0.145 * page_h:
+            if ln_txt.casefold() in sig_lines_norm:
                 continue
-
-            # Top header band (y1 <= 0.145*page_h)
-            if ly1 <= 0.145 * page_h:
-                _add_item("header", ln_txt, (lx0, ly0, lx1, ly1), recurring=(ly0 >= 0.06 * page_h))
+            _add_item("header", ln_txt, (lx0, ly0, lx1, ly1), recurring=(ly0 >= 0.06 * page_h))
 
     return tuple(items), tuple(annotation_lines), tuple(margin_lines)
 
@@ -981,6 +1052,7 @@ def extract_source_structural_evidence(path: Path, page_index: int) -> SourceStr
         rect_boxes: list[tuple[float, float, float, float]] = []
         ink_boxes: list[tuple[float, float, float, float]] = list(tb_boxes)
         wide_rule_bands: list[tuple[float, float, float, float]] = []
+        top_left_glyph_drawings = 0
         for dr in drawings:
             r = dr.get("rect")
             if r is None:
@@ -993,6 +1065,13 @@ def extract_source_structural_evidence(path: Path, page_index: int) -> SourceStr
             if w <= 0.5 and h <= 0.5:
                 continue
             ink_boxes.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+            if (
+                float(r.x1) <= 0.42 * page_w
+                and float(r.y1) <= 0.145 * page_h
+                and w <= 40.0
+                and h <= 24.0
+            ):
+                top_left_glyph_drawings += 1
             if h <= 4.0 and w >= 0.18 * page_w and page_h > 0:
                 horiz_y_norms.append(float((r.y0 + r.y1) * 0.5 / page_h))
                 wide_rule_bands.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
@@ -1074,6 +1153,17 @@ def extract_source_structural_evidence(path: Path, page_index: int) -> SourceStr
         )
         if any(item.zone in {"footer_note", "footer_contact"} for item in peripheral_items):
             footer_zone_present = True
+        has_top_left_embedded_text = any(
+            b[2] <= 0.42 * page_w and b[3] <= 0.145 * page_h
+            for b in tb_boxes
+        )
+        top_left_vector_sig = (
+            not sig_stamp_lines
+            and not has_top_left_embedded_text
+            and top_left_glyph_drawings >= 20
+        )
+        if top_left_vector_sig:
+            has_top_left_stamp = True
         return SourceStructuralEvidence(
             page_number=page_index + 1,
             page_width_pt=_round1(page_w),
@@ -1104,6 +1194,7 @@ def extract_source_structural_evidence(path: Path, page_index: int) -> SourceStr
             has_top_left_stamp=has_top_left_stamp,
             footer_zone_present=footer_zone_present,
             suggested_archetype=archetype,
+            top_left_vector_signature_detected=top_left_vector_sig,
             crest_asset=crest_asset,
             signature_stamp_lines=sig_stamp_lines,
             peripheral_items=peripheral_items,

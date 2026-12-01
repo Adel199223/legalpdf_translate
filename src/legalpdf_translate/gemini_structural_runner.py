@@ -275,9 +275,16 @@ def execute_structural_page(
     effective_source_text = source_text
     peripheral_headers: list[str] = []
     if evidence.signature_stamp_lines:
-        peripheral_headers.append(
-            "[DIGITAL SIGNATURE STAMP (top-left)]:\n" + "\n".join(evidence.signature_stamp_lines)
-        )
+        norm_src = " ".join(effective_source_text.split()).casefold()
+        extra_sigs = [
+            s
+            for s in evidence.signature_stamp_lines
+            if " ".join(s.split()).casefold() not in norm_src
+        ]
+        if extra_sigs:
+            peripheral_headers.append(
+                "[DIGITAL SIGNATURE STAMP (top-left)]:\n" + "\n".join(extra_sigs)
+            )
     if evidence.annotation_text_lines:
         norm_src = " ".join(effective_source_text.split()).casefold()
         extra_annots = [a for a in evidence.annotation_text_lines if a.casefold() not in norm_src]

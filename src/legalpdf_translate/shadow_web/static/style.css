@@ -1287,7 +1287,9 @@ body[data-ui-variant="qt"] .qt-workspace-view::before {
 
 .task-switcher,
 .compact-gmail-strip,
-.simple-task-shell {
+.simple-task-shell,
+.sticky-progress-bar,
+.saved-docx-layout-disclosure {
   grid-column: 1 / -1;
 }
 
@@ -2591,6 +2593,9 @@ body[data-ui-variant="qt"][data-shell-mode="gmail-focus"] [data-view="gmail-inta
   position: sticky;
   top: 0.5rem;
   z-index: 25;
+  grid-column: 1 / -1;
+  width: 100%;
+  box-sizing: border-box;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -2600,7 +2605,7 @@ body[data-ui-variant="qt"][data-shell-mode="gmail-focus"] [data-view="gmail-inta
   margin-bottom: 1rem;
   border-radius: 0.75rem;
   border: 1px solid #167c9a;
-  background: rgba(15, 29, 44, 0.96);
+  background: #0f1d2c;
   color: #f1f5f9;
   box-shadow: 0 10px 24px rgba(0, 0, 0, 0.25);
 }
@@ -2608,8 +2613,11 @@ body[data-ui-variant="qt"][data-shell-mode="gmail-focus"] [data-view="gmail-inta
   display: flex;
   flex-direction: column;
   gap: 0.15rem;
-  min-width: 12rem;
-  flex: 1 1 auto;
+  min-width: 0;
+  flex: 1 1 14rem;
+}
+.sticky-progress-copy strong {
+  overflow-wrap: anywhere;
 }
 .sticky-progress-copy span {
   font-size: 0.85rem;

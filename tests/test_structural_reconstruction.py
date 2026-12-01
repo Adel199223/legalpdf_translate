@@ -1883,3 +1883,204 @@ def test_peripheral_extraction_validation_retry_and_section_dedup(tmp_path: Path
     assert "ملاحظة خاصة بالصفحة الأخيرة" in doc_xml
     assert "توقيع صفحة ختامية" in doc_xml
     _ = first_ftr
+
+
+def test_sig_stamp_dedup_justified_spacing_italic_footnote_and_vector_sig_cluster(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fitz
+    import time
+    from types import SimpleNamespace
+    from legalpdf_translate.gemini_client import ApiCallResult, GeminiInteractionsClient
+    from legalpdf_translate.gemini_structural_runner import execute_structural_page
+    from legalpdf_translate.source_structural_evidence import (
+        _reconstruct_line_text,
+        extract_source_structural_evidence,
+    )
+    from legalpdf_translate.types import EffortPolicy, ReasoningEffort, RunConfig, TargetLang
+    from legalpdf_translate.workflow import TranslationWorkflow
+
+    # 1. Justified span gap reconstruction preserves word boundaries without gluing tokens.
+    reconstructed = _reconstruct_line_text(
+        [
+            {"text": "Os", "bbox": (72.0, 760.0, 82.0, 770.0), "size": 9.0},
+            {"text": "prazos", "bbox": (85.0, 760.0, 112.0, 770.0), "size": 9.0},
+            {"text": "acima", "bbox": (115.0, 760.0, 140.0, 770.0), "size": 9.0},
+            {"text": "indicados", "bbox": (143.0, 760.0, 180.0, 770.0), "size": 9.0},
+        ]
+    )
+    assert reconstructed == "Os prazos acima indicados"
+
+    # 2. Italic body dominant font size (9pt) must not drop 8pt multi-line bottom footnote below underscore rule.
+    footnote_pdf = tmp_path / "italic_footnote.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=595, height=842)
+        for y in range(200, 520, 16):
+            page.insert_text(
+                (72, y),
+                "Texto em itálico mais extenso que supera o corpo normal em contagem de carateres.",
+                fontsize=9,
+                fontname="tiit",
+            )
+        page.insert_text((72, 160), "Linha curta de corpo.", fontsize=11)
+        page.insert_text((72, 774), "__________________________________________", fontsize=8)
+        page.insert_text((72, 790), "*As férias judiciais decorrem de 22 de dezembro a 3 de janeiro e de 16 de julho a", fontsize=8)
+        page.insert_text((72, 801), "31 de agosto.", fontsize=8)
+        page.insert_text((72, 816), "Indicar na resposta a referência deste documento e o n.º de processo", fontsize=8)
+        pdf.save(footnote_pdf)
+
+    ev_fn = extract_source_structural_evidence(footnote_pdf, 0)
+    footnote_texts = [it.text for it in ev_fn.peripheral_items if it.zone == "footnote"]
+    assert any("*As férias judiciais decorrem" in t for t in footnote_texts)
+    assert any("31 de agosto." in t for t in footnote_texts)
+
+    # 3. Top-left vector-outlined glyph cluster without embedded top-left text sets vector signature flag.
+    vec_sig_pdf = tmp_path / "vector_sig_cluster.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=595, height=842)
+        page.insert_text((220, 70), "Ministério Público", fontsize=11)
+        page.insert_text((72, 220), "Corpo principal da acusação no processo 480/24.9PBBJA.", fontsize=11)
+        for i in range(24):
+            x0 = 32.0 + (i % 8) * 14.0
+            y0 = 42.0 + (i // 8) * 10.0
+            page.draw_rect(fitz.Rect(x0, y0, x0 + 8.0, y0 + 6.0))
+        pdf.save(vec_sig_pdf)
+
+    ev_vec = extract_source_structural_evidence(vec_sig_pdf, 0)
+    assert ev_vec.top_left_vector_signature_detected is True
+    assert ev_vec.has_top_left_stamp is True
+    assert ev_vec.prompt_hints()["top_left_vector_signature_detected"] is True
+
+    # 4. Flattened /Sig widget whose text already appears in ordered source text is NOT duplicated
+    # in effective_source_text (preserving single date occurrence count) nor duplicated as header zone.
+    sig_pdf = tmp_path / "sig_flattened_and_widget.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    page.insert_text((28, 36), "Assinado em 02-11-2026, por", fontsize=8)
+    page.insert_text((28, 48), "Tânia Sofia Rocha Cristovão, Juiz de Direito", fontsize=8)
+    page.insert_text((210, 62), "Tribunal Judicial da Comarca de Beja", fontsize=11)
+    page.insert_text((72, 220), "Determino a notificação do arguido nos termos legais.", fontsize=11)
+
+    n2_xref = doc.get_new_xref()
+    doc.update_object(n2_xref, "<< /Type /XObject /Subtype /Form /BBox [0 0 260 25] >>")
+    doc.update_stream(
+        n2_xref,
+        b"BT\n/F1 6 Tf\n(Assinado em 02-11-2026, por)Tj\n1 0 0 1 2 3 Tm\n(T\xe2nia Sofia Rocha Cristov\xe3o, Juiz de Direito)Tj\nET\n",
+    )
+    ap_dict_xref = doc.get_new_xref()
+    doc.update_object(ap_dict_xref, f"<< /N {n2_xref} 0 R >>")
+    annot_xref = doc.get_new_xref()
+    doc.update_object(
+        annot_xref,
+        f"<< /Type /Annot /Subtype /Widget /FT /Sig /Rect [20 790 250 825] /AP {ap_dict_xref} 0 R >>",
+    )
+    doc.xref_set_key(page.xref, "Annots", f"[{annot_xref} 0 R]")
+    doc.save(sig_pdf)
+    doc.close()
+
+    ev_sig = extract_source_structural_evidence(sig_pdf, 0)
+    assert len(ev_sig.signature_stamp_lines) == 2
+    assert all(it.zone != "header" or "02-11-2026" not in it.text for it in ev_sig.peripheral_items)
+
+    captured: dict[str, object] = {}
+
+    class _CaptureClient(GeminiInteractionsClient):
+        def __init__(self) -> None:
+            super().__init__(api_key="fake-key", model="gemini-4-neon", max_transport_retries=0)
+
+        def create_page_response(self, **kwargs):
+            captured["prompt"] = kwargs["prompt_text"]
+            payload = {
+                "schema_version": "gemini_structural_v1",
+                "page_archetype": "despacho",
+                "document_starts_here": True,
+                "continuation_from_previous": False,
+                "margins_pt": {"left": 54.0, "right": 54.0, "top": 42.0, "bottom": 42.0},
+                "font_preference": "arial_12_5",
+                "header_stationery": {
+                    "present": True,
+                    "style": "court_despacho_stationery",
+                    "top_left_stamp_lines": [
+                        "موقّع بتاريخ [[02-11-2026]]، من قِبل",
+                        "[[Tânia Sofia Rocha Cristovão]]، قاضية",
+                    ],
+                    "center_crest_present": False,
+                    "center_institution_lines": ["المحكمة القضائية لدائرة [[Beja]]"],
+                },
+                "footer_stationery": {"present": False},
+                "regions": [
+                    {
+                        "kind": "flow_block",
+                        "flow_items": [
+                            {
+                                "text": "آمر بإبلاغ المتهم وفقاً للأصول القانونية.",
+                                "item_type": "paragraph",
+                                "align": "justify",
+                                "size_role": "body",
+                            }
+                        ],
+                    }
+                ],
+            }
+            return ApiCallResult(
+                raw_output=json.dumps(payload, ensure_ascii=False),
+                usage={"input_tokens": 100, "output_tokens": 80, "reasoning_tokens": 10, "total_tokens": 190},
+                response_id="resp-dedup-1",
+                response_status="completed",
+                model="gemini-4-neon",
+                effort=kwargs["effort"],
+            )
+
+    pages_dir = tmp_path / "run_pages"
+    pages_dir.mkdir()
+    paths = SimpleNamespace(
+        run_dir=tmp_path,
+        pages_dir=pages_dir,
+        failed_outputs_dir=tmp_path / "failed",
+        page_path=lambda n: pages_dir / f"page_{n:04d}.txt",
+    )
+    paths.failed_outputs_dir.mkdir()
+    cfg = RunConfig(
+        pdf_path=sig_pdf,
+        output_dir=tmp_path,
+        target_lang=TargetLang.AR,
+        effort=ReasoningEffort.HIGH,
+        effort_policy=EffortPolicy.ADAPTIVE,
+        allow_xhigh_escalation=True,
+    )
+    capture_client = _CaptureClient()
+    wf = TranslationWorkflow(client=capture_client)
+    page_meta: dict[str, object] = {}
+    usage: dict[str, object] = {"input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "total_tokens": 0}
+    source_joined = "\n".join(
+        [
+            "Assinado em 02-11-2026, por",
+            "Tânia Sofia Rocha Cristovão, Juiz de Direito",
+            "Tribunal Judicial da Comarca de Beja",
+            "Determino a notificação do arguido nos termos legais.",
+        ]
+    )
+    now_mono = time.perf_counter()
+    outcome = execute_structural_page(
+        wf,
+        client=capture_client,
+        config=cfg,
+        paths=paths,
+        page_number=1,
+        total_pages=1,
+        source_text=source_joined,
+        glossary_source_text=source_joined,
+        context_text=None,
+        image_data_url=None,
+        image_detail="high",
+        attempt1_effort=ReasoningEffort.HIGH,
+        page_metadata=page_meta,
+        usage_payload=usage,
+        started_monotonic=now_mono,
+        page_request_started=now_mono,
+        request_timeout_budget_seconds=60.0,
+    )
+    assert outcome.status == "done", (outcome.error, page_meta.get("retry_reason"), page_meta.get("validator_defect_reason"))
+    assert str(captured["prompt"]).count("02-11-2026") == 1
+    assert "[DIGITAL SIGNATURE STAMP (top-left)]" not in str(captured["prompt"])

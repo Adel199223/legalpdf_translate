@@ -210,3 +210,12 @@ def test_shadow_web_stylesheet_keeps_gmail_focus_shell_overrides_last() -> None:
     assert "display: none;" in stylesheet[focus_frame_index:stylesheet.index("}", focus_frame_index)]
     assert "display: none;" in stylesheet[focus_hero_index:stylesheet.index("}", focus_hero_index)]
     assert "max-width: 980px;" in stylesheet[focus_panel_index:stylesheet.index("}", focus_panel_index)]
+
+
+def test_shadow_web_sticky_progress_bar_spans_full_grid_width() -> None:
+    stylesheet = _shadow_web_stylesheet()
+    sticky_index = stylesheet.index(".sticky-progress-bar {")
+    sticky_block = stylesheet[sticky_index:stylesheet.index("}", sticky_index)]
+    assert "grid-column: 1 / -1;" in sticky_block
+    assert "width: 100%;" in sticky_block
+    assert "background: #0f1d2c;" in sticky_block

@@ -730,10 +730,19 @@ function isWarmupPendingStatus(value) {
   return isGmailWarmupPendingStatus(value);
 }
 
+function hasPendingContextAwaitingLoad() {
+  const ctx = pendingIntakeContext();
+  const hasCtx = Boolean(ctx && (ctx.message_id || ctx.thread_id));
+  const status = String(pendingStatus() || "").trim().toLowerCase();
+  return hasCtx && !gmailState.loadResult && status !== "failed";
+}
+
 function workspaceNeedsWarmupPolling() {
   return appState.activeView === "gmail-intake"
-    && pendingReviewOpen()
-    && isWarmupPendingStatus(pendingStatus());
+    && (
+      (pendingReviewOpen() && isWarmupPendingStatus(pendingStatus()))
+      || hasPendingContextAwaitingLoad()
+    );
 }
 
 function hasStableWorkspaceState() {
@@ -2421,12 +2430,14 @@ function syncRefreshSchedule() {
   scheduleAutoRefresh(decision.delayMs);
 }
 
-function maybeSchedulePassiveRefresh() {
+function maybeSchedulePassiveRefresh(options = {}) {
+  const routeEntered = Boolean(options && typeof options === "object" && options.routeEntered === true);
   const now = Date.now();
   const decision = buildGmailPassiveRefreshDecision({
     activeView: appState.activeView,
     needsWarmupPolling: workspaceNeedsWarmupPolling(),
     stableWorkspaceState: hasStableWorkspaceState(),
+    routeEntered,
     lastPassiveRefreshAt: gmailState.lastPassiveRefreshAt,
     lastRefreshAt: gmailState.lastRefreshAt,
     now,
@@ -3132,7 +3143,7 @@ export function initializeGmailUi(hooks) {
       renderBatchFinalizeSurface(gmailState.activeSession);
       renderWorkspaceStrip();
       if (previousView !== "gmail-intake") {
-        maybeSchedulePassiveRefresh();
+        maybeSchedulePassiveRefresh({ routeEntered: true });
       } else {
         syncRefreshSchedule();
       }
