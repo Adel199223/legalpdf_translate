@@ -134,12 +134,58 @@ def test_build_open_powershell_command_uses_exact_resolved_path(tmp_path: Path, 
     assert "Replace(([char]34)" not in script
     assert "Start-Process -FilePath $winwordExe -ArgumentList @('/w'" in script
     assert "FindWordWindow" in script
+    assert "SnapshotWordWindows" in script
+    assert "if (excluded.Contains(hwnd)) return true;" in script
+    assert "FindWordWindow($targetStem, $targetName, [bool]$targetHasZoneId, $existingHwnds)" in script
+    assert "UIAutomationClient" in script
+    assert "PeekMessage" in script
+    assert "LockSetForegroundWindow" in script
+    assert "IsWindow" in script
+    assert "SetActiveWindow" in script
+    assert ":Zone.Identifier" in script
+    assert "SetFocus" in script
+    assert "for ($attempt = 0; $attempt -lt 6; $attempt++)" in script
     assert "SetForegroundWindow" in script
     assert "SwitchToThisWindow" in script
     assert "SetWindowPos" in script
     assert "AddSeconds(22.0)" in script
     assert "New-Object -ComObject Word.Application" not in script
     assert "ParagraphFormat.Alignment = 2" not in script
+
+
+def test_open_word_powershell_script_compiles_csharp_helper_in_ps51(tmp_path: Path) -> None:
+    if not word_automation._is_windows_host():
+        pytest.skip("Windows-only PowerShell 5.1 C# compilation verification.")
+    powershell = word_automation._resolve_powershell_path()
+    if powershell is None:
+        pytest.skip("powershell.exe is unavailable.")
+
+    docx_path = tmp_path / "arabic doc's (test).docx"
+    docx_path.write_bytes(b"docx")
+    script = word_automation._build_word_open_powershell_script(docx_path)
+    match = re.search(r"Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@", script, re.DOTALL)
+    assert match is not None
+    cs_path = tmp_path / "window_helper.cs"
+    cs_path.write_text(match.group(1), encoding="utf-8")
+
+    ps_compile = "\n".join(
+        [
+            "$ErrorActionPreference = 'Stop'",
+            "Add-Type -AssemblyName UIAutomationClient",
+            f"Add-Type -Path '{word_automation._quote_powershell_single(str(cs_path))}'",
+            "$null = [LegalPdfWordFocus.WindowHelper]::IsWindow([IntPtr]::Zero)",
+            "Write-Output 'COMPILED'",
+        ]
+    )
+    completed = subprocess.run(
+        [powershell, "-NoProfile", "-NonInteractive", "-Command", ps_compile],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=20,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    assert completed.stdout.strip() == "COMPILED"
 
 
 def test_open_word_powershell_script_parses_and_quotes_cleanly_in_powershell(tmp_path: Path) -> None:
