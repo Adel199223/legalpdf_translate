@@ -2107,3 +2107,23 @@ def test_sig_stamp_dedup_justified_spacing_italic_footnote_and_vector_sig_cluste
     assert outcome.status == "done", (outcome.error, page_meta.get("retry_reason"), page_meta.get("validator_defect_reason"))
     assert str(captured["prompt"]).count("02-11-2026") == 1
     assert "[DIGITAL SIGNATURE STAMP (top-left)]" not in str(captured["prompt"])
+
+    # 5. End-to-end TranslationWorkflow.run() pretokenizes source_text into [[02-11-2026]] BEFORE
+    # execute_structural_page; flattened /Sig lines must still deduplicate via unwrap_internal_placeholders.
+    wf_out = tmp_path / "wf_dedup_out"
+    wf_out.mkdir()
+    wf_cfg = RunConfig(
+        pdf_path=sig_pdf,
+        output_dir=wf_out,
+        target_lang=TargetLang.AR,
+        effort=ReasoningEffort.HIGH,
+        effort_policy=EffortPolicy.ADAPTIVE,
+        allow_xhigh_escalation=True,
+    )
+    captured.clear()
+    wf_res = TranslationWorkflow(client=capture_client).run(wf_cfg)
+    assert wf_res.completed_pages == 1
+    assert wf_res.failed_page is None
+    assert wf_res.output_docx is not None and wf_res.output_docx.exists()
+    assert str(captured["prompt"]).count("02-11-2026") == 1
+    assert "[DIGITAL SIGNATURE STAMP (top-left)]" not in str(captured["prompt"])
