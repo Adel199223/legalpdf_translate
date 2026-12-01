@@ -94,6 +94,7 @@ export function buildGmailPassiveRefreshDecision(options = {}) {
     activeView = "",
     needsWarmupPolling = false,
     stableWorkspaceState = false,
+    routeEntered = false,
     lastPassiveRefreshAt = 0,
     lastRefreshAt = 0,
     now = 0,
@@ -112,6 +113,13 @@ export function buildGmailPassiveRefreshDecision(options = {}) {
 
   const currentTime = numberOrDefault(now, 0);
   const policy = refreshTimings(timings);
+  if (routeEntered) {
+    return passiveDecision("schedule", {
+      delayMs: 0,
+      lastPassiveRefreshAt: currentTime,
+      replace: true,
+    });
+  }
   if (currentTime - previousPassiveRefreshAt < policy.passiveRefreshCooldownMs) {
     return passiveDecision("skip", { lastPassiveRefreshAt: previousPassiveRefreshAt });
   }

@@ -5273,6 +5273,15 @@ const passiveLongElapsed = policy.buildGmailPassiveRefreshDecision({
   lastRefreshAt: 0,
   now: 8000,
 });
+const passiveRouteEntered = policy.buildGmailPassiveRefreshDecision({
+  activeView: "gmail-intake",
+  needsWarmupPolling: false,
+  stableWorkspaceState: false,
+  routeEntered: true,
+  lastPassiveRefreshAt: 7900,
+  lastRefreshAt: 7900,
+  now: 8000,
+});
 
 console.log(JSON.stringify({
   exportTypes: {
@@ -5294,6 +5303,7 @@ console.log(JSON.stringify({
   passiveCooldown,
   passiveSchedule,
   passiveLongElapsed,
+  passiveRouteEntered,
   nullWarmup: policy.buildGmailWarmupPollingDecision(null),
   nullPassive: policy.buildGmailPassiveRefreshDecision(null),
 }));
@@ -5372,6 +5382,12 @@ console.log(JSON.stringify({
     assert results["passiveLongElapsed"] == {
         "action": "schedule",
         "delayMs": 220,
+        "lastPassiveRefreshAt": 8000,
+        "replace": True,
+    }
+    assert results["passiveRouteEntered"] == {
+        "action": "schedule",
+        "delayMs": 0,
         "lastPassiveRefreshAt": 8000,
         "replace": True,
     }
