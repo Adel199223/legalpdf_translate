@@ -77,6 +77,10 @@ from legalpdf_translate.google_photos_oauth import (
     safe_google_photos_workspace_label,
     verify_pending_google_photos_oauth_state,
 )
+from legalpdf_translate.honorarios_mount import (
+    active_honorarios_prefix,
+    mount_honorarios_into_shadow_app,
+)
 from legalpdf_translate.google_photos_picker import GooglePhotosPickerError
 from legalpdf_translate.interpretation_google_photos import (
     build_google_photos_connect_response,
@@ -1524,6 +1528,9 @@ def create_shadow_app(
     port: int = SHADOW_DEFAULT_PORT,
     enable_live_gmail_bridge: bool = True,
     services: BrowserAppServices | None = None,
+    honorarios_enabled: bool = True,
+    honorarios_repo_root: Path | None = None,
+    honorarios_live_root: Path | None = None,
 ) -> FastAPI:
     root = (repo_root or Path(__file__).resolve().parents[3]).expanduser().resolve()
     resolved_services = services or default_browser_app_services()
@@ -1590,6 +1597,15 @@ def create_shadow_app(
     app.state.saved_docx_layout_routes = SavedDocxLayoutRoutes(app, context_for=_context)
     ordinary_layouts = BrowserOrdinaryLayouts(context_for=_context)
     app.state.ordinary_layouts = ordinary_layouts
+    allow_real_honorarios_live = (services is None) and bool(build_identity.head_sha != "offline-injected")
+    app.state.honorarios_mount_status = mount_honorarios_into_shadow_app(
+        app,
+        shadow_runtime_root=server_runtime_paths.app_data_dir / "honorarios",
+        live_honorarios_root=honorarios_live_root,
+        repo_root=honorarios_repo_root,
+        allow_real_live_runtime=allow_real_honorarios_live,
+        enabled=bool(honorarios_enabled),
+    )
 
     def current_review_job(request, target, job):
         if job is None:
@@ -1801,9 +1817,34 @@ def create_shadow_app(
                 "launch_session": context.services.launch_session_status(target.data_paths.app_data_dir),
             }
             response["normalized_payload"]["automation_preflight"] = context.automation_preflight
+            response["normalized_payload"]["honorarios"] = dict(app.state.honorarios_mount_status)
             return _merge_response(context, target, response)
 
         payload = JSONResponse(await run_in_threadpool(_build_bootstrap_sync))
+        payload.headers["Cache-Control"] = "no-store"
+        return payload
+
+    @app.get("/api/honorarios/mount-status")
+    async def api_honorarios_mount_status(request: Request) -> JSONResponse:
+        context = _context(request)
+        target = _active_target(request)
+        status_payload = dict(getattr(app.state, "honorarios_mount_status", {}) or {})
+        status_payload["active_prefix"] = active_honorarios_prefix(
+            status_payload,
+            runtime_mode=target.mode,
+        )
+        status_payload["runtime_mode"] = target.mode
+        payload = JSONResponse(
+            _merge_response(
+                context,
+                target,
+                {
+                    "status": "ok",
+                    "normalized_payload": {"honorarios": status_payload},
+                    "diagnostics": {},
+                },
+            )
+        )
         payload.headers["Cache-Control"] = "no-store"
         return payload
 

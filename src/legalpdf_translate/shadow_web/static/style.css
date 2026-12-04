@@ -2451,6 +2451,82 @@ body[data-ui-variant="qt"] .simple-task-shell[data-task-panel="interpretation"] 
   }
 }
 
+.honorarios-view-panel {
+  display: grid;
+  gap: 14px;
+}
+
+.honorarios-view-panel.hidden {
+  display: none;
+}
+
+.honorarios-module-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+}
+
+.honorarios-toolbar-copy h2 {
+  margin: 2px 0 4px;
+}
+
+.honorarios-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.honorarios-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  background: rgba(17, 94, 89, 0.12);
+  color: #115e59;
+}
+
+.honorarios-mode-badge[data-runtime-mode="live"] {
+  background: rgba(180, 83, 9, 0.14);
+  color: #92400e;
+}
+
+.honorarios-frame-shell {
+  width: 100%;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+}
+
+.honorarios-module-frame {
+  display: block;
+  width: 100%;
+  min-height: 78vh;
+  height: calc(100vh - 210px);
+  border: 0;
+  background: #ffffff;
+}
+
+@media (max-width: 760px) {
+  .honorarios-module-toolbar {
+    align-items: flex-start;
+  }
+
+  .honorarios-toolbar-actions {
+    width: 100%;
+  }
+
+  .honorarios-module-frame {
+    min-height: 72vh;
+    height: 72vh;
+  }
+}
+
 /* Keep the Gmail handoff shell as the final Qt layout override. */
 body[data-ui-variant="qt"][data-shell-mode="gmail-focus"] .app-shell {
   grid-template-columns: minmax(0, 1fr);

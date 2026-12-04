@@ -384,7 +384,7 @@ def test_shadow_web_index_contains_beginner_first_shell_sections(tmp_path: Path,
         assert 'document.body.dataset.clientReady = "warming"' in text
         assert 'document.body.dataset.clientWorkspace = workspaceId' in text
         assert 'document.body.dataset.operatorChrome = operatorMode ? "on" : "off"' in text
-        assert 'document.body.dataset.beginnerSurface = uiVariant === "qt" && ["dashboard", "new-job", "recent-jobs", "profile", "settings"].includes(activeView) && !operatorMode ? "true" : "false"' in text
+        assert 'document.body.dataset.beginnerSurface = uiVariant === "qt" && ["dashboard", "new-job", "honorarios", "recent-jobs", "profile", "settings"].includes(activeView) && !operatorMode ? "true" : "false"' in text
         assert "<title>LegalPDF Translate</title>" in text
         assert "Simple Workspace Shell" not in text
         assert "Browser App" not in text

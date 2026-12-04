@@ -2006,8 +2006,116 @@ function renderShellVisibility() {
   shellUiState.gmailFocusActive = gmailFocusActive;
   setNewJobTask(appState.newJobTask);
   syncInterpretationReviewSurface();
+  syncHonorariosModuleFrame();
   syncShellChrome();
   syncOperatorChrome();
+}
+
+const honorariosUiState = {
+  loadedUrl: "",
+  loadedMode: "",
+  frameReady: false,
+  pendingPrefill: null,
+};
+
+function resolveHonorariosMountState() {
+  return appState.bootstrap?.normalized_payload?.honorarios || {
+    mounted: true,
+    live_prefix: "/honorarios",
+    shadow_prefix: "/honorarios-shadow",
+  };
+}
+
+function resolveHonorariosPrefix() {
+  const mount = resolveHonorariosMountState();
+  if (mount.mounted === false) {
+    return "";
+  }
+  return appState.runtimeMode === "live"
+    ? String(mount.live_prefix || "/honorarios")
+    : String(mount.shadow_prefix || "/honorarios-shadow");
+}
+
+function flushPendingHonorariosPrefill() {
+  const frame = qs("honorarios-module-frame");
+  if (!frame || !frame.contentWindow || !honorariosUiState.pendingPrefill) {
+    return;
+  }
+  const detail = honorariosUiState.pendingPrefill;
+  honorariosUiState.pendingPrefill = null;
+  frame.contentWindow.postMessage(
+    { type: "legalpdf:prefill-honorarios", source: "legalpdf-translate-host", detail },
+    window.location.origin,
+  );
+}
+
+function syncHonorariosModuleFrame({ forceReload = false } = {}) {
+  const frame = qs("honorarios-module-frame");
+  const frameShell = qs("honorarios-frame-shell");
+  const unavailableCard = qs("honorarios-unavailable-card");
+  const unavailableReason = qs("honorarios-unavailable-reason");
+  const badge = qs("honorarios-mode-badge");
+  const openTab = qs("honorarios-open-tab");
+  if (!frame) {
+    return;
+  }
+  const isLive = appState.runtimeMode === "live";
+  if (badge) {
+    badge.dataset.runtimeMode = isLive ? "live" : "shadow";
+    badge.textContent = isLive ? "Live Runtime" : "Isolated Test Mode";
+  }
+  const mount = resolveHonorariosMountState();
+  const prefix = resolveHonorariosPrefix();
+  if (!prefix) {
+    frameShell?.classList.add("hidden");
+    unavailableCard?.classList.remove("hidden");
+    if (unavailableReason) {
+      unavailableReason.textContent = `Mounted Honorários module is unavailable (${mount.reason || "not_mounted"}).`;
+    }
+    return;
+  }
+  frameShell?.classList.remove("hidden");
+  unavailableCard?.classList.add("hidden");
+  const standaloneUrl = `${prefix}/`;
+  if (openTab) {
+    openTab.href = standaloneUrl;
+  }
+  const embeddedUrl = `${prefix}/?embedded=1`;
+  const shouldActivate = appState.activeView === "honorarios" || Boolean(honorariosUiState.pendingPrefill);
+  if (!shouldActivate) {
+    return;
+  }
+  const modeChanged = Boolean(honorariosUiState.loadedUrl) && honorariosUiState.loadedMode !== appState.runtimeMode;
+  if (forceReload || !honorariosUiState.loadedUrl || modeChanged) {
+    honorariosUiState.frameReady = false;
+    honorariosUiState.loadedMode = appState.runtimeMode;
+    honorariosUiState.loadedUrl = embeddedUrl;
+    frame.src = embeddedUrl;
+  } else if (honorariosUiState.frameReady && honorariosUiState.pendingPrefill) {
+    flushPendingHonorariosPrefill();
+  }
+}
+
+function buildHonorariosPrefillDetailFromCurrentCase() {
+  const values = collectInterpretationFormValues();
+  const rawPlace = values.use_service_location_in_honorarios
+    ? (values.service_entity || values.service_city)
+    : (values.case_city || values.service_entity);
+  return {
+    case_number: String(values.case_number || "").trim(),
+    payment_entity: String(values.case_entity || "").trim(),
+    service_place: String(rawPlace || "").trim(),
+    closing_city: String(values.case_city || values.service_city || "").trim(),
+    date_role: values.service_date ? "service_date" : "",
+    service_date: String(values.service_date || "").trim(),
+    source_filename: String(appState.currentSeed?.source_filename || "").trim(),
+  };
+}
+
+function sendCurrentCaseDetailsToHonorarios() {
+  honorariosUiState.pendingPrefill = buildHonorariosPrefillDetailFromCurrentCase();
+  setActiveView("honorarios");
+  renderShellVisibility();
 }
 
 function renderDashboardCards(cards) {
@@ -2916,6 +3024,7 @@ async function handleRuntimeModeChange() {
   });
   setRuntimeMode(payload.normalized_payload.current_mode);
   await loadBootstrap();
+  syncHonorariosModuleFrame();
 }
 
 async function handleExtensionSimulation() {
@@ -3102,6 +3211,12 @@ function wireEvents() {
     });
   });
   qs("interpretation-open-review")?.addEventListener("click", openInterpretationReviewDrawer);
+  qs("send-to-honorarios")?.addEventListener("click", sendCurrentCaseDetailsToHonorarios);
+  qs("honorarios-reload-btn")?.addEventListener("click", () => syncHonorariosModuleFrame({ forceReload: true }));
+  qs("honorarios-module-frame")?.addEventListener("load", () => {
+    honorariosUiState.frameReady = true;
+    flushPendingHonorariosPrefill();
+  });
   qs("interpretation-session-primary")?.addEventListener("click", openInterpretationReviewDrawer);
   qs("interpretation-close-review")?.addEventListener("click", closeInterpretationReviewDrawer);
   qs("interpretation-close-review-footer")?.addEventListener("click", closeInterpretationReviewDrawer);

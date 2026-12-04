@@ -3,6 +3,7 @@ import { renderRouteStateDatasetsInto } from "./shell_ui.js";
 const SUPPORTED_VIEWS = new Set([
   "dashboard",
   "new-job",
+  "honorarios",
   "gmail-intake",
   "recent-jobs",
   "settings",
@@ -47,7 +48,7 @@ export function routeShellMode(state = appState) {
 
 function beginnerSurfaceActive(state = appState) {
   return state.uiVariant === "qt"
-    && ["dashboard", "new-job", "recent-jobs", "profile", "settings"].includes(state.activeView)
+    && ["dashboard", "new-job", "honorarios", "recent-jobs", "profile", "settings"].includes(state.activeView)
     && !state.operatorMode;
 }
 

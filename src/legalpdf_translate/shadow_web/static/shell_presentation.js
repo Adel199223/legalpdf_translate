@@ -1,4 +1,4 @@
-export const PRIMARY_NAV_ORDER = ["new-job", "gmail-intake", "recent-jobs"];
+export const PRIMARY_NAV_ORDER = ["new-job", "honorarios", "gmail-intake", "recent-jobs"];
 export const MORE_NAV_ORDER = ["dashboard", "settings", "profile", "power-tools", "extension-lab"];
 export const OPERATOR_ROUTE_ORDER = ["power-tools", "extension-lab"];
 export const DAILY_RUNTIME_MODE_BANNER_ROUTES = new Set(["dashboard", "new-job"]);
@@ -6,7 +6,7 @@ export const DAILY_RUNTIME_MODE_BANNER_ROUTES = new Set(["dashboard", "new-job"]
 export const LIVE_MODE_BANNER_TEXT = "Live mode: using your real settings, Gmail drafts, and saved work.";
 export const SHADOW_MODE_BANNER_TEXT = "Test mode: using isolated app data. Live Gmail and saved work may differ.";
 
-const BEGINNER_PRIMARY_SURFACES = ["dashboard", "new-job", "recent-jobs", "profile", "settings"];
+const BEGINNER_PRIMARY_SURFACES = ["dashboard", "new-job", "honorarios", "recent-jobs", "profile", "settings"];
 
 function findNavigationItem(items, id) {
   return items.find((item) => item.id === id) || null;
@@ -84,6 +84,14 @@ export function deriveRouteAwareTopbarStatus({
       eyebrow: "New Job",
       title: "LegalPDF Translate",
       status: "Choose a document, confirm the language, then start translation.",
+      tone: liveMode ? "info" : "ok",
+    };
+  }
+  if (uiVariant === "qt" && activeView === "honorarios" && !operatorChromeActive) {
+    return {
+      eyebrow: "Honorários",
+      title: "LegalPDF Translate | Honorários",
+      status: "Prepare canonical interpreting fee-request PDFs, run duplicate checks, and build draft-only Gmail handoffs.",
       tone: liveMode ? "info" : "ok",
     };
   }

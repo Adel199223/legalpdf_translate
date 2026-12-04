@@ -92,6 +92,12 @@ def browser_navigation_sections() -> list[dict[str, str]]:
             "description": "Translation and interpretation both run directly in the browser app.",
         },
         {
+            "id": "honorarios",
+            "label": "Honorários",
+            "status": "ready",
+            "description": "In-person interpreting fee requests (PDF), duplicate checks, and draft-only Gmail handoff.",
+        },
+        {
             "id": "gmail-intake",
             "label": "Gmail",
             "status": "ready",

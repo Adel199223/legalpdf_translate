@@ -48,7 +48,7 @@
           document.body.dataset.clientRuntimeMode = runtimeMode;
           document.body.dataset.clientActiveView = activeView;
           document.body.dataset.operatorChrome = operatorMode ? "on" : "off";
-          document.body.dataset.beginnerSurface = uiVariant === "qt" && ["dashboard", "new-job", "recent-jobs", "profile", "settings"].includes(activeView) && !operatorMode ? "true" : "false";
+          document.body.dataset.beginnerSurface = uiVariant === "qt" && ["dashboard", "new-job", "honorarios", "recent-jobs", "profile", "settings"].includes(activeView) && !operatorMode ? "true" : "false";
           document.body.dataset.clientBuildSha = bootstrap.buildSha || "";
           document.body.dataset.clientAssetVersion = bootstrap.assetVersion || "";
           document.body.dataset.clientLaunchSession = "";
@@ -664,6 +664,7 @@
             </div>
             <div class="workspace-action-buttons simple-action-buttons">
               <button type="button" class="primary-button" id="interpretation-open-review">Review details</button>
+              <button type="button" id="send-to-honorarios">Send Case Details to Honorários</button>
               <button type="button" id="clear-form">Start blank request</button>
               <details class="action-overflow-menu">
                 <summary id="interpretation-overflow-toggle">...</summary>
@@ -674,6 +675,33 @@
             </div>
           </div>
 
+          </div>
+        </section>
+
+        <section class="page-view hidden honorarios-view-panel" data-view="honorarios" aria-label="LegalPDF Honorários">
+          <div class="panel honorarios-module-toolbar">
+            <div class="honorarios-toolbar-copy">
+              <p class="eyebrow">Interpreting Fees</p>
+              <h2>LegalPDF Honorários</h2>
+              <p class="panel-copy" id="honorarios-mount-summary">Prepare canonical interpreting fee requests, check duplicates, and create draft-only Gmail handoffs.</p>
+            </div>
+            <div class="honorarios-toolbar-actions">
+              <span class="status-pill honorarios-mode-badge" id="honorarios-mode-badge">Isolated Test Mode</span>
+              <a class="ghost-button" id="honorarios-open-tab" href="/honorarios-shadow/" target="_blank" rel="noopener noreferrer">Open in New Tab</a>
+              <button type="button" class="ghost-button" id="honorarios-reload-btn">Reload Module</button>
+            </div>
+          </div>
+          <div class="panel hidden" id="honorarios-unavailable-card">
+            <h2>Honorários module is unavailable</h2>
+            <p class="panel-copy" id="honorarios-unavailable-reason">The mounted Honorários sub-application is not configured in this environment.</p>
+          </div>
+          <div class="honorarios-frame-shell" id="honorarios-frame-shell">
+            <iframe
+              id="honorarios-module-frame"
+              class="honorarios-module-frame"
+              title="LegalPDF Honorários"
+              loading="lazy"
+            ></iframe>
           </div>
         </section>
 

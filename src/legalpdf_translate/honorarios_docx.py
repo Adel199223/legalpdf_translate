@@ -217,8 +217,8 @@ def _irs_sentence_fragment(value: str) -> str:
 
 def _irs_sentence_fragment_interpretation(value: str) -> str:
     cleaned = value.strip().rstrip(".")
-    if cleaned.casefold() == "sem retenção":
-        return "não está sujeito a retenção de IRS"
+    if cleaned.casefold() in {"sem retenção", "sem retencao"}:
+        return "não tem retenção de IRS"
     return cleaned
 
 
@@ -285,16 +285,16 @@ def default_interpretation_recipient_block(case_entity: str, case_city: str = ""
     cleaned = _complete_case_entity_with_city(case_entity, case_city)
     cleaned_city = case_city.strip()
     if cleaned.casefold().startswith("ministério público de ".casefold()):
-        return f"Exmo. Senhor Procurador do {cleaned}"
+        return f"Exmo. Sr. Procurador do {cleaned}"
     if cleaned.casefold() == "ministério público":
         if cleaned_city:
-            return f"Exmo. Senhor Procurador do Ministério Público de {cleaned_city}"
-        return "Exmo. Senhor Procurador do Ministério Público"
+            return f"Exmo. Sr. Procurador do Ministério Público de {cleaned_city}"
+        return "Exmo. Sr. Procurador do Ministério Público"
     if cleaned:
-        return f"Exmo. Senhor Procurador da República do {cleaned}"
+        return f"Exmo. Sr. Procurador da República\n{cleaned}"
     if cleaned_city:
-        return f"Exmo. Senhor Procurador do Ministério Público de {cleaned_city}"
-    return "Exmo. Senhor Procurador da República"
+        return f"Exmo. Sr. Procurador do Ministério Público de {cleaned_city}"
+    return "Exmo. Sr. Procurador da República"
 
 
 def _interpretation_service_location_phrase(draft: HonorariosDraft) -> str:
@@ -396,16 +396,18 @@ def _interpretation_paragraph_texts(draft: HonorariosDraft) -> list[tuple[str, s
     if location_phrase:
         date_phrase = f"{date_phrase}, {location_phrase}"
     body_text = (
-        "Venho, por este meio, requerer o pagamento dos honorários devidos, em virtude de ter sido nomeado "
+        "Venho por este meio requerer o pagamento dos honorários devidos, em virtude de ter sido nomeado "
         f"intérprete no âmbito do processo acima identificado, {date_phrase}."
     )
     if draft.include_transport_sentence_in_honorarios:
         travel_destination = _interpretation_travel_destination(draft)
+        km_out = float(draft.travel_km_outbound) if float(draft.travel_km_outbound) > 0 else float(draft.travel_km_return)
+        km_ret = float(draft.travel_km_return) if float(draft.travel_km_return) > 0 else km_out
         body_text = (
             body_text[:-1]
             + ", bem como o pagamento das despesas de transporte entre "
-            f"{profile.travel_origin_label} e {travel_destination}, tendo percorrido "
-            f"{_format_km_value(_interpretation_one_way_distance(draft))} km em cada sentido."
+            f"{profile.travel_origin_label} e {travel_destination}, tendo dispensado "
+            f"{_format_km_value(km_out)} Km para a ida e {_format_km_value(km_ret)} Km para a volta."
         )
     paragraphs: list[tuple[str, str]] = [
         (f"Número de processo: {draft.case_number}", "left"),
@@ -421,7 +423,7 @@ def _interpretation_paragraph_texts(draft: HonorariosDraft) -> list[tuple[str, s
             ("", "left"),
             (body_text, "left"),
             (
-                f"Este serviço inclui a taxa de IVA de {profile.iva_text} e {_irs_sentence_fragment_interpretation(profile.irs_text)}.",
+                f"Este serviço inclui a taxa IVA de {profile.iva_text} e {_irs_sentence_fragment_interpretation(profile.irs_text)}.",
                 "left",
             ),
             ("", "left"),
@@ -429,11 +431,11 @@ def _interpretation_paragraph_texts(draft: HonorariosDraft) -> list[tuple[str, s
             ("", "left"),
             ("Melhores cumprimentos,", "left"),
             ("", "left"),
-            ("Espera deferimento,", "center"),
+            ("Espera deferimento", "center"),
             ("", "left"),
-            (f"{draft.case_city}, {draft.date_pt}", "center"),
+            (f"{draft.case_city} {draft.date_pt}", "center"),
             ("", "left"),
-            ("O Requerente,", "center"),
+            ("O requerente", "center"),
             ("", "left"),
             (profile.document_name, "center"),
         ]

@@ -360,20 +360,20 @@ def test_build_interpretation_honorarios_paragraph_texts_uses_interpretation_tem
 
     paragraphs = build_honorarios_paragraph_texts(draft)
 
-    assert paragraphs[2] == ("Exmo. Senhor Procurador do Ministério Público de Beja", "address")
+    assert paragraphs[2] == ("Exmo. Sr. Procurador do Ministério Público de Beja", "address")
     assert "intérprete" in paragraphs[7][0]
     assert "no dia 09/04/2025, na GNR de Vidigueira" in paragraphs[7][0]
     assert "entre Marmelar e Vidigueira" in paragraphs[7][0]
-    assert "50 km em cada sentido" in paragraphs[7][0]
-    assert "não está sujeito a retenção de IRS" in paragraphs[8][0]
+    assert "50 Km para a ida e 50 Km para a volta" in paragraphs[7][0]
+    assert "taxa IVA de 23% e não tem retenção de IRS." in paragraphs[8][0]
     assert paragraphs[10] == (
         f"O Pagamento deverá ser efetuado para o seguinte IBAN: {profile.iban}",
         "left",
     )
     assert paragraphs[12] == ("Melhores cumprimentos,", "left")
-    assert paragraphs[14] == ("Espera deferimento,", "center")
-    assert paragraphs[16] == ("Beja, 28 de abril de 2025", "center")
-    assert paragraphs[18] == ("O Requerente,", "center")
+    assert paragraphs[14] == ("Espera deferimento", "center")
+    assert paragraphs[16] == ("Beja 28 de abril de 2025", "center")
+    assert paragraphs[18] == ("O requerente", "center")
     assert paragraphs[20] == (profile.document_name, "center")
 
 
@@ -402,7 +402,7 @@ def test_interpretation_honorarios_expands_service_entity_city_template() -> Non
 def test_default_interpretation_recipient_block_uses_case_city_for_plain_ministerio_publico() -> None:
     recipient = default_interpretation_recipient_block("Ministério Público", "Beja")
 
-    assert recipient == "Exmo. Senhor Procurador do Ministério Público de Beja"
+    assert recipient == "Exmo. Sr. Procurador do Ministério Público de Beja"
     assert "\n" not in recipient
 
 
@@ -410,26 +410,26 @@ def test_default_interpretation_recipient_block_appends_case_city_for_generic_en
     recipient = default_interpretation_recipient_block("Tribunal Judicial", "Ferreira do Alentejo")
 
     assert recipient == (
-        "Exmo. Senhor Procurador da República do Tribunal Judicial de Ferreira do Alentejo"
+        "Exmo. Sr. Procurador da República\nTribunal Judicial de Ferreira do Alentejo"
     )
 
 
 def test_default_interpretation_recipient_block_keeps_existing_city_accent_insensitively() -> None:
     recipient = default_interpretation_recipient_block("Tribunal Judicial de Évora", "Evora")
 
-    assert recipient == "Exmo. Senhor Procurador da República do Tribunal Judicial de Évora"
+    assert recipient == "Exmo. Sr. Procurador da República\nTribunal Judicial de Évora"
 
 
 def test_default_interpretation_recipient_block_handles_trailing_preposition_without_duplication() -> None:
     recipient = default_interpretation_recipient_block("Tribunal Judicial de", "Beja")
 
-    assert recipient == "Exmo. Senhor Procurador da República do Tribunal Judicial de Beja"
+    assert recipient == "Exmo. Sr. Procurador da República\nTribunal Judicial de Beja"
 
 
 def test_default_interpretation_recipient_block_completes_generic_suffix_with_city() -> None:
     recipient = default_interpretation_recipient_block("Tribunal Judicial da Comarca", "Beja")
 
-    assert recipient == "Exmo. Senhor Procurador da República do Tribunal Judicial da Comarca de Beja"
+    assert recipient == "Exmo. Sr. Procurador da República\nTribunal Judicial da Comarca de Beja"
 
 
 def test_build_interpretation_honorarios_draft_falls_back_to_service_city_for_case_city() -> None:
@@ -447,8 +447,8 @@ def test_build_interpretation_honorarios_draft_falls_back_to_service_city_for_ca
     paragraphs = build_honorarios_paragraph_texts(draft)
 
     assert draft.case_city == "Beja"
-    assert paragraphs[2] == ("Exmo. Senhor Procurador do Ministério Público de Beja", "address")
-    assert paragraphs[16] == ("Beja, 27 de março de 2026", "center")
+    assert paragraphs[2] == ("Exmo. Sr. Procurador do Ministério Público de Beja", "address")
+    assert paragraphs[16] == ("Beja 27 de março de 2026", "center")
 
 
 def test_build_interpretation_honorarios_draft_uses_creation_date_for_footer() -> None:
@@ -487,7 +487,7 @@ def test_build_interpretation_honorarios_short_form_omits_service_location_phras
     body_text = next(
         text
         for text, _kind in build_honorarios_paragraph_texts(draft)
-        if "Venho, por este meio, requerer o pagamento dos honorários devidos" in text
+        if "Venho por este meio requerer o pagamento dos honorários devidos" in text
     )
     assert "na GNR de" not in body_text
     assert "na cidade de" not in body_text
@@ -514,11 +514,11 @@ def test_build_interpretation_honorarios_can_omit_transport_clause() -> None:
     body_text = next(
         text
         for text, _kind in build_honorarios_paragraph_texts(draft)
-        if "Venho, por este meio, requerer o pagamento dos honorários devidos" in text
+        if "Venho por este meio requerer o pagamento dos honorários devidos" in text
     )
 
     assert "despesas de transporte" not in body_text
-    assert "km em cada sentido" not in body_text
+    assert "Km para a ida" not in body_text
     assert body_text.endswith("no dia 09/04/2025.")
 
 
@@ -546,19 +546,18 @@ def test_generate_interpretation_honorarios_docx_includes_completed_case_city_in
 
     doc = Document(output)
     paragraphs = doc.paragraphs
-    assert paragraphs[2].text == (
-        "Exmo. Senhor Procurador da República do Tribunal Judicial de Ferreira do Alentejo"
-    )
-    assert "no dia 11/03/2026" in paragraphs[7].text
-    assert paragraphs[10].text == f"O Pagamento deverá ser efetuado para o seguinte IBAN: {profile.iban}"
-    assert paragraphs[12].text == "Melhores cumprimentos,"
-    assert paragraphs[14].text == "Espera deferimento,"
-    assert paragraphs[14].alignment == WD_ALIGN_PARAGRAPH.CENTER
-    assert paragraphs[16].text == "Ferreira do Alentejo, 12 de março de 2026"
-    assert paragraphs[18].text == "O Requerente,"
-    assert paragraphs[18].alignment == WD_ALIGN_PARAGRAPH.CENTER
-    assert paragraphs[20].text == profile.document_name
-    assert paragraphs[20].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert paragraphs[2].text == "Exmo. Sr. Procurador da República"
+    assert paragraphs[3].text == "Tribunal Judicial de Ferreira do Alentejo"
+    assert "no dia 11/03/2026" in paragraphs[8].text
+    assert paragraphs[11].text == f"O Pagamento deverá ser efetuado para o seguinte IBAN: {profile.iban}"
+    assert paragraphs[13].text == "Melhores cumprimentos,"
+    assert paragraphs[15].text == "Espera deferimento"
+    assert paragraphs[15].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert paragraphs[17].text == "Ferreira do Alentejo 12 de março de 2026"
+    assert paragraphs[19].text == "O requerente"
+    assert paragraphs[19].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert paragraphs[21].text == profile.document_name
+    assert paragraphs[21].alignment == WD_ALIGN_PARAGRAPH.CENTER
 
 
 def test_honorarios_dialog_validates_required_fields(tmp_path: Path, monkeypatch) -> None:
@@ -1343,10 +1342,10 @@ def test_honorarios_dialog_interpretation_transport_toggle_disables_distance_and
         body_text = next(
             text
             for text, _kind in build_honorarios_paragraph_texts(rebuilt)
-            if "Venho, por este meio, requerer o pagamento dos honorários devidos" in text
+            if "Venho por este meio requerer o pagamento dos honorários devidos" in text
         )
         assert "despesas de transporte" not in body_text
-        assert "km em cada sentido" not in body_text
+        assert "Km para a ida" not in body_text
         dialog.include_transport_sentence_check.setChecked(True)
         app.processEvents()
         assert dialog.travel_km_outbound_edit.isEnabled() is True
@@ -1387,10 +1386,10 @@ def test_honorarios_dialog_interpretation_recipient_default_tracks_case_city(
     try:
         dialog.show()
         app.processEvents()
-        assert dialog.recipient_block_edit.toPlainText() == "Exmo. Senhor Procurador do Ministério Público de Beja"
+        assert dialog.recipient_block_edit.toPlainText() == "Exmo. Sr. Procurador do Ministério Público de Beja"
         dialog.case_city_edit.setText("Serpa")
         app.processEvents()
-        assert dialog.recipient_block_edit.toPlainText() == "Exmo. Senhor Procurador do Ministério Público de Serpa"
+        assert dialog.recipient_block_edit.toPlainText() == "Exmo. Sr. Procurador do Ministério Público de Serpa"
     finally:
         dialog.close()
         dialog.deleteLater()
@@ -1428,12 +1427,12 @@ def test_honorarios_dialog_interpretation_recipient_default_tracks_case_city_for
         dialog.show()
         app.processEvents()
         assert dialog.recipient_block_edit.toPlainText() == (
-            "Exmo. Senhor Procurador da República do Tribunal Judicial de Ferreira do Alentejo"
+            "Exmo. Sr. Procurador da República\nTribunal Judicial de Ferreira do Alentejo"
         )
         dialog.case_city_edit.setText("Beja")
         app.processEvents()
         assert dialog.recipient_block_edit.toPlainText() == (
-            "Exmo. Senhor Procurador da República do Tribunal Judicial de Beja"
+            "Exmo. Sr. Procurador da República\nTribunal Judicial de Beja"
         )
     finally:
         dialog.close()
