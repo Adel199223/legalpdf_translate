@@ -48,14 +48,15 @@ Run from `C:\Users\FA507\.codex\legalpdf_translate`:
 .\.venv311\Scripts\python.exe tooling/legalpdf_backup.py recovery-sheet
 
 # Opt-in off-device mirror (copies ONLY encrypted archives/ + source-vault/, NEVER keys/ or recovery keys;
-# enforces independent 30-daily/12-monthly GFS retention keeping >=1 archive, refuses empty local vault, and never deletes source-vault objects)
-.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py sync-offdevice --dest <EXTERNAL_OR_CLOUD_PATH> --dry-run
+# enforces local backup completion verification, independent 30-daily/12-monthly GFS retention keeping >=1 archive, refuses empty local vault, and never deletes source-vault objects)
+.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py sync-offdevice --dest "G:\My Drive\LegalPDF-Encrypted-Backups" --require-local-ok --wait-for-local-seconds 900 --max-local-age-hours 24 --dry-run
 
-# After explicit user authorization of <EXTERNAL_OR_CLOUD_PATH>, register daily 20:45 off-device sync:
-powershell -ExecutionPolicy Bypass -File scripts/register_offdevice_backup_task.ps1 -Destination "<EXTERNAL_OR_CLOUD_PATH>"
+# Daily 20:45 off-device sync schedule (waits up to 15 min for 20:30 local backup completion and verifies backup_state.json + SHA-256):
+powershell -ExecutionPolicy Bypass -File scripts/register_offdevice_backup_task.ps1 -Destination "G:\My Drive\LegalPDF-Encrypted-Backups" -StartTime "20:45"
 ```
 
 ## Automated Daily Schedule
 
-- Scheduled Task: `LegalPDFDailyEncryptedBackup` (daily run at `20:30` invoking `.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py backup`).
-- Query schedule status: `schtasks /Query /TN LegalPDFDailyEncryptedBackup /V /FO LIST`.
+- Local Vault Task: `LegalPDFDailyEncryptedBackup` (daily at `20:30` invoking `.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py backup`; records completion state and archive SHA-256 in `C:\Users\FA507\LegalPDF-Backups\backup_state.json`).
+- Off-Device Sync Task: `LegalPDFDailyOffDeviceBackup` (daily at `20:45`, using `--require-local-ok --wait-for-local-seconds 900 --max-local-age-hours 24` to sync encrypted archives and encrypted `source-vault/` objects into Google Drive Stream mode `G:\My Drive\LegalPDF-Encrypted-Backups`).
+- Query schedule status: `schtasks /Query /TN LegalPDFDailyEncryptedBackup /V /FO LIST` and `schtasks /Query /TN LegalPDFDailyOffDeviceBackup /V /FO LIST`.

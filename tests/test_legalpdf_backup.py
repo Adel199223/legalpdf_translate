@@ -286,3 +286,80 @@ def test_offdevice_sync_resists_local_wipe_preserves_objects_and_writes_recovery
     assert key_b64 in sheet_path.read_text(encoding="utf-8")
     out_text = capsys.readouterr().out
     assert key_b64 not in out_text
+
+
+def test_local_backup_completion_check_and_interrupted_upload_safety(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    import threading
+    import time
+
+    translate_app, hon_root = _seed_synthetic_sources(tmp_path)
+    backup_root = tmp_path / "vault_verified"
+
+    # Cloud sync guard includes Google Drive "My Drive" paths
+    assert bak._is_cloud_sync_path(Path(r"G:\My Drive\LegalPDF-Recovery-Key\master_recovery_key.json")) is True
+
+    # Run a valid local backup -> writes backup_state.json == ok
+    res = bak.run_backup(
+        backup_root=backup_root,
+        translate_appdata=translate_app,
+        honorarios_root=hon_root,
+        protect_fn=_xor_protect,
+        unprotect_fn=_xor_unprotect,
+    )
+    state = json.loads((backup_root / bak.BACKUP_STATE_FILENAME).read_text(encoding="utf-8"))
+    assert state["status"] == "ok"
+    assert state["archive_name"] == Path(res["archive_path"]).name
+
+    off_dest = tmp_path / "OffDeviceVerified"
+
+    # Wait logic waits cleanly for active .backup.lock and then succeeds
+    lock_file = backup_root / ".backup.lock"
+    lock_file.write_text("99999\n", encoding="utf-8")
+    def _release_lock() -> None:
+        time.sleep(0.15)
+        lock_file.unlink(missing_ok=True)
+    t = threading.Thread(target=_release_lock, daemon=True)
+    t.start()
+    sync_ok = bak.sync_offdevice(
+        backup_root=backup_root,
+        dest=off_dest,
+        require_local_ok=True,
+        wait_for_local_seconds=5,
+        max_local_age_hours=24.0,
+        poll_interval_seconds=0.05,
+    )
+    t.join(timeout=2)
+    assert sync_ok["local_backup_verified"] is True
+    assert sync_ok["verified_archive_name"] == Path(res["archive_path"]).name
+    assert (backup_root / bak.OFFDEVICE_SYNC_STATE_FILENAME).is_file()
+
+    # Refuses when local backup_state.json indicates failure
+    (backup_root / bak.BACKUP_STATE_FILENAME).write_text('{"status": "failed"}\n', encoding="utf-8")
+    with pytest.raises(bak.BackupError, match="expected 'ok'"):
+        bak.sync_offdevice(backup_root=backup_root, dest=off_dest, require_local_ok=True)
+
+    # Restore valid state, seed an orphaned .tmp file + simulate mid-copy interruption on a new archive:
+    # partial .tmp must be cleaned up and existing off-device archives must remain untouched.
+    (backup_root / bak.BACKUP_STATE_FILENAME).write_text(json.dumps(state), encoding="utf-8")
+    orphan = off_dest / "archives" / "stale.lpdfbak.tmp"
+    orphan.write_bytes(b"partial")
+    res2 = bak.run_backup(
+        backup_root=backup_root,
+        translate_appdata=translate_app,
+        honorarios_root=hon_root,
+        protect_fn=_xor_protect,
+        unprotect_fn=_xor_unprotect,
+    )
+    orig_copy2 = bak.shutil.copy2
+    def _fail_on_second(src, dst, *args, **kwargs):
+        if Path(res2["archive_path"]).name in str(dst):
+            Path(dst).write_bytes(b"partial-copy")
+            raise OSError("Simulated network outage")
+        return orig_copy2(src, dst, *args, **kwargs)
+    monkeypatch.setattr(bak.shutil, "copy2", _fail_on_second)
+    with pytest.raises(bak.BackupError, match="interrupted"):
+        bak.sync_offdevice(backup_root=backup_root, dest=off_dest, require_local_ok=True)
+    assert not orphan.exists()
+    assert not (off_dest / "archives" / f"{Path(res2['archive_path']).name}.tmp").exists()
+    assert (off_dest / "archives" / Path(res["archive_path"]).name).is_file()

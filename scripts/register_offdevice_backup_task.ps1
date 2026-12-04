@@ -5,6 +5,10 @@ param(
 
     [string]$StartTime = "20:45",
 
+    [int]$WaitForLocalSeconds = 900,
+
+    [double]$MaxLocalAgeHours = 24,
+
     [switch]$DryRun,
 
     [switch]$NoPrune
@@ -33,9 +37,21 @@ if ($ResolvedDest.StartsWith($VaultRoot, [System.StringComparison]::OrdinalIgnor
 if ($ResolvedDest.StartsWith($KeyRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing to register off-device sync inside $KeyRoot"
 }
+$DestDrive = Split-Path -Qualifier $ResolvedDest
+if ($DestDrive -and -not (Test-Path -LiteralPath "$DestDrive\")) {
+    throw "Off-device destination drive $DestDrive\ is unavailable or not mounted."
+}
 
 Write-Output "[offdevice-sync] Verifying sync-offdevice --dry-run against $ResolvedDest"
-$DryArgs = @($BackupScript, "sync-offdevice", "--dest", $ResolvedDest, "--dry-run")
+$DryArgs = @(
+    $BackupScript,
+    "sync-offdevice",
+    "--dest", $ResolvedDest,
+    "--require-local-ok",
+    "--wait-for-local-seconds", "$WaitForLocalSeconds",
+    "--max-local-age-hours", "$MaxLocalAgeHours",
+    "--dry-run"
+)
 if ($NoPrune) {
     $DryArgs += "--no-prune"
 }
@@ -49,15 +65,15 @@ if ($DryRun) {
     exit 0
 }
 
-$CmdLine = "`"$PythonExe`" `"$BackupScript`" sync-offdevice --dest `"$ResolvedDest`""
+$PyArgs = "`"$BackupScript`" sync-offdevice --dest `"$ResolvedDest`" --require-local-ok --wait-for-local-seconds $WaitForLocalSeconds --max-local-age-hours $MaxLocalAgeHours"
 if ($NoPrune) {
-    $CmdLine += " --no-prune"
+    $PyArgs += " --no-prune"
 }
 
 Write-Output "[offdevice-sync] Registering Windows Scheduled Task \LegalPDFDailyOffDeviceBackup at $StartTime"
-schtasks /Create /TN "LegalPDFDailyOffDeviceBackup" /TR $CmdLine /SC DAILY /ST $StartTime /F
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to register \LegalPDFDailyOffDeviceBackup (exit $LASTEXITCODE)."
-}
+$Action = New-ScheduledTaskAction -Execute $PythonExe -Argument $PyArgs -WorkingDirectory $RepoRoot
+$Trigger = New-ScheduledTaskTrigger -Daily -At $StartTime
+$Settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName "LegalPDFDailyOffDeviceBackup" -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
 
-schtasks /Query /TN "LegalPDFDailyOffDeviceBackup" /V /FO LIST | Select-String -Pattern 'TaskName|Status|Schedule Type|Start Time|Task To Run'
+Get-ScheduledTask -TaskName "LegalPDFDailyOffDeviceBackup" | Select-Object TaskName, State, @{Name='StartBoundary';Expression={$_.Triggers[0].StartBoundary}}, @{Name='Execute';Expression={$_.Actions[0].Execute}}, @{Name='Arguments';Expression={$_.Actions[0].Arguments}} | Format-List

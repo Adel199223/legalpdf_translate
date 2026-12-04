@@ -21,7 +21,7 @@ import base64
 import csv
 import ctypes
 from ctypes import wintypes
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -33,6 +33,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 import zipfile
 from typing import Any, Callable
 
@@ -48,11 +49,15 @@ DEFAULT_HONORARIOS_ROOT = Path(r"C:\Users\FA507\Documents\Codex\2026-05-02\gmail
 DEFAULT_KEEP_DAILY = 30
 DEFAULT_KEEP_MONTHLY = 12
 DEFAULT_KEEP_ARCHIVES = DEFAULT_KEEP_DAILY
+BACKUP_STATE_FILENAME = "backup_state.json"
+OFFDEVICE_SYNC_STATE_FILENAME = "offdevice_sync_state.json"
 _ARCHIVE_STAMP_RE = re.compile(r"^legalpdf_backup_(\d{8})T(\d{6})Z")
 _CLOUD_SYNC_DIR_NAMES = frozenset({
     "onedrive",
     "google drive",
     "googledrive",
+    "my drive",
+    "shared drives",
     "dropbox",
     "iclouddrive",
     "box sync",
@@ -218,6 +223,23 @@ def is_excluded_backup_relpath(relpath: str) -> bool:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json_safe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 def load_or_create_master_key(
@@ -659,73 +681,113 @@ def run_backup(
     archives_dir.mkdir(parents=True, exist_ok=True)
 
     with _BackupFileLock(backup_root / ".backup.lock"):
-        key, key_id, key_path = load_or_create_master_key(
-            backup_root,
-            protect_fn=protect_fn,
-            unprotect_fn=unprotect_fn,
+        started_at = datetime.now(timezone.utc).isoformat()
+        state_path = backup_root / BACKUP_STATE_FILENAME
+        _atomic_write_json(
+            state_path,
+            {
+                "schema_version": 1,
+                "status": "running",
+                "started_at": started_at,
+                "pid": os.getpid(),
+            },
         )
-        entries, manifest = _collect_backup_entries(
-            translate_appdata=translate_appdata,
-            honorarios_root=honorarios_root,
-            include_source_uploads=include_source_uploads,
-        )
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
-            for arcname, data in entries:
-                if is_excluded_backup_relpath(arcname):
-                    raise BackupError(f"Secret exclusion violation blocked archiving: {arcname}")
-                zf.writestr(arcname, data)
-        zip_bytes = buf.getvalue()
-        encrypted = _encrypt_zip_payload(zip_bytes, key, key_id, manifest)
-
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        archive_path = archives_dir / f"legalpdf_backup_{stamp}.lpdfbak"
-        sidecar_path = archives_dir / f"legalpdf_backup_{stamp}.manifest.json"
-        if archive_path.exists():
-            suffix = secrets.token_hex(3)
-            archive_path = archives_dir / f"legalpdf_backup_{stamp}_{suffix}.lpdfbak"
-            sidecar_path = archives_dir / f"legalpdf_backup_{stamp}_{suffix}.manifest.json"
-
-        tmp_archive = archive_path.with_suffix(".lpdfbak.tmp")
-        tmp_archive.write_bytes(encrypted)
-        os.replace(tmp_archive, archive_path)
-
-        sidecar_summary = {
-            "schema_version": 2,
-            "created_at": manifest["created_at"],
-            "archive_name": archive_path.name,
-            "archive_size": len(encrypted),
-            "key_id": key_id,
-            "file_count": manifest["file_count"],
-            "excluded_count": manifest["excluded_count"],
-            "sqlite_summary": manifest["sqlite_summary"],
-            "translate_outputs_summary": manifest["translate_outputs_summary"],
-            "honorarios_summary": manifest["honorarios_summary"],
-        }
-        sidecar_path.write_text(json.dumps(sidecar_summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-        removed: list[str] = []
-        existing_archives = sorted(archives_dir.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name))
-        to_keep = _select_archives_to_keep(
-            existing_archives,
-            keep_daily=effective_daily,
-            keep_monthly=effective_monthly,
-        )
-        for cand in existing_archives:
-            if cand not in to_keep:
-                cand.unlink(missing_ok=True)
-                cand.with_suffix(".manifest.json").unlink(missing_ok=True)
-                removed.append(cand.name)
-
-        source_vault_summary: dict[str, Any] = {"enabled": False}
-        if sync_source_vault:
-            source_vault_summary = _sync_encrypted_source_vault(
-                honorarios_root=honorarios_root,
-                backup_root=backup_root,
-                key=key,
-                key_id=key_id,
+        try:
+            key, key_id, key_path = load_or_create_master_key(
+                backup_root,
+                protect_fn=protect_fn,
+                unprotect_fn=unprotect_fn,
             )
+            entries, manifest = _collect_backup_entries(
+                translate_appdata=translate_appdata,
+                honorarios_root=honorarios_root,
+                include_source_uploads=include_source_uploads,
+            )
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
+                for arcname, data in entries:
+                    if is_excluded_backup_relpath(arcname):
+                        raise BackupError(f"Secret exclusion violation blocked archiving: {arcname}")
+                    zf.writestr(arcname, data)
+            zip_bytes = buf.getvalue()
+            encrypted = _encrypt_zip_payload(zip_bytes, key, key_id, manifest)
+            archive_sha256 = _sha256_bytes(encrypted)
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            archive_path = archives_dir / f"legalpdf_backup_{stamp}.lpdfbak"
+            sidecar_path = archives_dir / f"legalpdf_backup_{stamp}.manifest.json"
+            if archive_path.exists():
+                suffix = secrets.token_hex(3)
+                archive_path = archives_dir / f"legalpdf_backup_{stamp}_{suffix}.lpdfbak"
+                sidecar_path = archives_dir / f"legalpdf_backup_{stamp}_{suffix}.manifest.json"
+
+            tmp_archive = archive_path.with_suffix(".lpdfbak.tmp")
+            tmp_archive.write_bytes(encrypted)
+            os.replace(tmp_archive, archive_path)
+
+            sidecar_summary = {
+                "schema_version": 2,
+                "created_at": manifest["created_at"],
+                "archive_name": archive_path.name,
+                "archive_size": len(encrypted),
+                "key_id": key_id,
+                "file_count": manifest["file_count"],
+                "excluded_count": manifest["excluded_count"],
+                "sqlite_summary": manifest["sqlite_summary"],
+                "translate_outputs_summary": manifest["translate_outputs_summary"],
+                "honorarios_summary": manifest["honorarios_summary"],
+            }
+            sidecar_path.write_text(json.dumps(sidecar_summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+            removed: list[str] = []
+            existing_archives = sorted(archives_dir.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name))
+            to_keep = _select_archives_to_keep(
+                existing_archives,
+                keep_daily=effective_daily,
+                keep_monthly=effective_monthly,
+            )
+            for cand in existing_archives:
+                if cand not in to_keep:
+                    cand.unlink(missing_ok=True)
+                    cand.with_suffix(".manifest.json").unlink(missing_ok=True)
+                    removed.append(cand.name)
+
+            source_vault_summary: dict[str, Any] = {"enabled": False}
+            if sync_source_vault:
+                source_vault_summary = _sync_encrypted_source_vault(
+                    honorarios_root=honorarios_root,
+                    backup_root=backup_root,
+                    key=key,
+                    key_id=key_id,
+                )
+        except Exception as exc:
+            _atomic_write_json(
+                state_path,
+                {
+                    "schema_version": 1,
+                    "status": "failed",
+                    "started_at": started_at,
+                    "failed_at": datetime.now(timezone.utc).isoformat(),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            raise
+
+        _atomic_write_json(
+            state_path,
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "started_at": started_at,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+                "archive_name": archive_path.name,
+                "archive_sha256": archive_sha256,
+                "archive_size_bytes": len(encrypted),
+                "key_id": key_id,
+                "source_vault_object_count": int(source_vault_summary.get("unique_object_count", 0)),
+            },
+        )
 
     return {
         "status": "ok",
@@ -766,6 +828,8 @@ def backup_status(*, backup_root: Path = DEFAULT_BACKUP_ROOT) -> dict[str, Any]:
         "total_archive_bytes": total_bytes,
         "latest": latest_info,
         "source_vault_summary": vault_summary,
+        "local_backup_state": _read_json_safe(backup_root / BACKUP_STATE_FILENAME),
+        "offdevice_sync_state": _read_json_safe(backup_root / OFFDEVICE_SYNC_STATE_FILENAME),
     }
 
 
@@ -1017,6 +1081,87 @@ def _is_valid_encrypted_archive(path: Path) -> bool:
         return False
 
 
+def _wait_and_verify_local_backup(
+    src_root: Path,
+    *,
+    require_local_ok: bool,
+    wait_for_local_seconds: int,
+    max_local_age_hours: float,
+    poll_interval_seconds: float,
+) -> dict[str, Any] | None:
+    """Optionally wait for an active local backup lock and verify completed local state."""
+    lock_path = src_root / ".backup.lock"
+    state_path = src_root / BACKUP_STATE_FILENAME
+    deadline = time.monotonic() + max(0, int(wait_for_local_seconds))
+
+    while True:
+        state = _read_json_safe(state_path)
+        active = lock_path.exists() or state.get("status") == "running"
+        if not active:
+            break
+        if time.monotonic() >= deadline:
+            raise BackupError("Timed out waiting for local encrypted backup to finish before off-device sync.")
+        time.sleep(max(0.05, float(poll_interval_seconds)))
+
+    if not require_local_ok:
+        return None
+
+    state = _read_json_safe(state_path)
+    if state.get("status") != "ok":
+        status_label = str(state.get("status") or "missing")
+        raise BackupError(
+            f"Refusing off-device sync: local backup status is '{status_label}', expected 'ok'."
+        )
+
+    archive_name = str(state.get("archive_name") or "").strip()
+    if not archive_name:
+        raise BackupError("Refusing off-device sync: local backup state is missing archive_name.")
+    archive_path = src_root / "archives" / archive_name
+    if not _is_valid_encrypted_archive(archive_path):
+        raise BackupError(f"Refusing off-device sync: verified local archive missing or invalid: {archive_name}")
+
+    expected_sha = str(state.get("archive_sha256") or "").strip()
+    if expected_sha and _sha256_bytes(archive_path.read_bytes()) != expected_sha:
+        raise BackupError(f"Refusing off-device sync: local archive SHA-256 mismatch for {archive_name}")
+
+    completed_raw = str(state.get("completed_at") or "").strip()
+    if max_local_age_hours > 0:
+        if not completed_raw:
+            raise BackupError("Refusing off-device sync: local backup state is missing completed_at timestamp.")
+        try:
+            completed_dt = datetime.fromisoformat(completed_raw)
+            if completed_dt.tzinfo is None:
+                completed_dt = completed_dt.replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise BackupError("Refusing off-device sync: invalid local backup completed_at timestamp.") from exc
+        if (datetime.now(timezone.utc) - completed_dt) > timedelta(hours=float(max_local_age_hours)):
+            raise BackupError(
+                f"Refusing off-device sync: latest local backup ({completed_raw}) is older than {max_local_age_hours}h."
+            )
+
+    return {
+        "archive_name": archive_name,
+        "completed_at": completed_raw,
+    }
+
+
+def _cleanup_orphan_tmp_files(dst_root: Path) -> int:
+    """Remove abandoned *.tmp transfer files in off-device target without touching real backups."""
+    cleaned = 0
+    for rel_dir in ("archives", "source-vault", "source-vault/objects"):
+        d = dst_root / rel_dir
+        if not d.is_dir():
+            continue
+        for item in d.iterdir():
+            if item.is_file() and item.name.endswith(".tmp"):
+                try:
+                    item.unlink(missing_ok=True)
+                    cleaned += 1
+                except OSError:
+                    pass
+    return cleaned
+
+
 def sync_offdevice(
     *,
     backup_root: Path = DEFAULT_BACKUP_ROOT,
@@ -1025,131 +1170,180 @@ def sync_offdevice(
     keep_daily: int = DEFAULT_KEEP_DAILY,
     keep_monthly: int = DEFAULT_KEEP_MONTHLY,
     prune_offdevice: bool = True,
+    require_local_ok: bool = False,
+    wait_for_local_seconds: int = 0,
+    max_local_age_hours: float = 0.0,
+    poll_interval_seconds: float = 1.0,
 ) -> dict[str, Any]:
     """Copy encrypted archives and deduplicated source-vault objects off-device safely.
 
     Safety guarantees:
+    - Optionally waits for active local backup lock and verifies local backup_state.json == ok + SHA-256.
+    - Verifies destination drive/mount availability before copying or pruning.
     - Refuses if dest is inside backup_root, inside DEFAULT_RECOVERY_KEY_PATH.parent,
       or already contains any recovery key or DPAPI blob.
     - Refuses if backup_root has zero valid ARCHIVE_MAGIC (.lpdfbak) files, preventing
       an empty or damaged local vault from wiping remote archives.
-    - Never blindly mirrors local deletions: copies/updates archives and applies
-      independent off-device GFS retention keeping at least one archive, and never
-      deletes encrypted source-vault objects (*.lpdfobj).
+    - Cleans stale .tmp partials on recovery, cleans partial .tmp on interrupted I/O without
+      pruning existing off-device archives, and never deletes encrypted source-vault objects (*.lpdfobj).
     """
     src_root = backup_root.resolve(strict=False)
     dst_root = dest.resolve(strict=False)
     key_dir = DEFAULT_RECOVERY_KEY_PATH.parent.resolve(strict=False)
+    sync_state_path = src_root / OFFDEVICE_SYNC_STATE_FILENAME
+
+    def _record_sync_state(payload: dict[str, Any]) -> None:
+        if dry_run or not src_root.exists():
+            return
+        try:
+            _atomic_write_json(sync_state_path, payload)
+        except OSError:
+            pass
+
     if dst_root == src_root or src_root in dst_root.parents:
         raise BackupError("Off-device sync destination must be outside backup_root.")
     if dst_root == key_dir or key_dir in dst_root.parents:
         raise BackupError("Off-device sync destination must not reside inside the recovery key folder.")
-    if dst_root.exists():
-        for existing in dst_root.rglob("*"):
-            if not existing.is_file():
-                continue
-            low = existing.name.lower()
-            if (
-                ("recovery" in low and (low.endswith(".json") or low.endswith(".txt")))
-                or low.endswith(".dpapi")
-                or "master_key" in low
-                or low == "recovery_sheet.txt"
-            ):
-                raise BackupError(
-                    f"Refusing off-device sync: key material ({existing.name}) must never coexist with off-device archives."
-                )
 
-    archives_src = src_root / "archives"
-    valid_local_archives = (
-        sorted(
-            (p for p in archives_src.glob("legalpdf_backup_*.lpdfbak") if _is_valid_encrypted_archive(p)),
-            key=lambda p: (_archive_timestamp(p), p.name),
-        )
-        if archives_src.is_dir()
-        else []
-    )
-    if not valid_local_archives:
-        raise BackupError(
-            "Refusing off-device sync: local vault has no valid encrypted archives (LPDFBAK1)."
+    try:
+        verified_local = _wait_and_verify_local_backup(
+            src_root,
+            require_local_ok=require_local_ok,
+            wait_for_local_seconds=wait_for_local_seconds,
+            max_local_age_hours=max_local_age_hours,
+            poll_interval_seconds=poll_interval_seconds,
         )
 
-    copied: list[str] = []
-    skipped_unchanged: list[str] = []
-    pruned_offdevice: list[str] = []
+        if os.name == "nt" and dst_root.drive:
+            drive_root = Path(f"{dst_root.drive}\\")
+            if not drive_root.exists():
+                raise BackupError(f"Off-device destination drive {drive_root} is unavailable or not mounted.")
 
-    def _sync_file(src_file: Path, rel_str: str) -> None:
-        dst_file = dst_root / rel_str
-        src_st = src_file.stat()
-        if dst_file.is_file():
-            dst_st = dst_file.stat()
-            if dst_st.st_size == src_st.st_size and int(dst_st.st_mtime) == int(src_st.st_mtime):
-                skipped_unchanged.append(rel_str)
-                return
-        copied.append(rel_str)
-        if not dry_run:
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dst_file.with_name(f"{dst_file.name}.tmp")
-            shutil.copy2(src_file, tmp)
-            os.replace(tmp, dst_file)
+        if dst_root.exists():
+            for existing in dst_root.rglob("*"):
+                if not existing.is_file():
+                    continue
+                low = existing.name.lower()
+                if (
+                    ("recovery" in low and (low.endswith(".json") or low.endswith(".txt")))
+                    or low.endswith(".dpapi")
+                    or "master_key" in low
+                    or low == "recovery_sheet.txt"
+                ):
+                    raise BackupError(
+                        f"Refusing off-device sync: key material ({existing.name}) must never coexist with off-device archives."
+                    )
 
-    expected_archive_names: set[str] = set()
-    for arch in valid_local_archives:
-        expected_archive_names.add(arch.name)
-        _sync_file(arch, f"archives/{arch.name}")
-        sidecar = arch.with_suffix(".manifest.json")
-        if sidecar.is_file():
-            _sync_file(sidecar, f"archives/{sidecar.name}")
+        archives_src = src_root / "archives"
+        valid_local_archives = (
+            sorted(
+                (p for p in archives_src.glob("legalpdf_backup_*.lpdfbak") if _is_valid_encrypted_archive(p)),
+                key=lambda p: (_archive_timestamp(p), p.name),
+            )
+            if archives_src.is_dir()
+            else []
+        )
+        if not valid_local_archives:
+            raise BackupError(
+                "Refusing off-device sync: local vault has no valid encrypted archives (LPDFBAK1)."
+            )
 
-    archives_dst = dst_root / "archives"
-    existing_dest_archives = (
-        sorted(archives_dst.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name))
-        if archives_dst.is_dir()
-        else []
-    )
-    if dry_run:
-        simulated_by_name = {p.name: p for p in existing_dest_archives}
+        cleaned_orphan_tmp_count = 0 if dry_run else _cleanup_orphan_tmp_files(dst_root)
+        copied: list[str] = []
+        skipped_unchanged: list[str] = []
+        pruned_offdevice: list[str] = []
+
+        def _sync_file(src_file: Path, rel_str: str) -> None:
+            dst_file = dst_root / rel_str
+            src_st = src_file.stat()
+            if dst_file.is_file():
+                dst_st = dst_file.stat()
+                if dst_st.st_size == src_st.st_size and int(dst_st.st_mtime) == int(src_st.st_mtime):
+                    skipped_unchanged.append(rel_str)
+                    return
+            if not dry_run:
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dst_file.with_name(f"{dst_file.name}.tmp")
+                try:
+                    shutil.copy2(src_file, tmp)
+                    os.replace(tmp, dst_file)
+                except OSError as exc:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise BackupError(f"Off-device sync interrupted while writing {rel_str}: {exc}") from exc
+            copied.append(rel_str)
+
+        expected_archive_names: set[str] = set()
         for arch in valid_local_archives:
-            simulated_by_name.setdefault(arch.name, archives_dst / arch.name)
-        dest_archive_pool = sorted(simulated_by_name.values(), key=lambda p: (_archive_timestamp(p), p.name))
-    else:
-        dest_archive_pool = (
+            expected_archive_names.add(arch.name)
+            _sync_file(arch, f"archives/{arch.name}")
+            sidecar = arch.with_suffix(".manifest.json")
+            if sidecar.is_file():
+                _sync_file(sidecar, f"archives/{sidecar.name}")
+
+        archives_dst = dst_root / "archives"
+        existing_dest_archives = (
             sorted(archives_dst.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name))
             if archives_dst.is_dir()
             else []
         )
+        if dry_run:
+            simulated_by_name = {p.name: p for p in existing_dest_archives}
+            for arch in valid_local_archives:
+                simulated_by_name.setdefault(arch.name, archives_dst / arch.name)
+            dest_archive_pool = sorted(simulated_by_name.values(), key=lambda p: (_archive_timestamp(p), p.name))
+        else:
+            dest_archive_pool = (
+                sorted(archives_dst.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name))
+                if archives_dst.is_dir()
+                else []
+            )
 
-    dest_archive_count_after = len(dest_archive_pool)
-    if prune_offdevice and len(dest_archive_pool) > 1:
-        ts_override = {p: _archive_timestamp(p) for p in dest_archive_pool}
-        ordered = sorted(dest_archive_pool, key=lambda p: (ts_override[p], p.name))
-        to_keep = _select_archives_to_keep(
-            ordered,
-            keep_daily=keep_daily,
-            keep_monthly=keep_monthly,
+        dest_archive_count_after = len(dest_archive_pool)
+        if prune_offdevice and len(dest_archive_pool) > 1:
+            ts_override = {p: _archive_timestamp(p) for p in dest_archive_pool}
+            ordered = sorted(dest_archive_pool, key=lambda p: (ts_override[p], p.name))
+            to_keep = _select_archives_to_keep(
+                ordered,
+                keep_daily=keep_daily,
+                keep_monthly=keep_monthly,
+            )
+            if not to_keep:
+                to_keep = {ordered[-1]}
+            for cand in ordered:
+                if cand not in to_keep and dest_archive_count_after > 1:
+                    pruned_offdevice.append(f"archives/{cand.name}")
+                    dest_archive_count_after -= 1
+                    if not dry_run and cand.exists():
+                        cand.unlink(missing_ok=True)
+                        cand.with_suffix(".manifest.json").unlink(missing_ok=True)
+
+        vault_src = src_root / "source-vault"
+        if vault_src.is_dir():
+            for name in ("source_index.lpdfidx", "source_vault_summary.json"):
+                cand = vault_src / name
+                if cand.is_file():
+                    _sync_file(cand, f"source-vault/{name}")
+            objects_src = vault_src / "objects"
+            if objects_src.is_dir():
+                for obj in sorted(objects_src.glob("*.lpdfobj")):
+                    if obj.is_file():
+                        _sync_file(obj, f"source-vault/objects/{obj.name}")
+    except BackupError as exc:
+        _record_sync_state(
+            {
+                "schema_version": 1,
+                "status": "failed",
+                "dest": str(dst_root),
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+                "error": str(exc),
+            }
         )
-        if not to_keep:
-            to_keep = {ordered[-1]}
-        for cand in ordered:
-            if cand not in to_keep and dest_archive_count_after > 1:
-                pruned_offdevice.append(f"archives/{cand.name}")
-                dest_archive_count_after -= 1
-                if not dry_run and cand.exists():
-                    cand.unlink(missing_ok=True)
-                    cand.with_suffix(".manifest.json").unlink(missing_ok=True)
+        raise
 
-    vault_src = src_root / "source-vault"
-    if vault_src.is_dir():
-        for name in ("source_index.lpdfidx", "source_vault_summary.json"):
-            cand = vault_src / name
-            if cand.is_file():
-                _sync_file(cand, f"source-vault/{name}")
-        objects_src = vault_src / "objects"
-        if objects_src.is_dir():
-            for obj in sorted(objects_src.glob("*.lpdfobj")):
-                if obj.is_file():
-                    _sync_file(obj, f"source-vault/objects/{obj.name}")
-
-    return {
+    result: dict[str, Any] = {
         "status": "ok",
         "dry_run": dry_run,
         "dest": str(dst_root),
@@ -1159,7 +1353,26 @@ def sync_offdevice(
         "dest_archive_count_after": dest_archive_count_after,
         "keys_excluded": True,
         "source_objects_never_deleted": True,
+        "local_backup_verified": bool(require_local_ok),
+        "cleaned_orphan_tmp_count": cleaned_orphan_tmp_count,
     }
+    if verified_local is not None:
+        result["verified_archive_name"] = verified_local["archive_name"]
+
+    _record_sync_state(
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "dest": str(dst_root),
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "copied_count": len(copied),
+            "skipped_unchanged_count": len(skipped_unchanged),
+            "dest_archive_count_after": dest_archive_count_after,
+            "local_backup_verified": bool(require_local_ok),
+            "verified_archive_name": result.get("verified_archive_name", ""),
+        }
+    )
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1194,6 +1407,9 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("--keep-daily", type=int, default=DEFAULT_KEEP_DAILY)
     p_sync.add_argument("--keep-monthly", type=int, default=DEFAULT_KEEP_MONTHLY)
     p_sync.add_argument("--no-prune", action="store_true")
+    p_sync.add_argument("--require-local-ok", action="store_true")
+    p_sync.add_argument("--wait-for-local-seconds", type=int, default=0)
+    p_sync.add_argument("--max-local-age-hours", type=float, default=0.0)
 
     args = parser.parse_args(argv)
     if args.command == "backup":
@@ -1227,6 +1443,9 @@ def main(argv: list[str] | None = None) -> int:
             keep_daily=args.keep_daily,
             keep_monthly=args.keep_monthly,
             prune_offdevice=not args.no_prune,
+            require_local_ok=args.require_local_ok,
+            wait_for_local_seconds=args.wait_for_local_seconds,
+            max_local_age_hours=args.max_local_age_hours,
         )
 
     print(json.dumps(res, indent=2, ensure_ascii=False))
