@@ -2,6 +2,7 @@
 
 ## Start a current task
 - [HANDOFF.md](HANDOFF.md): current build/worktree, evidence distinctions and next action.
+- [UNIFIED_LEGALPDF_WORKSPACE.md](UNIFIED_LEGALPDF_WORKSPACE.md): permanent unified workspace guide, cross-repo routing between Translate and Honorários, compatibility matrix (`runtime/UNIFIED_COMPATIBILITY.json`), canonical template protection, and deployment/rollback procedures.
 - [SESSION_RESUME.md](SESSION_RESUME.md): dormant roadmap anchor; use normal ExecPlan flow.
 - Read only the current section of the applicable living plan, then the relevant architecture/workflow. Dated acceptance records are evidence, not active stage/credit instructions.
 - Useful scoped Docs Sync has standing user authorization; do not ask again. See [DOCS_MAINTENANCE_WORKFLOW.md](workflows/DOCS_MAINTENANCE_WORKFLOW.md).

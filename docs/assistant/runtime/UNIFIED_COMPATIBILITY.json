@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-04",
+  "primary_workspace_project": "C:/Users/FA507/.codex/legalpdf_translate",
+  "multi_root_workspace_file": "C:/Users/FA507/.codex/LegalPDF.code-workspace",
+  "translate": {
+    "repo_path": "C:/Users/FA507/.codex/legalpdf_translate",
+    "canonical_branch": "main",
+    "live_port": 8877,
+    "gmail_bridge_port": 8765
+  },
+  "honorarios": {
+    "repo_path": "C:/Users/FA507/Documents/Codex/2026-05-02/gmail-plugin-gmail-openai-curated-do",
+    "canonical_branch": "main",
+    "compatible_branch": "feat/honorarios-template-and-integration",
+    "compatible_commit_floor": "dbbeffda69986210492432c87892b875c4a1a2b1",
+    "verified_main_sha": "af0e11921f1bf42094d09970a5c4b0b0e95e55cd",
+    "standalone_dev_port": 8878
+  },
+  "contracts": {
+    "canonical_template_version": "interprete_canonical_v1",
+    "adapter_contract_version": "2026-05-10.optional-gmail-boundary.v4",
+    "mount_prefixes": {
+      "live": "/honorarios",
+      "shadow": "/honorarios-shadow"
+    },
+    "draft_only": true,
+    "send_allowed": false
+  },
+  "environment": {
+    "python_version": "3.11.9",
+    "requires_complete_psf_stdlib": true,
+    "required_stdlib_probe": "xml.dom.minidom",
+    "uv_version": "0.12.20",
+    "translate_extras": ["dev", "honorarios"],
+    "honorarios_packages": {
+      "reportlab": "4.5.0",
+      "pypdf": "6.10.2",
+      "tzdata": "2026.4"
+    }
+  }
+}

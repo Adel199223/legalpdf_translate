@@ -67,7 +67,7 @@ if stage == "run" and "import sys; print(sys.version.split()[0])" in args:
             + "if ($setupFailed) { exit 1 }"
         )
         # Switches must remain tokens; positional argument values are quoted.
-        for switch in ("-Recreate", "-VenvName"):
+        for switch in ("-Recreate", "-VenvName", "-PythonExecutable"):
             command = command.replace(quote(switch), switch)
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
@@ -210,3 +210,31 @@ def test_linked_environment_is_rejected_before_recreate(setup_sandbox):
     assert result.returncode != 0
     assert calls == []
     assert (outside / "keep.txt").read_text() == "keep"
+
+
+def test_incomplete_python_missing_minidom_uses_fallback_and_installs_honorarios_extra(setup_sandbox, monkeypatch):
+    repo, run = setup_sandbox
+    (repo / "pyproject.toml").write_text('[project.optional-dependencies]\nhonorarios = ["reportlab==4.5.0"]\n', encoding="utf-8")
+
+    broken_base = repo.parent / "broken_py311"
+    (broken_base / "Lib" / "xml" / "dom").mkdir(parents=True)
+    broken_exe = broken_base / "python.exe"
+    broken_exe.write_text("stub")
+
+    complete_base = repo.parent / "complete_py311"
+    (complete_base / "Lib" / "xml" / "dom").mkdir(parents=True)
+    (complete_base / "Lib" / "xml" / "dom" / "minidom.py").write_text("# complete stdlib")
+    complete_exe = complete_base / "python.exe"
+    complete_exe.write_text("stub")
+
+    state_path = repo.parent / "state.json"
+    state_cfg = json.loads(state_path.read_text(encoding="utf-8"))
+    state_cfg["python"] = str(broken_exe)
+    state_path.write_text(json.dumps(state_cfg), encoding="utf-8")
+
+    monkeypatch.setenv("LEGALPDF_PYTHON311_EXE", str(complete_exe))
+    result, calls = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    sync_call = next(call for call in calls if call["args"][0] == "sync")
+    assert "--extra" in sync_call["args"] and "honorarios" in sync_call["args"]
+    assert str(complete_exe) in sync_call["args"]

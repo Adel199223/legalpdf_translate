@@ -10,10 +10,11 @@ Quick guardrails for coding agents (Antigravity and other coding agents) working
 - Machine routing map: `docs/assistant/manifest.json`
 
 ## Project Snapshot
-- Canonical repo path: `C:\Users\FA507\.codex\legalpdf_translate`
+- **Unified Primary Workspace**: `C:\Users\FA507\.codex\legalpdf_translate` (multi-root config: `C:\Users\FA507\.codex\LegalPDF.code-workspace`). Manage **both** LegalPDF Translate and LegalPDF Honorários from here without switching Antigravity projects.
+- **Cross-Repo Guide & Compatibility**: Read `docs/assistant/UNIFIED_LEGALPDF_WORKSPACE.md` and `docs/assistant/runtime/UNIFIED_COMPATIBILITY.json` to route tasks automatically between Translate (`C:\Users\FA507\.codex\legalpdf_translate`, branch `main`) and Honorários (`C:\Users\FA507\Documents\Codex\2026-05-02\gmail-plugin-gmail-openai-curated-do`, branch `main`, preserving Honorários domain/template/draft-only rules).
 - Canonical branch for live Gmail: `main`
 - Current build/branch and acceptance status: `docs/assistant/HANDOFF.md`; distinguish unpublished integration work from canonical main.
-- Primary UI: local browser app; live/Gmail port `8877`; Gmail bridge port `8765`
+- Primary UI: local browser app; live/Gmail port `8877` (mounted Honorários at `/honorarios` live and `/honorarios-shadow` isolated synthetic); Gmail bridge port `8765`
 - Development UI review mode: browser `mode=shadow` with isolated app data
 
 ## Translation quality work

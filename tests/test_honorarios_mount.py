@@ -182,3 +182,243 @@ def test_honorarios_disabled_gracefully_without_crashing_host(tmp_path: Path) ->
         bootstrap = client.get("/api/bootstrap?mode=shadow")
         assert bootstrap.status_code == 200
         assert client.get("/?mode=shadow").status_code == 200
+
+
+def test_honorarios_mount_compatibility_and_scripts_namespace_recovery(tmp_path: Path) -> None:
+    import sys
+    import types
+    from legalpdf_translate.honorarios_docx import CANONICAL_INTERPRETATION_TEMPLATE_VERSION
+    from legalpdf_translate.honorarios_mount import (
+        EXPECTED_ADAPTER_CONTRACT_VERSION,
+        EXPECTED_CANONICAL_TEMPLATE_VERSION,
+        _ensure_honorarios_importable,
+    )
+
+    assert CANONICAL_INTERPRETATION_TEMPLATE_VERSION == EXPECTED_CANONICAL_TEMPLATE_VERSION
+
+    # Simulate a conflicting namespace-only `scripts` package (or foreign path)
+    fake_scripts = types.ModuleType("scripts")
+    fake_scripts.__file__ = None
+    fake_sub = types.ModuleType("scripts.generate_pdf")
+    fake_sub.__file__ = str(tmp_path / "foreign_scripts" / "generate_pdf.py")
+    saved_scripts = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "scripts" or k.startswith("scripts.")}
+    try:
+        sys.modules["scripts"] = fake_scripts
+        sys.modules["scripts.generate_pdf"] = fake_sub
+        ok, resolved_repo, reason = _ensure_honorarios_importable()
+        assert ok is True, reason
+        assert resolved_repo is not None
+        import scripts.generate_pdf as loaded_gen
+        assert Path(loaded_gen.__file__).resolve().is_relative_to(resolved_repo.resolve())
+        assert loaded_gen.CANONICAL_TEMPLATE_VERSION == EXPECTED_CANONICAL_TEMPLATE_VERSION
+    finally:
+        for k in [k for k in list(sys.modules) if k == "scripts" or k.startswith("scripts.")]:
+            sys.modules.pop(k, None)
+        sys.modules.update(saved_scripts)
+
+    app = _create_isolated_app(tmp_path)
+    with TestClient(app, base_url="http://127.0.0.1:8877") as client:
+        status = client.get("/api/honorarios/mount-status?mode=shadow").json()["normalized_payload"]["honorarios"]
+        assert status["canonical_template_version"] == EXPECTED_CANONICAL_TEMPLATE_VERSION
+        assert status["adapter_contract_version"] == EXPECTED_ADAPTER_CONTRACT_VERSION
+        assert status["compatible"] is True
+        assert status["honorarios_branch"]
+        assert status["honorarios_short_sha"]
+
+
+def test_cross_renderer_canonical_template_consistency_pdf_html_docx(tmp_path: Path) -> None:
+    from datetime import date
+    from docx import Document
+    from pypdf import PdfReader
+    from legalpdf_translate.honorarios_docx import (
+        CANONICAL_INTERPRETATION_TEMPLATE_VERSION,
+        build_interpretation_honorarios_draft,
+        default_interpretation_recipient_block,
+        generate_honorarios_docx,
+    )
+    from legalpdf_translate.honorarios_mount import _ensure_honorarios_importable
+    from legalpdf_translate.user_profile import default_primary_profile
+
+    ok, resolved_repo, reason = _ensure_honorarios_importable()
+    assert ok and resolved_repo is not None, reason
+    from scripts.generate_pdf import (
+        CANONICAL_TEMPLATE_VERSION,
+        DEFAULT_TEMPLATE,
+        build_rendered_request,
+        format_rendered_request_text,
+        generate_pdf,
+        render_html,
+    )
+
+    assert CANONICAL_TEMPLATE_VERSION == CANONICAL_INTERPRETATION_TEMPLATE_VERSION == "interprete_canonical_v1"
+
+    profile_obj = default_primary_profile(email="interpreter@example.invalid")
+    profile_obj.first_name = "Example"
+    profile_obj.last_name = "Interpreter"
+    profile_obj.document_name_override = "Example Interpreter"
+    profile_obj.postal_address = "Rua Exemplo 10, 7800-000 Beja"
+    profile_obj.iban = "PT50000000000000000000000"
+    profile_obj.travel_origin_label = "Example Origin"
+    profile_dict = {
+        "applicant_name": profile_obj.document_name,
+        "address": profile_obj.postal_address,
+        "default_origin": profile_obj.travel_origin_label,
+        "iban": profile_obj.iban,
+        "vat_irs_phrase": "Este serviço inclui a taxa IVA de 23% e não tem retenção de IRS.",
+        "payment_phrase": "O Pagamento deverá ser efetuado para o seguinte IBAN:",
+        "default_closing_city": "Fictional City",
+        "default_closing_phrase": "Espera deferimento",
+        "signature_label": "O requerente",
+        "signature_name": profile_obj.document_name,
+    }
+
+    for include_transport in (True, False):
+        docx_draft = build_interpretation_honorarios_draft(
+            case_number="4/23.5TSTXX",
+            case_entity="Ministério Público de Fictional City",
+            case_city="Fictional City",
+            service_date="2026-12-02",
+            service_entity="Ministério Público de Fictional City",
+            service_city="Fictional City",
+            use_service_location_in_honorarios=False,
+            include_transport_sentence_in_honorarios=include_transport,
+            travel_km_outbound=26 if include_transport else 0,
+            travel_km_return=26 if include_transport else 0,
+            recipient_block=default_interpretation_recipient_block(
+                "Ministério Público de Fictional City",
+                "Fictional City",
+            ),
+            profile=profile_obj,
+            today=date(2026, 12, 4),
+        )
+        docx_path = tmp_path / f"canonical_{include_transport}.docx"
+        generate_honorarios_docx(docx_draft, docx_path)
+        docx_text = "\n".join(p.text for p in Document(docx_path).paragraphs if p.text.strip())
+
+        intake = {
+            "case_number": "4/23.5TSTXX",
+            "addressee": default_interpretation_recipient_block(
+                "Ministério Público de Fictional City",
+                "Fictional City",
+            ),
+            "payment_entity": "Ministério Público de Fictional City",
+            "service_entity": "Ministério Público de Fictional City",
+            "service_entity_type": "ministerio_publico",
+            "entities_differ": False,
+            "service_place": "Ministério Público de Fictional City",
+            "service_date": "2026-12-02",
+            "service_date_source": "user_confirmed",
+            "service_start_time": "10:00",
+            "service_end_time": "11:00",
+            "claim_interpreting": True,
+            "claim_transport": include_transport,
+            "transport": {
+                "origin": "Example Origin",
+                "destination": "Fictional City",
+                "km_one_way": 26,
+                "round_trip_phrase": "ida_volta",
+            },
+            "closing_city": "Fictional City",
+            "closing_date": "2026-12-04",
+        }
+        rendered = build_rendered_request(intake, profile_dict)
+        golden_text = format_rendered_request_text(rendered)
+        html_path = tmp_path / f"canonical_{include_transport}.html"
+        pdf_path = tmp_path / f"canonical_{include_transport}.pdf"
+        render_html(DEFAULT_TEMPLATE, rendered, html_path)
+        generate_pdf(rendered, pdf_path)
+
+        html_text = html_path.read_text(encoding="utf-8")
+        pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(pdf_path).pages)
+        docx_norm = " ".join(docx_text.split())
+        golden_norm = " ".join(golden_text.split())
+        html_norm = " ".join(html_text.split())
+        pdf_norm = " ".join(pdf_text.split())
+
+        required_snippets = [
+            "Número de processo: 4/23.5TSTXX",
+            "Exmo. Sr. Procurador do Ministério Público de Fictional City",
+            "Venho por este meio requerer o pagamento dos honorários devidos, em virtude de ter sido nomeado intérprete no âmbito do processo acima identificado, no dia 02/12/2026",
+            "Este serviço inclui a taxa IVA de 23% e não tem retenção de IRS.",
+            "O Pagamento deverá ser efetuado para o seguinte IBAN: PT50000000000000000000000",
+            "Melhores cumprimentos,",
+            "Espera deferimento",
+            "O requerente",
+            "Example Interpreter",
+        ]
+        if include_transport:
+            required_snippets.append("26 Km para a ida e 26 Km para a volta.")
+        for clause in required_snippets:
+            assert clause in docx_norm
+            assert clause in golden_norm
+            assert clause in html_norm
+            assert clause in pdf_norm
+        assert "Fictional City 04 de dezembro de 2026" in docx_norm
+        assert "Fictional City 4 de dezembro de 2026" in golden_norm
+        assert "Fictional City 4 de dezembro de 2026" in html_norm
+        assert "Fictional City 4 de dezembro de 2026" in pdf_norm
+        for output_text in (docx_norm, golden_norm, html_norm, pdf_norm):
+            assert "10:00" not in output_text
+            assert "11:00" not in output_text
+            assert "Fictional City, 04 de dezembro" not in output_text
+            assert "Fictional City, 4 de dezembro" not in output_text
+            assert "Pede deferimento" not in output_text
+            assert "Assinatura" not in output_text
+            assert "___" not in output_text
+
+
+def test_unified_gmail_send_guard_hook_and_explicit_live_root_isolation(tmp_path: Path) -> None:
+    import importlib.util
+    from fastapi import FastAPI
+    from honorarios_app.runtime import create_synthetic_runtime
+    from legalpdf_translate.honorarios_mount import mount_honorarios_into_shadow_app
+
+    hook_path = Path(__file__).resolve().parents[1] / ".agents" / "hooks" / "guard_command.py"
+    spec = importlib.util.spec_from_file_location("unified_guard_command", hook_path)
+    assert spec is not None and spec.loader is not None
+    hook_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook_mod)
+
+    for forbidden in (
+        "gmail mutate send --to x@example.invalid",
+        "gmail.exe mutate send-draft r-123",
+        "$env:AGY_UNATTENDED='1'; gmail mutate reply --id abc",
+        "gmail mutate forward --id abc",
+    ):
+        assert hook_mod.inspect_command(forbidden)["decision"] == "force_ask"
+    assert hook_mod.inspect_command("gmail mutate create-draft --to x@example.invalid")["decision"] == "allow"
+
+    explicit_live = tmp_path / "explicit_live_runtime"
+    create_synthetic_runtime(explicit_live)
+    shadow_root = tmp_path / "shadow_root"
+    host = FastAPI()
+    status = mount_honorarios_into_shadow_app(
+        host,
+        shadow_runtime_root=shadow_root,
+        live_honorarios_root=explicit_live,
+    )
+    assert status["isolation_mode"] == "explicit_live_root"
+    with TestClient(host, base_url="http://127.0.0.1:8877") as client:
+        assert client.get("/honorarios/api/health").status_code == 200
+        assert client.get("/honorarios-shadow/api/health").json()["synthetic_runtime"] is True
+
+
+def test_honorarios_mount_never_spawns_subprocess(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    from fastapi import FastAPI
+    from legalpdf_translate.honorarios_mount import mount_honorarios_into_shadow_app
+
+    def _forbid_subprocess(*_args, **_kwargs):
+        raise AssertionError("mount_honorarios_into_shadow_app must not spawn subprocesses")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    host = FastAPI()
+    status = mount_honorarios_into_shadow_app(
+        host,
+        shadow_runtime_root=tmp_path / "shadow_no_subproc",
+    )
+    assert status["mounted"] is True
+    assert status["compatible"] is True
+    assert status["honorarios_branch"]
+    assert status["honorarios_short_sha"]
+    assert status["honorarios_short_sha"] != "unknown"

@@ -2,7 +2,8 @@
 param(
     [ValidatePattern('^\.venv[0-9A-Za-z_-]*$')]
     [string]$VenvName = ".venv311",
-    [switch]$Recreate
+    [switch]$Recreate,
+    [string]$PythonExecutable = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -22,6 +23,55 @@ function Invoke-CheckedCommand {
     if ($LASTEXITCODE -ne 0) {
         throw "$Description failed (exit $LASTEXITCODE). Setup did not complete."
     }
+}
+
+function Test-CompletePython311Stdlib {
+    param([string]$ExePath)
+    if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        return $false
+    }
+    $exeDir = Split-Path -Parent $ExePath
+    $xmlDomDir = Join-Path $exeDir "Lib\xml\dom"
+    if ((Test-Path -LiteralPath $xmlDomDir -PathType Container) -and -not (Test-Path -LiteralPath (Join-Path $xmlDomDir "minidom.py") -PathType Leaf)) {
+        return $false
+    }
+    return $true
+}
+
+function Find-CompletePython311Fallback {
+    param([string]$ProjectRoot)
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:LEGALPDF_PYTHON311_EXE)) {
+        $candidates.Add($env:LEGALPDF_PYTHON311_EXE.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $candidates.Add((Join-Path $env:USERPROFILE "Documents\Codex\2026-05-02\gmail-plugin-gmail-openai-curated-do\.venv-python311-psf\tools\python.exe"))
+    }
+    try {
+        $wtLines = & git -C $ProjectRoot worktree list --porcelain 2>$null
+        foreach ($line in @($wtLines)) {
+            $text = [string]$line
+            if ($text.StartsWith("worktree ")) {
+                $wtRoot = $text.Substring(9).Trim()
+                $cfgPath = Join-Path $wtRoot ".venv311\pyvenv.cfg"
+                if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
+                    foreach ($cfgLine in @(Get-Content -LiteralPath $cfgPath)) {
+                        if ($cfgLine -match '^\s*home\s*=\s*(.+)$') {
+                            $candidates.Add((Join-Path $Matches[1].Trim() "python.exe"))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    catch {}
+    foreach ($candidate in $candidates) {
+        if (Test-CompletePython311Stdlib -ExePath $candidate) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+    return $null
 }
 
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -58,12 +108,40 @@ $oldProjectEnvironment = [Environment]::GetEnvironmentVariable("UV_PROJECT_ENVIR
 $backupPath = $null
 try {
     Write-Step "Project root: $projectRoot"
-    $pythonOutput = @(Invoke-CheckedCommand -Executable $uvExe -Arguments @(
-        "python", "find", $pythonPin, "--no-project", "--no-python-downloads"
-    ) -Description "Locate Python $pythonPin (no automatic downloads)")
-    $pythonExe = ($pythonOutput | Select-Object -Last 1).ToString().Trim()
-    if (-not (Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
-        throw "Pinned Python was not found. Install Python $pythonPin and run setup again."
+    $pyprojectPath = Join-Path $projectRoot "pyproject.toml"
+    $hasHonorariosExtra = $false
+    if (Test-Path -LiteralPath $pyprojectPath -PathType Leaf) {
+        $pyprojectText = Get-Content -LiteralPath $pyprojectPath -Raw
+        if ($pyprojectText -match '(?m)^\s*honorarios\s*=') {
+            $hasHonorariosExtra = $true
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($PythonExecutable)) {
+        $pythonExe = $PythonExecutable.Trim()
+        if (-not (Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
+            throw "Explicit Python executable was not found: $pythonExe"
+        }
+        if (-not (Test-CompletePython311Stdlib -ExePath $pythonExe)) {
+            throw "Explicit Python executable is missing stdlib xml/dom/minidom.py: $pythonExe"
+        }
+    }
+    else {
+        $pythonOutput = @(Invoke-CheckedCommand -Executable $uvExe -Arguments @(
+            "python", "find", $pythonPin, "--no-project", "--no-python-downloads"
+        ) -Description "Locate Python $pythonPin (no automatic downloads)")
+        $pythonExe = ($pythonOutput | Select-Object -Last 1).ToString().Trim()
+        if (-not (Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
+            throw "Pinned Python was not found. Install Python $pythonPin and run setup again."
+        }
+        if (-not (Test-CompletePython311Stdlib -ExePath $pythonExe)) {
+            Write-Step "Discovered Python $pythonPin lacks xml/dom/minidom.py ($pythonExe); searching complete PSF Python 3.11 fallback..."
+            $fallbackExe = Find-CompletePython311Fallback -ProjectRoot $projectRoot
+            if (-not $fallbackExe) {
+                throw "Python $pythonPin at $pythonExe is missing stdlib xml/dom/minidom.py and no complete PSF Python 3.11 fallback was found."
+            }
+            $pythonExe = $fallbackExe
+            Write-Step "Using complete Python $pythonPin at: $pythonExe"
+        }
     }
     $null = Invoke-CheckedCommand -Executable $uvExe -Arguments @(
         "lock", "--check", "--python", $pythonExe, "--no-python-downloads"
@@ -81,6 +159,20 @@ try {
         if (($existingVersion | Select-Object -Last 1) -ne $pythonPin) {
             throw "Existing environment does not use Python $pythonPin. Use -Recreate to preserve it before replacement."
         }
+        if ($hasHonorariosExtra) {
+            $existingCfg = Join-Path $venvPath "pyvenv.cfg"
+            if (Test-Path -LiteralPath $existingCfg -PathType Leaf) {
+                foreach ($cfgLine in @(Get-Content -LiteralPath $existingCfg)) {
+                    if ($cfgLine -match '^\s*home\s*=\s*(.+)$') {
+                        $basePy = Join-Path $Matches[1].Trim() "python.exe"
+                        if ((Test-Path -LiteralPath $basePy -PathType Leaf) -and -not (Test-CompletePython311Stdlib -ExePath $basePy)) {
+                            throw "Existing environment base Python lacks xml/dom/minidom.py. Use -Recreate to preserve it and rebuild on complete PSF Python $pythonPin."
+                        }
+                        break
+                    }
+                }
+            }
+        }
     }
 
     if ($Recreate -and (Test-Path -LiteralPath $venvPath)) {
@@ -92,9 +184,12 @@ try {
         Write-Step "Previous environment preserved at $backupPath"
     }
     [Environment]::SetEnvironmentVariable("UV_PROJECT_ENVIRONMENT", $venvPath, "Process")
-    $null = Invoke-CheckedCommand -Executable $uvExe -Arguments @(
-        "sync", "--locked", "--extra", "dev", "--inexact", "--python", $pythonExe, "--no-python-downloads"
-    ) -Description "Install locked project and development dependencies"
+    $syncArgs = @("sync", "--locked", "--extra", "dev")
+    if ($hasHonorariosExtra) {
+        $syncArgs += @("--extra", "honorarios")
+    }
+    $syncArgs += @("--inexact", "--python", $pythonExe, "--no-python-downloads")
+    $null = Invoke-CheckedCommand -Executable $uvExe -Arguments $syncArgs -Description "Install locked project and development dependencies"
 
     $venvPython = Join-Path $venvPath "Scripts\python.exe"
     if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
@@ -103,7 +198,11 @@ try {
     $null = Invoke-CheckedCommand -Executable $uvExe -Arguments @(
         "pip", "check", "--python", $venvPython, "--offline", "--no-python-downloads"
     ) -Description "Check installed dependency compatibility"
-    $healthCode = "import sys, html.entities, idna, pip, openai, google.genai, fitz, docx, PySide6, fastapi; assert sys.version.split()[0] == '$pythonPin'; print('python and package health check: ok')"
+    $healthCode = if ($hasHonorariosExtra) {
+        "import sys, xml.dom.minidom, html.entities, idna, pip, openai, google.genai, fitz, docx, PySide6, fastapi, reportlab, pypdf, tzdata; assert sys.version.split()[0] == '$pythonPin'; print('python and package health check: ok')"
+    } else {
+        "import sys, html.entities, idna, pip, openai, google.genai, fitz, docx, PySide6, fastapi; assert sys.version.split()[0] == '$pythonPin'; print('python and package health check: ok')"
+    }
     $null = Invoke-CheckedCommand -Executable $uvExe -Arguments @(
         "run", "--no-project", "--no-env-file", "--offline", "--no-python-downloads",
         "--python", $venvPython, "python", "-c", $healthCode

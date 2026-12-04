@@ -70,6 +70,9 @@ class HonorariosKind(str, Enum):
     INTERPRETATION = "interpretation"
 
 
+CANONICAL_INTERPRETATION_TEMPLATE_VERSION = "interprete_canonical_v1"
+
+
 @dataclass(slots=True)
 class HonorariosDraft:
     case_number: str

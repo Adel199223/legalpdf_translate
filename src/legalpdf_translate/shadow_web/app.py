@@ -1597,14 +1597,28 @@ def create_shadow_app(
     app.state.saved_docx_layout_routes = SavedDocxLayoutRoutes(app, context_for=_context)
     ordinary_layouts = BrowserOrdinaryLayouts(context_for=_context)
     app.state.ordinary_layouts = ordinary_layouts
-    allow_real_honorarios_live = (services is None) and bool(build_identity.head_sha != "offline-injected")
+    head_sha = getattr(build_identity, "head_sha", None)
+    app_data_dir = getattr(server_runtime_paths, "app_data_dir", None)
+    allow_real_honorarios_live = (
+        (services is None)
+        and bool(head_sha)
+        and (head_sha != "offline-injected")
+    )
+    mount_enabled = bool(honorarios_enabled) and (
+        (app_data_dir is not None) or (honorarios_live_root is not None)
+    )
+    honorarios_shadow_root = (
+        (Path(app_data_dir) / "honorarios")
+        if app_data_dir is not None
+        else (root / ".honorarios-shadow-stub")
+    )
     app.state.honorarios_mount_status = mount_honorarios_into_shadow_app(
         app,
-        shadow_runtime_root=server_runtime_paths.app_data_dir / "honorarios",
+        shadow_runtime_root=honorarios_shadow_root,
         live_honorarios_root=honorarios_live_root,
         repo_root=honorarios_repo_root,
         allow_real_live_runtime=allow_real_honorarios_live,
-        enabled=bool(honorarios_enabled),
+        enabled=mount_enabled,
     )
 
     def current_review_job(request, target, job):

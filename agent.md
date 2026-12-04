@@ -8,8 +8,8 @@ Operational runbook for coding agents in `legalpdf_translate`.
 3. Source code is final truth when docs conflict.
 
 ## Daily Flow
-1. Read `docs/assistant/HANDOFF.md` for current work; route the task via `docs/assistant/INDEX.md` and `docs/assistant/manifest.json`.
-2. Choose the correct workflow document in `docs/assistant/workflows/`.
+1. Read `docs/assistant/HANDOFF.md` for current work; route the task via `docs/assistant/INDEX.md`, `docs/assistant/manifest.json`, and (for Honorários or cross-app tasks) `docs/assistant/UNIFIED_LEGALPDF_WORKSPACE.md` + `docs/assistant/runtime/UNIFIED_COMPATIBILITY.json`.
+2. Choose the correct workflow document in `docs/assistant/workflows/` (or Honorários `AGENTS.md`/`APP_KNOWLEDGE.md` for Honorários domain tasks).
 3. Run targeted tests first, then full regression if required by workflow.
 4. Keep changes scoped; avoid unrelated edits.
 - In Antigravity, `.agents/skills/` provides progressive-disclosure wrappers (`legalpdf-validate`, `legalpdf-browser-review`, `legalpdf-word-review`, `legalpdf-commit-publish`) pointing back to canonical `docs/assistant/workflows/`.
