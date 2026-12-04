@@ -238,3 +238,33 @@ def test_incomplete_python_missing_minidom_uses_fallback_and_installs_honorarios
     sync_call = next(call for call in calls if call["args"][0] == "sync")
     assert "--extra" in sync_call["args"] and "honorarios" in sync_call["args"]
     assert str(complete_exe) in sync_call["args"]
+
+
+def test_venv_shim_pointing_to_incomplete_python_uses_fallback(setup_sandbox, monkeypatch):
+    repo, run = setup_sandbox
+    (repo / "pyproject.toml").write_text('[project.optional-dependencies]\nhonorarios = ["reportlab==4.5.0"]\n', encoding="utf-8")
+
+    broken_base = repo.parent / "broken_host_py311"
+    (broken_base / "Lib" / "xml" / "dom").mkdir(parents=True)
+    shim_venv = repo / ".venv"
+    (shim_venv / "Scripts").mkdir(parents=True)
+    (shim_venv / "pyvenv.cfg").write_text(f"home = {broken_base}\nversion_info = 3.11.9\n", encoding="utf-8")
+    shim_exe = shim_venv / "Scripts" / "python.exe"
+    shim_exe.write_text("stub")
+
+    complete_base = repo.parent / "complete_psf_py311"
+    (complete_base / "Lib" / "xml" / "dom").mkdir(parents=True)
+    (complete_base / "Lib" / "xml" / "dom" / "minidom.py").write_text("# complete stdlib")
+    complete_exe = complete_base / "python.exe"
+    complete_exe.write_text("stub")
+
+    state_path = repo.parent / "state.json"
+    state_cfg = json.loads(state_path.read_text(encoding="utf-8"))
+    state_cfg["python"] = str(shim_exe)
+    state_path.write_text(json.dumps(state_cfg), encoding="utf-8")
+
+    monkeypatch.setenv("LEGALPDF_PYTHON311_EXE", str(complete_exe))
+    result, calls = run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    sync_call = next(call for call in calls if call["args"][0] == "sync")
+    assert str(complete_exe) in sync_call["args"]

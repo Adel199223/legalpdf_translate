@@ -31,7 +31,18 @@ function Test-CompletePython311Stdlib {
         return $false
     }
     $exeDir = Split-Path -Parent $ExePath
-    $xmlDomDir = Join-Path $exeDir "Lib\xml\dom"
+    $baseDir = $exeDir
+    $venvRoot = Split-Path -Parent $exeDir
+    $pyvenvCfg = if ($venvRoot) { Join-Path $venvRoot "pyvenv.cfg" } else { $null }
+    if ($pyvenvCfg -and (Test-Path -LiteralPath $pyvenvCfg -PathType Leaf)) {
+        foreach ($cfgLine in @(Get-Content -LiteralPath $pyvenvCfg)) {
+            if ($cfgLine -match '^\s*home\s*=\s*(.+)$') {
+                $baseDir = $Matches[1].Trim()
+                break
+            }
+        }
+    }
+    $xmlDomDir = Join-Path $baseDir "Lib\xml\dom"
     if ((Test-Path -LiteralPath $xmlDomDir -PathType Container) -and -not (Test-Path -LiteralPath (Join-Path $xmlDomDir "minidom.py") -PathType Leaf)) {
         return $false
     }
