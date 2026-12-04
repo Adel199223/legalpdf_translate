@@ -2,42 +2,55 @@
 
 This guide documents automated encrypted backups covering both LegalPDF Translate and LegalPDF Honorários.
 
-## Vault Location & Encryption Model
+## Vault Location, Recovery Key Separation & Encryption Model
 
-- **Vault directory (outside both Git repositories)**: `C:\Users\FA507\LegalPDF-Backups\`
-  - Encrypted archives: `archives\legalpdf_backup_<UTC>.lpdfbak` + anonymized `.manifest.json` sidecar
-  - Master encryption key: `keys\master_key.dpapi` (32-byte random key wrapped via Windows DPAPI `CryptProtectData` for current user)
-  - Recovery key backup: `recovery\master_recovery_key.json` (generated via `export-recovery-key`; never committed or printed to terminal logs)
-- **Cipher**: AES-256-GCM (`cryptography.hazmat.primitives.ciphers.aead.AESGCM`) with 12-byte random nonce and authenticated metadata header (`LPDFBAK1`), verifying SHA-256 of the inner payload on every `restore-test`.
-- **Retention**: Keeps the latest `5` encrypted archives (`--keep 5`, ~7 MB per core archive) to protect the local disk budget.
+- **Backup vault directory (outside both Git repositories)**: `C:\Users\FA507\LegalPDF-Backups\`
+  - Encrypted daily/monthly archives: `archives\legalpdf_backup_<UTC>.lpdfbak` + anonymized `.manifest.json` sidecar
+  - DPAPI-wrapped local master key: `keys\master_key.dpapi` (32-byte random key wrapped via Windows DPAPI `CryptProtectData`, NTFS ACL restricted to current Windows user + `SYSTEM`)
+  - Deduplicated encrypted source-documents vault: `source-vault\objects\<sha256>.lpdfobj` + `source_index.lpdfidx` + anonymized `source_vault_summary.json`
+- **Separate recovery key location (never inside backup vault or cloud-sync folders)**: `C:\Users\FA507\LegalPDF-Recovery-Key\master_recovery_key.json`
+  - Exported with NTFS ACLs restricted strictly to current Windows user + `SYSTEM`.
+  - `export-recovery-key` refuses any path inside `C:\Users\FA507\LegalPDF-Backups\` or under OneDrive/Dropbox/Google Drive so recovery keys never coexist with cloud-synced ciphertext.
+- **Cipher**: AES-256-GCM (`cryptography.hazmat.primitives.ciphers.aead.AESGCM`) with 12-byte random nonce and authenticated metadata headers (`LPDFBAK1` / `LPDFOBJ1`), verifying SHA-256 checksums on every `restore-test`.
+- **GFS Retention**: Retains up to **`30` daily backups** and **`12` monthly snapshots** (`--keep-daily 30 --keep-monthly 12`), while storing each unique file in `source-uploads/` once inside `source-vault/`.
 
 ## What Is Backed Up vs. Excluded
 
 - **Included**:
   - `%APPDATA%\LegalPDFTranslate\job_log.sqlite3` (snapshotted cleanly with `sqlite3.Connection.backup()`), `settings.json`, `lemma_cache.json`, and `glossary_builder/` / `word_pdf_export_v2/`
-  - LegalPDF Honorários `data/` ledgers & directories (`duplicate-index.json`, `gmail-draft-log.json`, `court-emails.json`, `known-destinations.json`, `service-profiles.json`, `precedents.json`, etc.), non-credential `config/` files (`profile.json`, `photo-defaults.local.json`, `profiles.local.json`, `email.json`), and `output/{pdf,intakes,email-drafts,packets,manifests,reports,sent-history}`
-- **Strictly Excluded**:
-  - All API keys, OAuth client secrets, OAuth refresh/access tokens, `.env*`, `ai.local.json`, `gmail.local.json`, `gmail-token*.json`, `google-photos*.json`, `master_recovery_key.json`, and rebuildable render/diagnostic caches (`diagnostics/`, `ordinary_layout/`, `saved_docx_layout/`, raw `source-uploads/`).
+  - Existing translated `.docx`/`.pdf` outputs referenced by `job_log.sqlite3` (`output_docx_path`, `partial_docx_path`) under `translate_outputs/` inside each encrypted archive
+  - LegalPDF Honorários `data/` ledgers & directories (`duplicate-index.json`, `gmail-draft-log.json`, `court-emails.json`, `known-destinations.json`, `service-profiles.json`, `precedents.json`, etc.), non-credential `config/` files (`profile.json`, `photo-defaults.local.json`, `profiles.local.json`, `email.json`), and `output/{attachments,email-drafts,intakes,manifests,packets,pdf,reports,sent-history}`
+  - Original Honorários source documents (`output/source-uploads/`) deduplicated and encrypted inside `source-vault/`
+- **Strictly Excluded (and Irreplaceable-Status Accounting)**:
+  - **Credentials/tokens** (intentionally excluded from backups; re-creatable via env/re-auth): API keys, OAuth client secrets, OAuth refresh/access tokens, `.env*`, `ai.local.json`, `gmail.local.json`, `gmail-token*.json`, `google-photos*.json`, `master_recovery_key.json`.
+  - **Rebuildable caches**: `diagnostics/`, `ordinary_layout/`, `saved_docx_layout/`, raw `logs/` (safe to omit).
+  - **Untracked ad-hoc originals outside `job_log.sqlite3` / `output/source-uploads/`** (such as arbitrary files inside `Downloads/` never logged as a Translate job output or uploaded to Honorários): remain protected only on the workstation/original email attachments unless explicitly stored inside Honorários or a future user-selected backup folder.
 
 ## Operations
 
 Run from `C:\Users\FA507\.codex\legalpdf_translate`:
 
 ```powershell
-# Run an encrypted backup immediately
+# Run an encrypted backup immediately (30 daily + 12 monthly GFS + tracked .docx + source-vault)
 .\.venv311\Scripts\python.exe tooling/legalpdf_backup.py backup
 
-# Check vault status & archive counts
+# Check vault status, archive counts & source-vault summary
 .\.venv311\Scripts\python.exe tooling/legalpdf_backup.py status
 
-# Decrypt & verify the latest archive into an isolated temp folder (0 secrets check + SQLite PRAGMA integrity_check)
+# Decrypt & verify the latest archive + SQLite + source-vault using DPAPI
 .\.venv311\Scripts\python.exe tooling/legalpdf_backup.py restore-test
 
-# Export offline recovery key JSON to a user-chosen local path
-.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py export-recovery-key --out C:\Users\FA507\LegalPDF-Backups\recovery\master_recovery_key.json
+# Verify cross-machine recovery without DPAPI using the separate offline recovery key
+.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py restore-test --recovery-key C:\Users\FA507\LegalPDF-Recovery-Key\master_recovery_key.json
+
+# Export ACL-hardened recovery key to default non-vault path
+.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py export-recovery-key
+
+# Opt-in off-device mirror (copies ONLY encrypted archives/ + source-vault/, NEVER keys/ or recovery keys; requires explicit user authorization before targeting cloud storage)
+.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py sync-offdevice --dest <EXTERNAL_OR_CLOUD_PATH> --dry-run
 ```
 
 ## Automated Daily Schedule
 
-- Scheduled Task: `LegalPDFDailyEncryptedBackup` (daily run invoking `.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py backup`).
+- Scheduled Task: `LegalPDFDailyEncryptedBackup` (daily run at `20:30` invoking `.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py backup`).
 - Query schedule status: `schtasks /Query /TN LegalPDFDailyEncryptedBackup /V /FO LIST`.

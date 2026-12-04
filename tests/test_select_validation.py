@@ -18,6 +18,15 @@ def test_docs_only_skips_heavy_pytest() -> None:
     assert plan["run_docs_validator"] is True
 
 
+def test_compatibility_manifest_only_never_triggers_full_translate_suite() -> None:
+    plan = select_validation(["docs/assistant/runtime/UNIFIED_COMPATIBILITY.json"], repo_root=ROOT)
+    assert plan["tier"] == "docs_only"
+    assert plan["run_full"] is False
+    assert plan["test_files"] == []
+    assert plan["run_docs_validator"] is True
+    assert plan["run_privacy_gate"] is True
+
+
 def test_shadow_web_and_backup_select_targeted_suites() -> None:
     plan = select_validation(
         ["src/legalpdf_translate/shadow_web/static/app.js", "tooling/legalpdf_backup.py"],

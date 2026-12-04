@@ -29,7 +29,7 @@ Use `docs/assistant/VALIDATION.md` and `docs/assistant/WORKSTATION_SETUP.md` as 
    powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1
    powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full
    ```
-   - Use `-Changed` (`tooling/select_validation.py`) for change-aware targeted checks + `tooling/privacy_gate.py --outgoing`.
+   - Use `-Changed` (`tooling/select_validation.py`) for change-aware targeted checks + `tooling/privacy_gate.py --outgoing`. Isolated Honorários changes validate only in the Honorários repo and never trigger Translate pytest/full shards; compatibility/docs-only Translate changes route to `docs_only` (`0` pytest files).
    - Use `-Full -Workers 1` for sequential formatting-group diagnosis.
    - `Test-DocsValidationTriggered` automatically runs docs validation when `AGENTS.md`, `agent.md`, `.agents/*`, `docs/assistant/*`, `README.md`, or `APP_KNOWLEDGE.md` changed.
 3. **Complete repository pytest** (`-Full` is NOT the entire repository collection; use a new `--output` path per run):

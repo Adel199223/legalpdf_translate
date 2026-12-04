@@ -80,6 +80,9 @@ powershell -ExecutionPolicy Bypass -File scripts/setup_python311_env.ps1 -Recrea
 `setup_python311_env.ps1` validates `xml/dom/minidom.py` completeness, falls back automatically to the signed PSF CPython 3.11.9 installation if `uv python find` returns the incomplete host Python, installs `--locked --extra dev --extra honorarios`, and verifies all required imports.
 
 ### Validation Commands
+- **Cross-Repo Change-Aware Validation Policy**:
+  - **Isolated Honorários changes**: Validate inside the Honorários repo only (`scripts/validate_dev.ps1 -Group quick` or `-Full`, plus `scripts/public_repo_gate.py --outgoing`); do **not** trigger Translate pytest, `-Full`, or the sharded repository suite unless shared mount/host contracts changed.
+  - **Compatibility/doc-only updates in Translate** (such as updating `UNIFIED_COMPATIBILITY.json` after an Honorários commit): `scripts/validate_dev.ps1 -Changed` resolves `tier: "docs_only"` (`0` pytest files, running only docs/hygiene + privacy gate).
 - **Change-aware Translate validation (recommended for routine/isolated edits)**:
   `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Changed` (routes via `tooling/select_validation.py`, runs targeted pytest + `compileall` + `tooling/privacy_gate.py --outgoing` + relevant direct-Dart docs/hygiene checks; escalates to full extra groups on core shared changes).
 - **Translate targeted**: `.\.venv311\Scripts\python.exe -m pytest -q tests/test_honorarios_mount.py tests/test_honorarios_docx.py tests/test_shadow_web_api.py`

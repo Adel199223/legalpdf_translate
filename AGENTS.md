@@ -40,11 +40,11 @@ Ask before executing any of the following:
 ## Validation Defaults
 - Setup uses tracked `.python-version`, `uv.lock` and `scripts/setup_python311_env.ps1`. Keep existing package versions during routine work; do not run unlocked pip installs, `uv lock --upgrade`, or recreate a live environment merely to validate a change. Test reconstruction in an isolated checkout/environment first. `-Recreate` preserves/restores the previous environment.
 - Use `.\.venv311\Scripts\python.exe` for pytest. Do not use bare/global Python for project tests.
-- Standard docs/product validation:
-  - `.\.venv311\Scripts\python.exe -m pytest -q <targeted tests>`
-  - `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Changed` (change-aware suite + `tooling/privacy_gate.py --outgoing`)
-  - `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full` before core shared changes/release.
-- Encrypted backups (`C:\Users\FA507\LegalPDF-Backups\`): see `docs/assistant/BACKUP_AND_RECOVERY.md` (`tooling/legalpdf_backup.py backup` / `restore-test`, scheduled daily via `LegalPDFDailyEncryptedBackup`).
+- Standard docs/product validation (cross-repo change-aware):
+  - **Isolated Honorários edits**: run Honorários validation only (`scripts/validate_dev.ps1 -Group quick` or `-Full`, plus `public_repo_gate.py --outgoing`); never trigger full Translate suites for isolated Honorários changes.
+  - **Docs / compatibility metadata only** (`docs/assistant/runtime/UNIFIED_COMPATIBILITY.json`, `.md`): `scripts/validate_dev.ps1 -Changed` routes to `docs_only` (`0` pytest files; docs/hygiene + privacy gate only).
+  - **Translate edits**: `.\.venv311\Scripts\python.exe -m pytest -q <targeted tests>` or `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Changed` (`tooling/select_validation.py` + `tooling/privacy_gate.py --outgoing`); escalate to `-Full` only for core workflow/translation/DB/dependency changes or pre-release.
+- Encrypted backups (`C:\Users\FA507\LegalPDF-Backups\`, recovery key separated at `C:\Users\FA507\LegalPDF-Recovery-Key\master_recovery_key.json`): see `docs/assistant/BACKUP_AND_RECOVERY.md` (`tooling/legalpdf_backup.py backup` / `restore-test`, scheduled daily via `LegalPDFDailyEncryptedBackup`).
 - If `dart run ...` fails with `Unable to find AOT snapshot for dartdev`, record it and rely on the direct-Dart fallback when the wrapper reports fallback success.
 
 ## ExecPlans

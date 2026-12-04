@@ -109,7 +109,7 @@ def test_backup_retention_and_recovery_key_export_never_prints_secret(tmp_path: 
     assert status["archive_count"] == 2
     assert status["key_configured"] is True
 
-    key_out = tmp_path / "exported_key.json"
+    key_out = tmp_path / "RecoveryKeyDir" / "exported_key.json"
     exported = bak.export_recovery_key(backup_root=backup_root, out_path=key_out, **kwargs)
     assert exported["status"] == "ok"
     assert key_out.is_file()
@@ -118,3 +118,94 @@ def test_backup_retention_and_recovery_key_export_never_prints_secret(tmp_path: 
     assert "key_b64" not in json.dumps(exported)
     captured = capsys.readouterr()
     assert exported_json["key_b64"] not in captured.out
+
+
+def test_gfs_30_daily_12_monthly_retention_and_tracked_docx_source_vault_and_offdevice_sync(tmp_path: Path) -> None:
+    import pytest
+
+    translate_app, hon_root = _seed_synthetic_sources(tmp_path)
+    out_docx = tmp_path / "translated_outputs" / "case_sample.docx"
+    out_docx.parent.mkdir(parents=True)
+    out_docx.write_bytes(b"PK\x03\x04FAKE_DOCX_CONTENT")
+
+    db_path = translate_app / "job_log.sqlite3"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("ALTER TABLE job_runs ADD COLUMN output_docx_path TEXT")
+    conn.execute("UPDATE job_runs SET output_docx_path = ? WHERE id = 1", (str(out_docx),))
+    conn.commit()
+    conn.close()
+
+    (hon_root / "output" / "attachments").mkdir(parents=True)
+    (hon_root / "output" / "attachments" / "receipt_note.pdf").write_bytes(b"%PDF-1.4\n%%ATT\n")
+    (hon_root / "output" / "source-uploads").mkdir(parents=True)
+    (hon_root / "output" / "source-uploads" / "summons_src.pdf").write_bytes(b"%PDF-1.4\n%%SRC\n")
+
+    backup_root = tmp_path / "vault_full"
+    # Seed 45 daily archive names across multiple days & 15 months to test GFS selection
+    archives_dir = backup_root / "archives"
+    archives_dir.mkdir(parents=True)
+    from datetime import datetime, timedelta, timezone
+    base_dt = datetime(2026, 12, 4, 20, 30, 0, tzinfo=timezone.utc)
+    # Create 15 monthly older backups + 35 recent daily backups
+    seeded: list[Path] = []
+    for m_off in range(1, 16):
+        dt = (base_dt - timedelta(days=31 * m_off)).replace(day=15)
+        p = archives_dir / f"legalpdf_backup_{dt.strftime('%Y%m%dT%H%M%SZ')}.lpdfbak"
+        p.write_bytes(b"dummy")
+        seeded.append(p)
+    for d_off in range(1, 36):
+        dt = base_dt - timedelta(days=d_off)
+        p = archives_dir / f"legalpdf_backup_{dt.strftime('%Y%m%dT%H%M%SZ')}.lpdfbak"
+        p.write_bytes(b"dummy")
+        seeded.append(p)
+
+    # Verify GFS retention keeps at most 30 distinct daily + 12 distinct monthly
+    kept = bak._select_archives_to_keep(sorted(seeded), keep_daily=30, keep_monthly=12)
+    kept_days = {bak._archive_timestamp(p).strftime("%Y-%m-%d") for p in kept}
+    assert len(kept) < len(seeded)
+    assert len(kept_days) <= 42
+
+    # Run live-style backup with tracked .docx, attachments, and deduplicated source-vault
+    res = bak.run_backup(
+        backup_root=backup_root,
+        translate_appdata=translate_app,
+        honorarios_root=hon_root,
+        protect_fn=_xor_protect,
+        unprotect_fn=_xor_unprotect,
+    )
+    assert res["status"] == "ok"
+    assert res["retention"] == {"keep_daily": 30, "keep_monthly": 12}
+    assert res["translate_outputs_summary"]["tracked_outputs_count"] == 1
+    assert res["source_vault_summary"]["file_count"] == 1
+    assert res["source_vault_summary"]["unique_object_count"] == 1
+    assert len(res["pruned_archives"]) > 0
+
+    # Recovery key refuses vault dir and cloud sync dir
+    with pytest.raises(bak.BackupError):
+        bak.export_recovery_key(backup_root=backup_root, out_path=backup_root / "recovery" / "key.json", protect_fn=_xor_protect, unprotect_fn=_xor_unprotect)
+    with pytest.raises(bak.BackupError):
+        bak.export_recovery_key(backup_root=backup_root, out_path=tmp_path / "OneDrive" / "key.json", protect_fn=_xor_protect, unprotect_fn=_xor_unprotect)
+
+    # Export to separate safe path & verify cross-machine restore-test WITHOUT DPAPI
+    safe_key = tmp_path / "SafeOfflineKey" / "master_recovery_key.json"
+    bak.export_recovery_key(backup_root=backup_root, out_path=safe_key, protect_fn=_xor_protect, unprotect_fn=_xor_unprotect)
+    cross_res = bak.run_restore_test(
+        backup_root=backup_root,
+        recovery_key_path=safe_key,
+    )
+    assert cross_res["status"] == "ok"
+    assert cross_res["unlock_mode"] == "recovery_key"
+    assert cross_res["tracked_outputs_verified"] == 1
+    assert cross_res["source_vault_verified"] == {"exists": True, "file_count": 1, "unique_objects_verified": 1}
+
+    # Off-device sync copies archives + source-vault ONLY (never keys/) and refuses coexisting recovery keys
+    off_dest = tmp_path / "OffDeviceMirror"
+    sync_res = bak.sync_offdevice(backup_root=backup_root, dest=off_dest)
+    assert sync_res["keys_excluded"] is True
+    assert (off_dest / "archives").is_dir()
+    assert (off_dest / "source-vault" / "source_index.lpdfidx").is_file()
+    assert not (off_dest / "keys").exists()
+
+    (off_dest / "master_recovery_key.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(bak.BackupError):
+        bak.sync_offdevice(backup_root=backup_root, dest=off_dest)

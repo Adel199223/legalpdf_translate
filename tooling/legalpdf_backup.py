@@ -2,18 +2,23 @@
 
 Backs up:
   - LegalPDF Translate SQLite DB (via sqlite3.Connection.backup()), settings, lemma cache, glossaries
-  - LegalPDF Honorários ledgers/directories/profiles (data/, safe non-secret config/, generated PDFs/intakes/packets)
+  - Existing translated .docx/.pdf outputs referenced by job_log.sqlite3
+  - LegalPDF Honorários ledgers/directories/profiles (data/, safe non-secret config/, generated PDFs/intakes/packets/attachments)
+  - Deduplicated AES-256-GCM encrypted source-documents vault (source-vault/ for output/source-uploads/)
 
 Strictly excludes:
-  - Credentials, OAuth tokens, API keys, client secrets, .env files, DPAPI blobs, and rebuildable render caches.
+  - Credentials, OAuth tokens, API keys, client secrets, .env files, DPAPI blobs, recovery keys, and rebuildable render caches.
 
 All archives are encrypted with AES-256-GCM using a 32-byte master key protected by Windows DPAPI
-and stored outside both Git repositories under C:\\Users\\FA507\\LegalPDF-Backups\\ by default.
+and stored outside both Git repositories under C:\\Users\\FA507\\LegalPDF-Backups\\ by default,
+while exported offline recovery keys default to an NTFS-hardened path outside both the backup vault
+and cloud-sync folders.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timezone
@@ -24,7 +29,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import zipfile
 from typing import Any, Callable
@@ -32,10 +39,24 @@ from typing import Any, Callable
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ARCHIVE_MAGIC = b"LPDFBAK1"
+VAULT_OBJECT_MAGIC = b"LPDFOBJ1"
 DEFAULT_BACKUP_ROOT = Path(r"C:\Users\FA507\LegalPDF-Backups")
+DEFAULT_RECOVERY_KEY_PATH = Path(r"C:\Users\FA507\LegalPDF-Recovery-Key\master_recovery_key.json")
 DEFAULT_TRANSLATE_APPDATA = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "LegalPDFTranslate"
 DEFAULT_HONORARIOS_ROOT = Path(r"C:\Users\FA507\Documents\Codex\2026-05-02\gmail-plugin-gmail-openai-curated-do")
-DEFAULT_KEEP_ARCHIVES = 5
+DEFAULT_KEEP_DAILY = 30
+DEFAULT_KEEP_MONTHLY = 12
+DEFAULT_KEEP_ARCHIVES = DEFAULT_KEEP_DAILY
+_ARCHIVE_STAMP_RE = re.compile(r"^legalpdf_backup_(\d{8})T(\d{6})Z")
+_CLOUD_SYNC_DIR_NAMES = frozenset({
+    "onedrive",
+    "google drive",
+    "googledrive",
+    "dropbox",
+    "iclouddrive",
+    "box sync",
+    "mega",
+})
 
 EXCLUDED_EXACT_FILENAMES = frozenset({
     "ai.local.json",
@@ -66,6 +87,7 @@ EXCLUDED_TOP_DIRS_APPDATA = frozenset({
 })
 
 INCLUDED_HONORARIOS_OUTPUT_SUBDIRS = (
+    "attachments",
     "email-drafts",
     "intakes",
     "manifests",
@@ -74,6 +96,61 @@ INCLUDED_HONORARIOS_OUTPUT_SUBDIRS = (
     "reports",
     "sent-history",
 )
+
+
+def _is_cloud_sync_path(path: Path) -> bool:
+    """Return True if path resides under a known cloud-sync directory such as OneDrive."""
+    resolved = path.resolve(strict=False)
+    for part in resolved.parts:
+        low = part.strip().lower()
+        if low in _CLOUD_SYNC_DIR_NAMES or low.startswith("onedrive"):
+            return True
+    for env_key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
+        raw = str(os.environ.get(env_key) or "").strip()
+        if not raw:
+            continue
+        sync_root = Path(raw).resolve(strict=False)
+        if resolved == sync_root or sync_root in resolved.parents:
+            return True
+    return False
+
+
+def _current_windows_user_sid() -> str:
+    proc = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise BackupError("Could not resolve current Windows user SID for ACL hardening.")
+    for row in csv.reader(io.StringIO(proc.stdout.strip())):
+        if len(row) >= 2 and row[1].strip().startswith("S-1-"):
+            return row[1].strip()
+    raise BackupError("Unexpected output while resolving current Windows user SID.")
+
+
+def _harden_windows_acl(target: Path) -> None:
+    """Restrict NTFS ACLs on sensitive key directories/files to current user and SYSTEM."""
+    if os.name != "nt" or not target.exists():
+        return
+    user_sid = _current_windows_user_sid()
+    if target.is_dir():
+        grants = ["*S-1-5-18:(OI)(CI)(F)", f"*{user_sid}:(OI)(CI)(F)"]
+    else:
+        grants = ["*S-1-5-18:(F)", f"*{user_sid}:(F)"]
+    proc = subprocess.run(
+        ["icacls", str(target), "/inheritance:r", "/grant:r", *grants],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise BackupError(f"icacls ACL hardening failed for {target}: {proc.stderr or proc.stdout}")
 
 
 class BackupError(RuntimeError):
@@ -150,22 +227,26 @@ def load_or_create_master_key(
 ) -> tuple[bytes, str, Path]:
     key_path = backup_root / "keys" / "master_key.dpapi"
     key_path.parent.mkdir(parents=True, exist_ok=True)
+    _harden_windows_acl(key_path.parent)
     if key_path.exists():
         raw = unprotect_fn(key_path.read_bytes())
         if len(raw) != 32:
             raise BackupError("Unwrapped master key does not have length 32 bytes.")
+        _harden_windows_acl(key_path)
         return raw, _sha256_bytes(raw)[:12], key_path
     raw = secrets.token_bytes(32)
     protected = protect_fn(raw)
     tmp = key_path.with_suffix(".dpapi.tmp")
     tmp.write_bytes(protected)
     os.replace(tmp, key_path)
+    _harden_windows_acl(key_path)
     return raw, _sha256_bytes(raw)[:12], key_path
 
 
-def _sqlite_backup_bytes(db_path: Path) -> tuple[bytes, dict[str, Any]]:
+def _sqlite_backup_bytes(db_path: Path) -> tuple[bytes, dict[str, Any], list[str]]:
     if not db_path.is_file():
-        return b"", {"exists": False}
+        return b"", {"exists": False}, []
+    tracked_outputs: list[str] = []
     with tempfile.TemporaryDirectory(prefix="legalpdf-sqlite-bak-") as tmp_dir:
         dst_path = Path(tmp_dir) / "job_log.sqlite3"
         src_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -182,6 +263,18 @@ def _sqlite_backup_bytes(db_path: Path) -> tuple[bytes, dict[str, Any]]:
                 tbl: int(cur.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0])
                 for tbl in tables
             }
+            if "job_runs" in tables:
+                cols = {row[1] for row in cur.execute("PRAGMA table_info(job_runs)").fetchall()}
+                path_cols = [c for c in ("output_docx_path", "partial_docx_path") if c in cols]
+                found_paths: set[str] = set()
+                for col in path_cols:
+                    for row in cur.execute(
+                        f'SELECT DISTINCT "{col}" FROM job_runs WHERE "{col}" IS NOT NULL AND "{col}" != ""'
+                    ).fetchall():
+                        val = str(row[0] or "").strip()
+                        if val:
+                            found_paths.add(val)
+                tracked_outputs = sorted(found_paths)
         finally:
             dst_conn.close()
             src_conn.close()
@@ -192,7 +285,7 @@ def _sqlite_backup_bytes(db_path: Path) -> tuple[bytes, dict[str, Any]]:
             "sha256": _sha256_bytes(raw),
             "integrity_check": integrity,
             "table_row_counts": row_counts,
-        }
+        }, tracked_outputs
 
 
 def _collect_backup_entries(
@@ -203,6 +296,7 @@ def _collect_backup_entries(
 ) -> tuple[list[tuple[str, bytes]], dict[str, Any]]:
     entries: list[tuple[str, bytes]] = []
     included_meta: list[dict[str, Any]] = []
+    tracked_outputs_meta: list[dict[str, Any]] = []
     excluded_count = 0
 
     def _maybe_add(arcname: str, data: bytes, category: str) -> None:
@@ -219,9 +313,31 @@ def _collect_backup_entries(
         })
 
     # 1) Translate SQLite DB via sqlite3.Connection.backup()
-    sqlite_bytes, sqlite_summary = _sqlite_backup_bytes(translate_appdata / "job_log.sqlite3")
+    sqlite_bytes, sqlite_summary, tracked_paths = _sqlite_backup_bytes(translate_appdata / "job_log.sqlite3")
     if sqlite_bytes:
         _maybe_add("translate_appdata/job_log.sqlite3", sqlite_bytes, "translate_sqlite")
+
+    # 1b) Existing translated .docx/.pdf outputs referenced by job_runs
+    for idx, raw_path in enumerate(tracked_paths, start=1):
+        out_path = Path(raw_path)
+        if not out_path.is_file():
+            continue
+        if out_path.suffix.lower() not in {".docx", ".pdf"}:
+            continue
+        if is_excluded_backup_relpath(out_path.name):
+            excluded_count += 1
+            continue
+        data = out_path.read_bytes()
+        digest = _sha256_bytes(data)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", out_path.name) or f"output_{idx}{out_path.suffix.lower()}"
+        arcname = f"translate_outputs/{idx:04d}_{digest[:8]}_{safe_name}"
+        _maybe_add(arcname, data, "translate_output")
+        tracked_outputs_meta.append({
+            "arcname": arcname,
+            "source_path": str(out_path),
+            "size": len(data),
+            "sha256": digest,
+        })
 
     # 2) Translate AppData files & glossaries (excluding caches/credentials/tokens)
     if translate_appdata.is_dir():
@@ -287,11 +403,16 @@ def _collect_backup_entries(
                 _maybe_add(arcname, path.read_bytes(), "honorarios_output")
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "file_count": len(included_meta),
         "excluded_count": excluded_count,
         "sqlite_summary": sqlite_summary,
+        "translate_outputs_summary": {
+            "tracked_outputs_count": len(tracked_outputs_meta),
+            "tracked_outputs_bytes": sum(item["size"] for item in tracked_outputs_meta),
+        },
+        "tracked_outputs": tracked_outputs_meta,
         "honorarios_summary": honorarios_summary,
         "files": included_meta,
     }
@@ -362,16 +483,176 @@ def _decrypt_archive_bytes(archive_bytes: bytes, key: bytes) -> tuple[dict[str, 
     return header_obj, zip_bytes
 
 
+def _encrypt_vault_blob(payload: bytes, key: bytes, key_id: str) -> bytes:
+    nonce = secrets.token_bytes(12)
+    header_obj = {
+        "schema_version": 1,
+        "key_id": key_id,
+        "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+        "unencrypted_size": len(payload),
+        "payload_sha256": _sha256_bytes(payload),
+    }
+    header_bytes = json.dumps(header_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    aad = VAULT_OBJECT_MAGIC + len(header_bytes).to_bytes(4, "big") + header_bytes
+    ciphertext = AESGCM(key).encrypt(nonce, payload, aad)
+    return aad + ciphertext
+
+
+def _decrypt_vault_blob(blob: bytes, key: bytes) -> tuple[dict[str, Any], bytes]:
+    if not blob.startswith(VAULT_OBJECT_MAGIC) or len(blob) < len(VAULT_OBJECT_MAGIC) + 4:
+        raise BackupError("Invalid encrypted vault object magic header.")
+    pos = len(VAULT_OBJECT_MAGIC)
+    header_len = int.from_bytes(blob[pos : pos + 4], "big")
+    pos += 4
+    if header_len <= 0 or pos + header_len > len(blob):
+        raise BackupError("Corrupt encrypted vault object header length.")
+    header_bytes = blob[pos : pos + header_len]
+    header_obj = json.loads(header_bytes.decode("utf-8"))
+    aad = blob[: pos + header_len]
+    ciphertext = blob[pos + header_len :]
+    nonce = base64.b64decode(header_obj["nonce_b64"])
+    payload = AESGCM(key).decrypt(nonce, ciphertext, aad)
+    if _sha256_bytes(payload) != header_obj["payload_sha256"]:
+        raise BackupError("Decrypted vault object SHA-256 mismatch.")
+    return header_obj, payload
+
+
+def _sync_encrypted_source_vault(
+    *,
+    honorarios_root: Path,
+    backup_root: Path,
+    key: bytes,
+    key_id: str,
+) -> dict[str, Any]:
+    """Incrementally store unique source-upload files encrypted once per SHA-256."""
+    source_dir = honorarios_root / "output" / "source-uploads"
+    vault_dir = backup_root / "source-vault"
+    objects_dir = vault_dir / "objects"
+    objects_dir.mkdir(parents=True, exist_ok=True)
+
+    index_entries: list[dict[str, Any]] = []
+    unique_hashes: set[str] = set()
+    new_objects_added = 0
+    total_plaintext_bytes = 0
+
+    if source_dir.is_dir():
+        for path in sorted(source_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(source_dir).as_posix()
+            if is_excluded_backup_relpath(f"honorarios/output/source-uploads/{rel}"):
+                continue
+            raw = path.read_bytes()
+            digest = _sha256_bytes(raw)
+            total_plaintext_bytes += len(raw)
+            unique_hashes.add(digest)
+            obj_path = objects_dir / f"{digest}.lpdfobj"
+            if not obj_path.is_file():
+                enc = _encrypt_vault_blob(raw, key, key_id)
+                tmp_obj = obj_path.with_suffix(".lpdfobj.tmp")
+                tmp_obj.write_bytes(enc)
+                os.replace(tmp_obj, obj_path)
+                new_objects_added += 1
+            index_entries.append({
+                "relpath": rel,
+                "sha256": digest,
+                "size": len(raw),
+                "mtime_ns": path.stat().st_mtime_ns,
+            })
+
+    index_payload = json.dumps(
+        {
+            "schema_version": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "key_id": key_id,
+            "entries": index_entries,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    idx_path = vault_dir / "source_index.lpdfidx"
+    tmp_idx = idx_path.with_suffix(".lpdfidx.tmp")
+    tmp_idx.write_bytes(_encrypt_vault_blob(index_payload, key, key_id))
+    os.replace(tmp_idx, idx_path)
+
+    total_encrypted_bytes = idx_path.stat().st_size + sum(
+        p.stat().st_size for p in objects_dir.glob("*.lpdfobj") if p.is_file()
+    )
+    summary = {
+        "schema_version": 1,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "key_id": key_id,
+        "file_count": len(index_entries),
+        "unique_object_count": len(unique_hashes),
+        "new_objects_added": new_objects_added,
+        "total_plaintext_bytes": total_plaintext_bytes,
+        "total_encrypted_bytes": total_encrypted_bytes,
+    }
+    summary_path = vault_dir / "source_vault_summary.json"
+    tmp_sum = summary_path.with_suffix(".json.tmp")
+    tmp_sum.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_sum, summary_path)
+    return summary
+
+
+def _archive_timestamp(path: Path) -> datetime:
+    m = _ARCHIVE_STAMP_RE.match(path.name)
+    if m:
+        try:
+            return datetime.strptime(f"{m.group(1)}{m.group(2)}", "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+
+
+def _select_archives_to_keep(
+    archives: list[Path],
+    *,
+    keep_daily: int,
+    keep_monthly: int,
+) -> set[Path]:
+    """Select encrypted archives to retain using daily + monthly GFS buckets."""
+    if not archives:
+        return set()
+    ordered = sorted(archives, key=lambda p: (_archive_timestamp(p), p.name))
+    if keep_daily <= 0 and keep_monthly <= 0:
+        return set(ordered)
+
+    kept: set[Path] = {ordered[-1]}
+    if keep_monthly > 0:
+        by_month: dict[str, Path] = {}
+        for p in ordered:
+            by_month[_archive_timestamp(p).strftime("%Y-%m")] = p
+        for mk in sorted(by_month.keys())[-keep_monthly:]:
+            kept.add(by_month[mk])
+
+    if keep_daily > 0:
+        by_day: dict[str, Path] = {}
+        for p in ordered:
+            by_day[_archive_timestamp(p).strftime("%Y-%m-%d")] = p
+        for dk in sorted(by_day.keys())[-keep_daily:]:
+            kept.add(by_day[dk])
+        if keep_monthly == 0 and len(kept) < keep_daily:
+            kept.update(ordered[-keep_daily:])
+
+    return kept
+
+
 def run_backup(
     *,
     backup_root: Path = DEFAULT_BACKUP_ROOT,
     translate_appdata: Path = DEFAULT_TRANSLATE_APPDATA,
     honorarios_root: Path = DEFAULT_HONORARIOS_ROOT,
-    keep: int = DEFAULT_KEEP_ARCHIVES,
+    keep: int | None = None,
+    keep_daily: int = DEFAULT_KEEP_DAILY,
+    keep_monthly: int = DEFAULT_KEEP_MONTHLY,
     include_source_uploads: bool = False,
+    sync_source_vault: bool = True,
     protect_fn: Callable[[bytes], bytes] = dpapi_protect,
     unprotect_fn: Callable[[bytes], bytes] = dpapi_unprotect,
 ) -> dict[str, Any]:
+    effective_daily = keep if keep is not None else keep_daily
+    effective_monthly = 0 if keep is not None else keep_monthly
+
     backup_root.mkdir(parents=True, exist_ok=True)
     archives_dir = backup_root / "archives"
     archives_dir.mkdir(parents=True, exist_ok=True)
@@ -410,7 +691,7 @@ def run_backup(
         os.replace(tmp_archive, archive_path)
 
         sidecar_summary = {
-            "schema_version": 1,
+            "schema_version": 2,
             "created_at": manifest["created_at"],
             "archive_name": archive_path.name,
             "archive_size": len(encrypted),
@@ -418,18 +699,32 @@ def run_backup(
             "file_count": manifest["file_count"],
             "excluded_count": manifest["excluded_count"],
             "sqlite_summary": manifest["sqlite_summary"],
+            "translate_outputs_summary": manifest["translate_outputs_summary"],
             "honorarios_summary": manifest["honorarios_summary"],
         }
         sidecar_path.write_text(json.dumps(sidecar_summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
         removed: list[str] = []
-        existing_archives = sorted(archives_dir.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: p.stat().st_mtime)
-        while keep > 0 and len(existing_archives) > keep:
-            oldest = existing_archives.pop(0)
-            oldest_sidecar = oldest.with_suffix(".manifest.json")
-            oldest.unlink(missing_ok=True)
-            oldest_sidecar.unlink(missing_ok=True)
-            removed.append(oldest.name)
+        existing_archives = sorted(archives_dir.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name))
+        to_keep = _select_archives_to_keep(
+            existing_archives,
+            keep_daily=effective_daily,
+            keep_monthly=effective_monthly,
+        )
+        for cand in existing_archives:
+            if cand not in to_keep:
+                cand.unlink(missing_ok=True)
+                cand.with_suffix(".manifest.json").unlink(missing_ok=True)
+                removed.append(cand.name)
+
+        source_vault_summary: dict[str, Any] = {"enabled": False}
+        if sync_source_vault:
+            source_vault_summary = _sync_encrypted_source_vault(
+                honorarios_root=honorarios_root,
+                backup_root=backup_root,
+                key=key,
+                key_id=key_id,
+            )
 
     return {
         "status": "ok",
@@ -439,16 +734,19 @@ def run_backup(
         "key_id": key_id,
         "file_count": manifest["file_count"],
         "excluded_count": manifest["excluded_count"],
+        "retention": {"keep_daily": effective_daily, "keep_monthly": effective_monthly},
         "pruned_archives": removed,
         "sqlite_summary": manifest["sqlite_summary"],
+        "translate_outputs_summary": manifest["translate_outputs_summary"],
         "honorarios_summary": manifest["honorarios_summary"],
+        "source_vault_summary": source_vault_summary,
     }
 
 
 def backup_status(*, backup_root: Path = DEFAULT_BACKUP_ROOT) -> dict[str, Any]:
     archives_dir = backup_root / "archives"
     key_path = backup_root / "keys" / "master_key.dpapi"
-    archives = sorted(archives_dir.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: p.stat().st_mtime) if archives_dir.is_dir() else []
+    archives = sorted(archives_dir.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name)) if archives_dir.is_dir() else []
     total_bytes = sum(p.stat().st_size for p in archives)
     latest_info: dict[str, Any] = {}
     if archives:
@@ -458,39 +756,59 @@ def backup_status(*, backup_root: Path = DEFAULT_BACKUP_ROOT) -> dict[str, Any]:
             latest_info = json.loads(sidecar.read_text(encoding="utf-8"))
         else:
             latest_info = {"archive_name": latest.name, "archive_size": latest.stat().st_size}
+    vault_summary_path = backup_root / "source-vault" / "source_vault_summary.json"
+    vault_summary = json.loads(vault_summary_path.read_text(encoding="utf-8")) if vault_summary_path.is_file() else {"exists": False}
     return {
         "backup_root": str(backup_root),
         "key_configured": key_path.is_file(),
         "archive_count": len(archives),
         "total_archive_bytes": total_bytes,
         "latest": latest_info,
+        "source_vault_summary": vault_summary,
     }
+
+
+def _load_key_from_recovery_file(recovery_key_path: Path) -> tuple[bytes, str]:
+    if not recovery_key_path.is_file():
+        raise BackupError(f"Recovery key file not found: {recovery_key_path}")
+    payload = json.loads(recovery_key_path.read_text(encoding="utf-8"))
+    raw = base64.b64decode(str(payload.get("key_b64") or ""))
+    if len(raw) != 32:
+        raise BackupError("Exported recovery key does not have length 32 bytes.")
+    return raw, _sha256_bytes(raw)[:12]
 
 
 def run_restore_test(
     *,
     backup_root: Path = DEFAULT_BACKUP_ROOT,
     archive_path: Path | None = None,
+    recovery_key_path: Path | None = None,
     protect_fn: Callable[[bytes], bytes] = dpapi_protect,
     unprotect_fn: Callable[[bytes], bytes] = dpapi_unprotect,
 ) -> dict[str, Any]:
     archives_dir = backup_root / "archives"
     if archive_path is None:
-        archives = sorted(archives_dir.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: p.stat().st_mtime)
+        archives = sorted(archives_dir.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name))
         if not archives:
             raise BackupError("No backup archives found to restore-test.")
         archive_path = archives[-1]
     if not archive_path.is_file():
         raise BackupError(f"Archive not found: {archive_path}")
 
-    key, key_id, _key_path = load_or_create_master_key(
-        backup_root,
-        protect_fn=protect_fn,
-        unprotect_fn=unprotect_fn,
-    )
+    if recovery_key_path is not None:
+        key, key_id = _load_key_from_recovery_file(recovery_key_path)
+        unlock_mode = "recovery_key"
+    else:
+        key, key_id, _key_path = load_or_create_master_key(
+            backup_root,
+            protect_fn=protect_fn,
+            unprotect_fn=unprotect_fn,
+        )
+        unlock_mode = "dpapi"
+
     header_obj, zip_bytes = _decrypt_archive_bytes(archive_path.read_bytes(), key)
     if header_obj.get("key_id") and header_obj["key_id"] != key_id:
-        raise BackupError("Archive key_id does not match active DPAPI master key.")
+        raise BackupError("Archive key_id does not match active master key.")
 
     with tempfile.TemporaryDirectory(prefix="legalpdf-restore-verify-") as tmp_dir:
         restore_dir = Path(tmp_dir)
@@ -531,13 +849,43 @@ def run_restore_test(
                 parsed = json.loads(target.read_text(encoding="utf-8"))
                 honorarios_verified[name] = len(parsed) if isinstance(parsed, (list, dict)) else 0
 
+    source_vault_verified: dict[str, Any] = {"exists": False}
+    vault_dir = backup_root / "source-vault"
+    idx_path = vault_dir / "source_index.lpdfidx"
+    if idx_path.is_file():
+        idx_hdr, idx_raw = _decrypt_vault_blob(idx_path.read_bytes(), key)
+        if idx_hdr.get("key_id") and idx_hdr["key_id"] != key_id:
+            raise BackupError("Source-vault index key_id does not match active key.")
+        idx_data = json.loads(idx_raw.decode("utf-8"))
+        entries_list = idx_data.get("entries") or []
+        verified_hashes: set[str] = set()
+        for item in entries_list:
+            digest = str(item.get("sha256") or "")
+            if not digest or digest in verified_hashes:
+                continue
+            obj_file = vault_dir / "objects" / f"{digest}.lpdfobj"
+            if not obj_file.is_file():
+                raise BackupError(f"Missing encrypted source-vault object: {obj_file.name}")
+            _obj_hdr, obj_raw = _decrypt_vault_blob(obj_file.read_bytes(), key)
+            if _sha256_bytes(obj_raw) != digest:
+                raise BackupError(f"Corrupt encrypted source-vault object: {obj_file.name}")
+            verified_hashes.add(digest)
+        source_vault_verified = {
+            "exists": True,
+            "file_count": len(entries_list),
+            "unique_objects_verified": len(verified_hashes),
+        }
+
     return {
         "status": "ok",
+        "unlock_mode": unlock_mode,
         "archive_name": archive_path.name,
         "verified_file_count": len(manifest_data.get("files") or []),
+        "tracked_outputs_verified": len(manifest_data.get("tracked_outputs") or []),
         "secret_file_count": 0,
         "sqlite_verified": sqlite_verified,
         "honorarios_verified": honorarios_verified,
+        "source_vault_verified": source_vault_verified,
     }
 
 
@@ -548,9 +896,21 @@ def export_recovery_key(
     protect_fn: Callable[[bytes], bytes] = dpapi_protect,
     unprotect_fn: Callable[[bytes], bytes] = dpapi_unprotect,
 ) -> dict[str, Any]:
+    target = (out_path or DEFAULT_RECOVERY_KEY_PATH).resolve(strict=False)
+    vault_res = backup_root.resolve(strict=False)
+    if target == vault_res or vault_res in target.parents:
+        raise BackupError(
+            "Refusing to store the recovery key inside the backup vault directory; "
+            "store it in a separate local path or offline medium."
+        )
+    if _is_cloud_sync_path(target):
+        raise BackupError(
+            "Refusing to store the recovery key inside a cloud-synced folder (such as OneDrive) "
+            "so it never coexists with cloud-synced encrypted archives."
+        )
     key, key_id, _ = load_or_create_master_key(backup_root, protect_fn=protect_fn, unprotect_fn=unprotect_fn)
-    target = out_path or (backup_root / "recovery" / "master_recovery_key.json")
     target.parent.mkdir(parents=True, exist_ok=True)
+    _harden_windows_acl(target.parent)
     payload = {
         "schema_version": 1,
         "key_id": key_id,
@@ -561,10 +921,94 @@ def export_recovery_key(
     tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, target)
+    _harden_windows_acl(target)
     return {
         "status": "ok",
         "recovery_key_file": str(target),
         "key_id": key_id,
+    }
+
+
+def sync_offdevice(
+    *,
+    backup_root: Path = DEFAULT_BACKUP_ROOT,
+    dest: Path,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Mirror ONLY encrypted archives and source-vault objects to an off-device destination.
+
+    Strictly never copies keys/, DPAPI blobs, or recovery keys, and refuses if dest already
+    contains a recovery key so key material and cloud-synced ciphertext never coexist.
+    """
+    src_root = backup_root.resolve(strict=False)
+    dst_root = dest.resolve(strict=False)
+    if dst_root == src_root or src_root in dst_root.parents:
+        raise BackupError("Off-device sync destination must be outside backup_root.")
+    if dst_root.exists():
+        for existing in dst_root.rglob("*"):
+            if not existing.is_file():
+                continue
+            low = existing.name.lower()
+            if "recovery" in low and low.endswith(".json") or low.endswith(".dpapi") or "master_key" in low:
+                raise BackupError(
+                    f"Refusing off-device sync: key material ({existing.name}) must never coexist with off-device archives."
+                )
+
+    copied: list[str] = []
+    skipped_unchanged: list[str] = []
+    removed_stale: list[str] = []
+
+    def _sync_file(src_file: Path, rel_str: str) -> None:
+        dst_file = dst_root / rel_str
+        src_st = src_file.stat()
+        if dst_file.is_file():
+            dst_st = dst_file.stat()
+            if dst_st.st_size == src_st.st_size and int(dst_st.st_mtime) == int(src_st.st_mtime):
+                skipped_unchanged.append(rel_str)
+                return
+        copied.append(rel_str)
+        if not dry_run:
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst_file.with_name(f"{dst_file.name}.tmp")
+            shutil.copy2(src_file, tmp)
+            os.replace(tmp, dst_file)
+
+    archives_src = src_root / "archives"
+    expected_archive_names: set[str] = set()
+    if archives_src.is_dir():
+        for item in sorted(archives_src.iterdir()):
+            if item.is_file() and (item.name.endswith(".lpdfbak") or item.name.endswith(".manifest.json")):
+                expected_archive_names.add(item.name)
+                _sync_file(item, f"archives/{item.name}")
+
+    archives_dst = dst_root / "archives"
+    if archives_dst.is_dir():
+        for item in sorted(archives_dst.iterdir()):
+            if item.is_file() and item.name not in expected_archive_names:
+                removed_stale.append(f"archives/{item.name}")
+                if not dry_run:
+                    item.unlink(missing_ok=True)
+
+    vault_src = src_root / "source-vault"
+    if vault_src.is_dir():
+        for name in ("source_index.lpdfidx", "source_vault_summary.json"):
+            cand = vault_src / name
+            if cand.is_file():
+                _sync_file(cand, f"source-vault/{name}")
+        objects_src = vault_src / "objects"
+        if objects_src.is_dir():
+            for obj in sorted(objects_src.glob("*.lpdfobj")):
+                if obj.is_file():
+                    _sync_file(obj, f"source-vault/objects/{obj.name}")
+
+    return {
+        "status": "ok",
+        "dry_run": dry_run,
+        "dest": str(dst_root),
+        "copied_count": len(copied),
+        "skipped_unchanged_count": len(skipped_unchanged),
+        "removed_stale_count": len(removed_stale),
+        "keys_excluded": True,
     }
 
 
@@ -576,16 +1020,24 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_bak = sub.add_parser("backup", help="Run encrypted backup")
-    p_bak.add_argument("--keep", type=int, default=DEFAULT_KEEP_ARCHIVES)
+    p_bak.add_argument("--keep", type=int, default=None, help="Override with flat archive count (disables GFS monthly)")
+    p_bak.add_argument("--keep-daily", type=int, default=DEFAULT_KEEP_DAILY)
+    p_bak.add_argument("--keep-monthly", type=int, default=DEFAULT_KEEP_MONTHLY)
     p_bak.add_argument("--include-source-uploads", action="store_true")
+    p_bak.add_argument("--no-source-vault", action="store_true")
 
     sub.add_parser("status", help="Inspect encrypted backup status")
 
     p_res = sub.add_parser("restore-test", help="Decrypt and verify latest backup in an isolated temp folder")
     p_res.add_argument("--archive", type=Path, default=None)
+    p_res.add_argument("--recovery-key", type=Path, default=None)
 
-    p_exp = sub.add_parser("export-recovery-key", help="Export base64 recovery key to a protected local file")
+    p_exp = sub.add_parser("export-recovery-key", help="Export base64 recovery key to an ACL-hardened non-vault file")
     p_exp.add_argument("--out", type=Path, default=None)
+
+    p_sync = sub.add_parser("sync-offdevice", help="Copy encrypted archives and source vault to an off-device folder")
+    p_sync.add_argument("--dest", type=Path, required=True)
+    p_sync.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "backup":
@@ -594,14 +1046,23 @@ def main(argv: list[str] | None = None) -> int:
             translate_appdata=args.translate_appdata,
             honorarios_root=args.honorarios_root,
             keep=args.keep,
+            keep_daily=args.keep_daily,
+            keep_monthly=args.keep_monthly,
             include_source_uploads=args.include_source_uploads,
+            sync_source_vault=not args.no_source_vault,
         )
     elif args.command == "status":
         res = backup_status(backup_root=args.backup_root)
     elif args.command == "restore-test":
-        res = run_restore_test(backup_root=args.backup_root, archive_path=args.archive)
-    else:
+        res = run_restore_test(
+            backup_root=args.backup_root,
+            archive_path=args.archive,
+            recovery_key_path=args.recovery_key,
+        )
+    elif args.command == "export-recovery-key":
         res = export_recovery_key(backup_root=args.backup_root, out_path=args.out)
+    else:
+        res = sync_offdevice(backup_root=args.backup_root, dest=args.dest, dry_run=args.dry_run)
 
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

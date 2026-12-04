@@ -132,7 +132,7 @@ powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full
 powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full -Workers 1
 ```
 
-`-Changed` inspects modified/outgoing paths with `tooling/select_validation.py` so isolated edits run only matching suites plus `compileall`, `tooling/privacy_gate.py --outgoing`, and relevant docs/hygiene checks instead of full shards; core workflow/translation changes escalate automatically.
+`-Changed` inspects modified/outgoing paths with `tooling/select_validation.py` so isolated edits run only matching suites plus `compileall`, `tooling/privacy_gate.py --outgoing`, and relevant docs/hygiene checks instead of full shards; core workflow/translation changes escalate automatically. Cross-repo policy: isolated Honorários changes validate only inside the Honorários repo (`validate_dev.ps1 -Group quick` or `-Full` + `public_repo_gate.py --outgoing`) and do not trigger Translate pytest/full shards; updating `docs/assistant/runtime/UNIFIED_COMPATIBILITY.json` or `.md` docs alone routes `select_validation.py` to `tier: "docs_only"` (`0` pytest files).
 
 `-Quick` runs core CLI/workflow/report checks and translation/source/formatting browser-state checks for early feedback. The two measured DOM-to-workflow integration cases, `test_actual_dom_operator_actions_to_public_service_context_and_workflow` and `test_actual_dom_to_owned_formatting_api_build_and_download_preserves_original_run`, are excluded only from Quick and remain in Full and complete coverage. It does not replace the standard browser/API tier or required complete coverage. `-Quick`, `-Changed`, and `-Full` cannot be combined.
 
