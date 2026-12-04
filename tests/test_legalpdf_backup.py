@@ -209,3 +209,80 @@ def test_gfs_30_daily_12_monthly_retention_and_tracked_docx_source_vault_and_off
     (off_dest / "master_recovery_key.json").write_text("{}", encoding="utf-8")
     with pytest.raises(bak.BackupError):
         bak.sync_offdevice(backup_root=backup_root, dest=off_dest)
+
+
+def test_offdevice_sync_resists_local_wipe_preserves_objects_and_writes_recovery_sheet(tmp_path: Path, capsys) -> None:
+    import pytest
+
+    translate_app, hon_root = _seed_synthetic_sources(tmp_path)
+    (hon_root / "output" / "source-uploads").mkdir(parents=True)
+    (hon_root / "output" / "source-uploads" / "notice_1.pdf").write_bytes(b"%PDF-1.4\n%%ONE\n")
+
+    backup_root = tmp_path / "vault_protect"
+    res = bak.run_backup(
+        backup_root=backup_root,
+        translate_appdata=translate_app,
+        honorarios_root=hon_root,
+        protect_fn=_xor_protect,
+        unprotect_fn=_xor_unprotect,
+    )
+    assert res["status"] == "ok"
+    local_archive = Path(res["archive_path"])
+
+    safe_key = tmp_path / "OfflineKeyOnly" / "master_recovery_key.json"
+    bak.export_recovery_key(backup_root=backup_root, out_path=safe_key, protect_fn=_xor_protect, unprotect_fn=_xor_unprotect)
+
+    off_dest = tmp_path / "OffDeviceCloud"
+    # Sync valid local backup to off-device folder
+    sync1 = bak.sync_offdevice(backup_root=backup_root, dest=off_dest)
+    assert sync1["copied_count"] >= 4
+    assert sync1["dest_archive_count_after"] == 1
+    assert sync1["source_objects_never_deleted"] is True
+
+    # Seed an extra older valid off-device archive and run another local backup after removing the first local archive:
+    # off-device retention must NOT blindly delete valid historical off-device copies.
+    older_off = off_dest / "archives" / "legalpdf_backup_20261101T203000Z.lpdfbak"
+    older_off.write_bytes(local_archive.read_bytes())
+    local_archive.unlink()
+    local_archive.with_suffix(".manifest.json").unlink(missing_ok=True)
+
+    # If local vault is now completely empty, sync_offdevice MUST refuse rather than deleting off-device archives
+    with pytest.raises(bak.BackupError):
+        bak.sync_offdevice(backup_root=backup_root, dest=off_dest)
+    assert older_off.is_file()
+
+    # Now create a fresh local backup and add a second source object; old object & old off-device archive survive
+    (hon_root / "output" / "source-uploads" / "notice_2.pdf").write_bytes(b"%PDF-1.4\n%%TWO\n")
+    res2 = bak.run_backup(
+        backup_root=backup_root,
+        translate_appdata=translate_app,
+        honorarios_root=hon_root,
+        protect_fn=_xor_protect,
+        unprotect_fn=_xor_unprotect,
+    )
+    assert res2["status"] == "ok"
+    sync2 = bak.sync_offdevice(backup_root=backup_root, dest=off_dest)
+    assert sync2["dest_archive_count_after"] == 2
+    assert older_off.is_file()
+
+    # Verify full restore-test works directly from the off-device mirror with only the independent recovery key!
+    off_restore = bak.run_restore_test(backup_root=off_dest, recovery_key_path=safe_key)
+    assert off_restore["status"] == "ok"
+    assert off_restore["unlock_mode"] == "recovery_key"
+    assert off_restore["source_vault_verified"]["unique_objects_verified"] == 2
+
+    # Printable recovery sheet rejects cloud/vault paths and never leaks key_b64 to stdout
+    with pytest.raises(bak.BackupError):
+        bak.generate_recovery_sheet(backup_root=backup_root, out_path=backup_root / "RECOVERY_SHEET.txt", protect_fn=_xor_protect, unprotect_fn=_xor_unprotect)
+    with pytest.raises(bak.BackupError):
+        bak.generate_recovery_sheet(backup_root=backup_root, out_path=tmp_path / "Google Drive" / "RECOVERY_SHEET.txt", protect_fn=_xor_protect, unprotect_fn=_xor_unprotect)
+
+    capsys.readouterr()
+    sheet_path = tmp_path / "OfflineKeyOnly" / "RECOVERY_SHEET.txt"
+    sheet_res = bak.generate_recovery_sheet(backup_root=backup_root, out_path=sheet_path, protect_fn=_xor_protect, unprotect_fn=_xor_unprotect)
+    assert sheet_res["status"] == "ok"
+    assert sheet_path.is_file()
+    key_b64 = json.loads(safe_key.read_text(encoding="utf-8"))["key_b64"]
+    assert key_b64 in sheet_path.read_text(encoding="utf-8")
+    out_text = capsys.readouterr().out
+    assert key_b64 not in out_text

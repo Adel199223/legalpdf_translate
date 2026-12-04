@@ -42,6 +42,7 @@ ARCHIVE_MAGIC = b"LPDFBAK1"
 VAULT_OBJECT_MAGIC = b"LPDFOBJ1"
 DEFAULT_BACKUP_ROOT = Path(r"C:\Users\FA507\LegalPDF-Backups")
 DEFAULT_RECOVERY_KEY_PATH = Path(r"C:\Users\FA507\LegalPDF-Recovery-Key\master_recovery_key.json")
+DEFAULT_RECOVERY_SHEET_PATH = DEFAULT_RECOVERY_KEY_PATH.parent / "RECOVERY_SHEET.txt"
 DEFAULT_TRANSLATE_APPDATA = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / "LegalPDFTranslate"
 DEFAULT_HONORARIOS_ROOT = Path(r"C:\Users\FA507\Documents\Codex\2026-05-02\gmail-plugin-gmail-openai-curated-do")
 DEFAULT_KEEP_DAILY = 30
@@ -929,34 +930,152 @@ def export_recovery_key(
     }
 
 
+def generate_recovery_sheet(
+    *,
+    backup_root: Path = DEFAULT_BACKUP_ROOT,
+    out_path: Path | None = None,
+    protect_fn: Callable[[bytes], bytes] = dpapi_protect,
+    unprotect_fn: Callable[[bytes], bytes] = dpapi_unprotect,
+) -> dict[str, Any]:
+    """Write a printable offline recovery sheet to a non-vault, non-cloud ACL-hardened file."""
+    target = (out_path or DEFAULT_RECOVERY_SHEET_PATH).resolve(strict=False)
+    vault_res = backup_root.resolve(strict=False)
+    if target == vault_res or vault_res in target.parents:
+        raise BackupError(
+            "Refusing to store the recovery sheet inside the backup vault directory; "
+            "store it in a separate local path or offline medium."
+        )
+    if _is_cloud_sync_path(target):
+        raise BackupError(
+            "Refusing to store the recovery sheet inside a cloud-synced folder (such as OneDrive or Google Drive) "
+            "so it never coexists with cloud-synced encrypted archives."
+        )
+    key, key_id, _ = load_or_create_master_key(backup_root, protect_fn=protect_fn, unprotect_fn=unprotect_fn)
+    key_b64 = base64.b64encode(key).decode("ascii")
+    json_payload_bytes = json.dumps(
+        {
+            "schema_version": 1,
+            "key_id": key_id,
+            "algorithm": "AES-256-GCM",
+            "key_b64": key_b64,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    key_fingerprint = _sha256_bytes(json_payload_bytes)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _harden_windows_acl(target.parent)
+    sheet_text = (
+        "========================================================================\n"
+        "LEGALPDF ENCRYPTED BACKUP - OFFLINE DISASTER RECOVERY SHEET\n"
+        "========================================================================\n"
+        f"Generated UTC      : {datetime.now(timezone.utc).isoformat()}\n"
+        "Algorithm          : AES-256-GCM (authenticated ZIP + encrypted source vault)\n"
+        f"Key ID             : {key_id}\n"
+        f"Key SHA-256 Check  : {key_fingerprint}\n"
+        "\n"
+        "BASE64 MASTER RECOVERY KEY (KEEP STRICTLY OFFLINE - NEVER CLOUD SYNC):\n"
+        f"{key_b64}\n"
+        "\n"
+        "CRITICAL SECURITY RULE:\n"
+        "- NEVER copy this sheet or master_recovery_key.json into OneDrive,\n"
+        "  Google Drive, Dropbox, or alongside LegalPDF-Backups archives.\n"
+        "- Store this printout / JSON key separately on an offline USB drive,\n"
+        "  password manager, or physical safe.\n"
+        "\n"
+        "NEW-COMPUTER RESTORE VERIFICATION STEPS:\n"
+        "1. Save master_recovery_key.json (or recreate JSON with schema_version=1,\n"
+        "   key_id, algorithm='AES-256-GCM', key_b64=<above>) to a local folder.\n"
+        "2. Copy your encrypted off-device backup folder (archives/ + source-vault/)\n"
+        "   to e.g. C:\\RestoreTest\\LegalPDF-Backups.\n"
+        "3. Run from C:\\Users\\FA507\\.codex\\legalpdf_translate:\n"
+        "   .\\.venv311\\Scripts\\python.exe tooling/legalpdf_backup.py restore-test \\\n"
+        "     --backup-root C:\\RestoreTest\\LegalPDF-Backups \\\n"
+        "     --recovery-key <LOCAL_PATH_TO_master_recovery_key.json>\n"
+        "========================================================================\n"
+    )
+    tmp = target.with_suffix(".txt.tmp")
+    tmp.write_text(sheet_text, encoding="utf-8")
+    os.replace(tmp, target)
+    _harden_windows_acl(target)
+    return {
+        "status": "ok",
+        "recovery_sheet_file": str(target),
+        "key_id": key_id,
+        "key_fingerprint": key_fingerprint,
+        "acl_hardened": True,
+    }
+
+
+def _is_valid_encrypted_archive(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as fh:
+            return fh.read(len(ARCHIVE_MAGIC)) == ARCHIVE_MAGIC
+    except OSError:
+        return False
+
+
 def sync_offdevice(
     *,
     backup_root: Path = DEFAULT_BACKUP_ROOT,
     dest: Path,
     dry_run: bool = False,
+    keep_daily: int = DEFAULT_KEEP_DAILY,
+    keep_monthly: int = DEFAULT_KEEP_MONTHLY,
+    prune_offdevice: bool = True,
 ) -> dict[str, Any]:
-    """Mirror ONLY encrypted archives and source-vault objects to an off-device destination.
+    """Copy encrypted archives and deduplicated source-vault objects off-device safely.
 
-    Strictly never copies keys/, DPAPI blobs, or recovery keys, and refuses if dest already
-    contains a recovery key so key material and cloud-synced ciphertext never coexist.
+    Safety guarantees:
+    - Refuses if dest is inside backup_root, inside DEFAULT_RECOVERY_KEY_PATH.parent,
+      or already contains any recovery key or DPAPI blob.
+    - Refuses if backup_root has zero valid ARCHIVE_MAGIC (.lpdfbak) files, preventing
+      an empty or damaged local vault from wiping remote archives.
+    - Never blindly mirrors local deletions: copies/updates archives and applies
+      independent off-device GFS retention keeping at least one archive, and never
+      deletes encrypted source-vault objects (*.lpdfobj).
     """
     src_root = backup_root.resolve(strict=False)
     dst_root = dest.resolve(strict=False)
+    key_dir = DEFAULT_RECOVERY_KEY_PATH.parent.resolve(strict=False)
     if dst_root == src_root or src_root in dst_root.parents:
         raise BackupError("Off-device sync destination must be outside backup_root.")
+    if dst_root == key_dir or key_dir in dst_root.parents:
+        raise BackupError("Off-device sync destination must not reside inside the recovery key folder.")
     if dst_root.exists():
         for existing in dst_root.rglob("*"):
             if not existing.is_file():
                 continue
             low = existing.name.lower()
-            if "recovery" in low and low.endswith(".json") or low.endswith(".dpapi") or "master_key" in low:
+            if (
+                ("recovery" in low and (low.endswith(".json") or low.endswith(".txt")))
+                or low.endswith(".dpapi")
+                or "master_key" in low
+                or low == "recovery_sheet.txt"
+            ):
                 raise BackupError(
                     f"Refusing off-device sync: key material ({existing.name}) must never coexist with off-device archives."
                 )
 
+    archives_src = src_root / "archives"
+    valid_local_archives = (
+        sorted(
+            (p for p in archives_src.glob("legalpdf_backup_*.lpdfbak") if _is_valid_encrypted_archive(p)),
+            key=lambda p: (_archive_timestamp(p), p.name),
+        )
+        if archives_src.is_dir()
+        else []
+    )
+    if not valid_local_archives:
+        raise BackupError(
+            "Refusing off-device sync: local vault has no valid encrypted archives (LPDFBAK1)."
+        )
+
     copied: list[str] = []
     skipped_unchanged: list[str] = []
-    removed_stale: list[str] = []
+    pruned_offdevice: list[str] = []
 
     def _sync_file(src_file: Path, rel_str: str) -> None:
         dst_file = dst_root / rel_str
@@ -973,21 +1092,50 @@ def sync_offdevice(
             shutil.copy2(src_file, tmp)
             os.replace(tmp, dst_file)
 
-    archives_src = src_root / "archives"
     expected_archive_names: set[str] = set()
-    if archives_src.is_dir():
-        for item in sorted(archives_src.iterdir()):
-            if item.is_file() and (item.name.endswith(".lpdfbak") or item.name.endswith(".manifest.json")):
-                expected_archive_names.add(item.name)
-                _sync_file(item, f"archives/{item.name}")
+    for arch in valid_local_archives:
+        expected_archive_names.add(arch.name)
+        _sync_file(arch, f"archives/{arch.name}")
+        sidecar = arch.with_suffix(".manifest.json")
+        if sidecar.is_file():
+            _sync_file(sidecar, f"archives/{sidecar.name}")
 
     archives_dst = dst_root / "archives"
-    if archives_dst.is_dir():
-        for item in sorted(archives_dst.iterdir()):
-            if item.is_file() and item.name not in expected_archive_names:
-                removed_stale.append(f"archives/{item.name}")
-                if not dry_run:
-                    item.unlink(missing_ok=True)
+    existing_dest_archives = (
+        sorted(archives_dst.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name))
+        if archives_dst.is_dir()
+        else []
+    )
+    if dry_run:
+        simulated_by_name = {p.name: p for p in existing_dest_archives}
+        for arch in valid_local_archives:
+            simulated_by_name.setdefault(arch.name, archives_dst / arch.name)
+        dest_archive_pool = sorted(simulated_by_name.values(), key=lambda p: (_archive_timestamp(p), p.name))
+    else:
+        dest_archive_pool = (
+            sorted(archives_dst.glob("legalpdf_backup_*.lpdfbak"), key=lambda p: (_archive_timestamp(p), p.name))
+            if archives_dst.is_dir()
+            else []
+        )
+
+    dest_archive_count_after = len(dest_archive_pool)
+    if prune_offdevice and len(dest_archive_pool) > 1:
+        ts_override = {p: _archive_timestamp(p) for p in dest_archive_pool}
+        ordered = sorted(dest_archive_pool, key=lambda p: (ts_override[p], p.name))
+        to_keep = _select_archives_to_keep(
+            ordered,
+            keep_daily=keep_daily,
+            keep_monthly=keep_monthly,
+        )
+        if not to_keep:
+            to_keep = {ordered[-1]}
+        for cand in ordered:
+            if cand not in to_keep and dest_archive_count_after > 1:
+                pruned_offdevice.append(f"archives/{cand.name}")
+                dest_archive_count_after -= 1
+                if not dry_run and cand.exists():
+                    cand.unlink(missing_ok=True)
+                    cand.with_suffix(".manifest.json").unlink(missing_ok=True)
 
     vault_src = src_root / "source-vault"
     if vault_src.is_dir():
@@ -1007,8 +1155,10 @@ def sync_offdevice(
         "dest": str(dst_root),
         "copied_count": len(copied),
         "skipped_unchanged_count": len(skipped_unchanged),
-        "removed_stale_count": len(removed_stale),
+        "pruned_offdevice_count": len(pruned_offdevice),
+        "dest_archive_count_after": dest_archive_count_after,
         "keys_excluded": True,
+        "source_objects_never_deleted": True,
     }
 
 
@@ -1035,9 +1185,15 @@ def main(argv: list[str] | None = None) -> int:
     p_exp = sub.add_parser("export-recovery-key", help="Export base64 recovery key to an ACL-hardened non-vault file")
     p_exp.add_argument("--out", type=Path, default=None)
 
+    p_sheet = sub.add_parser("recovery-sheet", help="Generate printable ACL-hardened recovery sheet outside vault and cloud folders")
+    p_sheet.add_argument("--out", type=Path, default=None)
+
     p_sync = sub.add_parser("sync-offdevice", help="Copy encrypted archives and source vault to an off-device folder")
     p_sync.add_argument("--dest", type=Path, required=True)
     p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.add_argument("--keep-daily", type=int, default=DEFAULT_KEEP_DAILY)
+    p_sync.add_argument("--keep-monthly", type=int, default=DEFAULT_KEEP_MONTHLY)
+    p_sync.add_argument("--no-prune", action="store_true")
 
     args = parser.parse_args(argv)
     if args.command == "backup":
@@ -1061,8 +1217,17 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.command == "export-recovery-key":
         res = export_recovery_key(backup_root=args.backup_root, out_path=args.out)
+    elif args.command == "recovery-sheet":
+        res = generate_recovery_sheet(backup_root=args.backup_root, out_path=args.out)
     else:
-        res = sync_offdevice(backup_root=args.backup_root, dest=args.dest, dry_run=args.dry_run)
+        res = sync_offdevice(
+            backup_root=args.backup_root,
+            dest=args.dest,
+            dry_run=args.dry_run,
+            keep_daily=args.keep_daily,
+            keep_monthly=args.keep_monthly,
+            prune_offdevice=not args.no_prune,
+        )
 
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0

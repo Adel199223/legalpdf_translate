@@ -8,9 +8,9 @@ This guide documents automated encrypted backups covering both LegalPDF Translat
   - Encrypted daily/monthly archives: `archives\legalpdf_backup_<UTC>.lpdfbak` + anonymized `.manifest.json` sidecar
   - DPAPI-wrapped local master key: `keys\master_key.dpapi` (32-byte random key wrapped via Windows DPAPI `CryptProtectData`, NTFS ACL restricted to current Windows user + `SYSTEM`)
   - Deduplicated encrypted source-documents vault: `source-vault\objects\<sha256>.lpdfobj` + `source_index.lpdfidx` + anonymized `source_vault_summary.json`
-- **Separate recovery key location (never inside backup vault or cloud-sync folders)**: `C:\Users\FA507\LegalPDF-Recovery-Key\master_recovery_key.json`
+- **Separate recovery key location (never inside backup vault or cloud-sync folders)**: `C:\Users\FA507\LegalPDF-Recovery-Key\master_recovery_key.json` and printable `RECOVERY_SHEET.txt`
   - Exported with NTFS ACLs restricted strictly to current Windows user + `SYSTEM`.
-  - `export-recovery-key` refuses any path inside `C:\Users\FA507\LegalPDF-Backups\` or under OneDrive/Dropbox/Google Drive so recovery keys never coexist with cloud-synced ciphertext.
+  - `export-recovery-key` and `recovery-sheet` refuse any path inside `C:\Users\FA507\LegalPDF-Backups\` or under OneDrive/Dropbox/Google Drive so recovery keys never coexist with cloud-synced ciphertext.
 - **Cipher**: AES-256-GCM (`cryptography.hazmat.primitives.ciphers.aead.AESGCM`) with 12-byte random nonce and authenticated metadata headers (`LPDFBAK1` / `LPDFOBJ1`), verifying SHA-256 checksums on every `restore-test`.
 - **GFS Retention**: Retains up to **`30` daily backups** and **`12` monthly snapshots** (`--keep-daily 30 --keep-monthly 12`), while storing each unique file in `source-uploads/` once inside `source-vault/`.
 
@@ -43,11 +43,16 @@ Run from `C:\Users\FA507\.codex\legalpdf_translate`:
 # Verify cross-machine recovery without DPAPI using the separate offline recovery key
 .\.venv311\Scripts\python.exe tooling/legalpdf_backup.py restore-test --recovery-key C:\Users\FA507\LegalPDF-Recovery-Key\master_recovery_key.json
 
-# Export ACL-hardened recovery key to default non-vault path
+# Export ACL-hardened recovery key and printable offline recovery sheet
 .\.venv311\Scripts\python.exe tooling/legalpdf_backup.py export-recovery-key
+.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py recovery-sheet
 
-# Opt-in off-device mirror (copies ONLY encrypted archives/ + source-vault/, NEVER keys/ or recovery keys; requires explicit user authorization before targeting cloud storage)
+# Opt-in off-device mirror (copies ONLY encrypted archives/ + source-vault/, NEVER keys/ or recovery keys;
+# enforces independent 30-daily/12-monthly GFS retention keeping >=1 archive, refuses empty local vault, and never deletes source-vault objects)
 .\.venv311\Scripts\python.exe tooling/legalpdf_backup.py sync-offdevice --dest <EXTERNAL_OR_CLOUD_PATH> --dry-run
+
+# After explicit user authorization of <EXTERNAL_OR_CLOUD_PATH>, register daily 20:45 off-device sync:
+powershell -ExecutionPolicy Bypass -File scripts/register_offdevice_backup_task.ps1 -Destination "<EXTERNAL_OR_CLOUD_PATH>"
 ```
 
 ## Automated Daily Schedule
