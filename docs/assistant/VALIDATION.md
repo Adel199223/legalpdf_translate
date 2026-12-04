@@ -126,12 +126,15 @@ The shard runner collects the requested scope, assigns every collected test exac
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Quick
+powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Changed
 powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1
 powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full
 powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full -Workers 1
 ```
 
-`-Quick` runs core CLI/workflow/report checks and translation/source/formatting browser-state checks for early feedback. The two measured DOM-to-workflow integration cases, `test_actual_dom_operator_actions_to_public_service_context_and_workflow` and `test_actual_dom_to_owned_formatting_api_build_and_download_preserves_original_run`, are excluded only from Quick and remain in Full and complete coverage. It does not replace the standard browser/API tier or required complete coverage. `-Quick` and `-Full` cannot be combined.
+`-Changed` inspects modified/outgoing paths with `tooling/select_validation.py` so isolated edits run only matching suites plus `compileall`, `tooling/privacy_gate.py --outgoing`, and relevant docs/hygiene checks instead of full shards; core workflow/translation changes escalate automatically.
+
+`-Quick` runs core CLI/workflow/report checks and translation/source/formatting browser-state checks for early feedback. The two measured DOM-to-workflow integration cases, `test_actual_dom_operator_actions_to_public_service_context_and_workflow` and `test_actual_dom_to_owned_formatting_api_build_and_download_preserves_original_run`, are excluded only from Quick and remain in Full and complete coverage. It does not replace the standard browser/API tier or required complete coverage. `-Quick`, `-Changed`, and `-Full` cannot be combined.
 
 The default wrapper retains focused browser/API tests, compileall, relevant docs validation and workspace hygiene. `-Full` adds Gmail, source-review, formatting-review and saved-DOCX groups; its seven formatting files run in two isolated processes by default, with `-Workers 1` retaining sequential execution. It also includes the ordinary-layout contracts/service/accounting/delivery/browser recovery group and future-pricing/fee/passive-Arabic/input/folio regressions. **Full is not the complete repository pytest collection.** The wrapper reports slow tests without changing assertions or granting live Gmail/native authority.
 

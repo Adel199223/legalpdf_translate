@@ -2,13 +2,14 @@
 param(
     [switch]$Full,
     [switch]$Quick,
+    [switch]$Changed,
     [ValidateSet(1, 2, 4)]
     [int]$Workers = 2
 )
 
 $ErrorActionPreference = "Stop"
-if ($Quick -and $Full) {
-    throw "Choose either -Quick or -Full."
+if (($Quick -and $Full) -or ($Changed -and $Full) -or ($Changed -and $Quick)) {
+    throw "Choose only one of -Quick, -Changed, or -Full."
 }
 if (Test-Path Variable:PSNativeCommandUseErrorActionPreference) {
     $PSNativeCommandUseErrorActionPreference = $false
@@ -160,6 +161,16 @@ Set-Location $projectRoot
 Write-Step "Project root: $projectRoot"
 
 $venvPython = Join-Path $projectRoot ".venv311\Scripts\python.exe"
+if (-not (Test-Path $venvPython)) {
+    $gitCommon = (& git rev-parse --git-common-dir 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $gitCommon) {
+        $commonParent = Resolve-Path (Join-Path ([string]$gitCommon).Trim() "..")
+        $candidatePython = Join-Path $commonParent ".venv311\Scripts\python.exe"
+        if (Test-Path $candidatePython) {
+            $venvPython = $candidatePython
+        }
+    }
+}
 if (-not (Test-Path $venvPython)) {
     Write-Step "Missing required project interpreter: $venvPython"
     Write-Host "Create the Python 3.11 project environment first:"
@@ -372,18 +383,56 @@ $fullExtraCommands = @(
     }
 )
 
-$initialCommands = if ($Quick) { $quickCommands } else { $baselineCommands }
-Write-Step $(if ($Quick) { "Quick feedback tier; does not replace Full or complete pytest." } elseif ($Full) { "Selected Full tier; formatting group uses $Workers isolated process(es)." } else { "Standard browser tier." })
-foreach ($command in $initialCommands) {
-    $display = Format-CommandDisplay -Executable $command.Executable -Arguments $command.Arguments
-    $null = Invoke-LoggedCommand -Executable $command.Executable -Arguments $command.Arguments -DisplayCommand $display
+if ($Changed) {
+    $selectorJson = & $venvPython (Join-Path $projectRoot "tooling\select_validation.py") "--repo-root" $projectRoot "--json"
+    if ($LASTEXITCODE -ne 0) {
+        exit $LASTEXITCODE
+    }
+    $plan = $selectorJson | ConvertFrom-Json
+    Write-Step ("Selected -Changed tier: {0} ({1})" -f $plan.tier, $plan.reason)
+    $selectedTests = @($plan.test_files)
+    if ($selectedTests.Count -gt 0) {
+        $pytestArgs = @("-m", "pytest", "-q", "--durations=10") + $selectedTests
+        $display = Format-CommandDisplay -Executable $venvPython -Arguments $pytestArgs
+        $null = Invoke-LoggedCommand -Executable $venvPython -Arguments $pytestArgs -DisplayCommand $display
+    }
+    elseif ($plan.tier -eq "docs_only") {
+        Write-Step "Docs-only changes detected; skipping pytest suite."
+    }
+    if ($plan.run_full) {
+        foreach ($command in $fullExtraCommands) {
+            $display = Format-CommandDisplay -Executable $command.Executable -Arguments $command.Arguments
+            $null = Invoke-LoggedCommand -Executable $command.Executable -Arguments $command.Arguments -DisplayCommand $display
+        }
+    }
+    if ($plan.run_compileall) {
+        $compArgs = @("-m", "compileall", "-q", "src", "tests", "tooling")
+        $null = Invoke-LoggedCommand -Executable $venvPython -Arguments $compArgs -DisplayCommand (Format-CommandDisplay -Executable $venvPython -Arguments $compArgs)
+    }
+    if ($plan.run_docs_validator) {
+        $docsValidationTriggered = $true
+    }
 }
-
-if ($Full) {
-    foreach ($command in $fullExtraCommands) {
+else {
+    $initialCommands = if ($Quick) { $quickCommands } else { $baselineCommands }
+    Write-Step $(if ($Quick) { "Quick feedback tier; does not replace Full or complete pytest." } elseif ($Full) { "Selected Full tier; formatting group uses $Workers isolated process(es)." } else { "Standard browser tier." })
+    foreach ($command in $initialCommands) {
         $display = Format-CommandDisplay -Executable $command.Executable -Arguments $command.Arguments
         $null = Invoke-LoggedCommand -Executable $command.Executable -Arguments $command.Arguments -DisplayCommand $display
     }
+
+    if ($Full) {
+        foreach ($command in $fullExtraCommands) {
+            $display = Format-CommandDisplay -Executable $command.Executable -Arguments $command.Arguments
+            $null = Invoke-LoggedCommand -Executable $command.Executable -Arguments $command.Arguments -DisplayCommand $display
+        }
+    }
+}
+
+$privacyGateScript = Join-Path $projectRoot "tooling\privacy_gate.py"
+if (Test-Path $privacyGateScript) {
+    $pgArgs = @($privacyGateScript, "--repo-root", $projectRoot, "--outgoing")
+    $null = Invoke-LoggedCommand -Executable $venvPython -Arguments $pgArgs -DisplayCommand (Format-CommandDisplay -Executable $venvPython -Arguments $pgArgs)
 }
 
 if ($docsValidationTriggered) {

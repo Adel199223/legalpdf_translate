@@ -24,10 +24,12 @@ Use `docs/assistant/VALIDATION.md` and `docs/assistant/WORKSTATION_SETUP.md` as 
    ```
 2. **Validation wrapper** (`scripts/validate_dev.ps1`):
    ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Changed
    powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Quick
    powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1
    powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full
    ```
+   - Use `-Changed` (`tooling/select_validation.py`) for change-aware targeted checks + `tooling/privacy_gate.py --outgoing`.
    - Use `-Full -Workers 1` for sequential formatting-group diagnosis.
    - `Test-DocsValidationTriggered` automatically runs docs validation when `AGENTS.md`, `agent.md`, `.agents/*`, `docs/assistant/*`, `README.md`, or `APP_KNOWLEDGE.md` changed.
 3. **Complete repository pytest** (`-Full` is NOT the entire repository collection; use a new `--output` path per run):

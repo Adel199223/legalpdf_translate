@@ -12,9 +12,9 @@
   "honorarios": {
     "repo_path": "C:/Users/FA507/Documents/Codex/2026-05-02/gmail-plugin-gmail-openai-curated-do",
     "canonical_branch": "main",
-    "compatible_branch": "feat/honorarios-template-and-integration",
+    "compatible_branch": "main",
     "compatible_commit_floor": "39b5feeb870780fbd4c5f4fa1ade431841be01b2",
-    "verified_main_sha": "b122bc5ca1a98de9355a77f0febd0e13783dbc48",
+    "verified_main_sha": "f2640b814b653ed90a084f4fae0b527f7267e8e7",
     "standalone_dev_port": 8878
   },
   "contracts": {

@@ -16,7 +16,7 @@ export function renderRecentJobsInto(
   items,
   historyById,
   translationHistoryById,
-  { onOpenInterpretation, onOpenTranslation, onDelete } = {},
+  { onOpenInterpretation, onOpenTranslation, onSendToHonorarios, onDelete } = {},
 ) {
   if (!container) {
     return;
@@ -65,6 +65,15 @@ export function renderRecentJobsInto(
     deleteButton.textContent = presentation.recentDeleteLabel;
     deleteButton.addEventListener("click", () => onDelete?.(item));
     actions.appendChild(loadButton);
+    if (typeof onSendToHonorarios === "function" && (interpretationItem || translationItem)) {
+      const sendHonorariosButton = document.createElement("button");
+      sendHonorariosButton.type = "button";
+      sendHonorariosButton.textContent = presentation.recentSendToHonorariosLabel;
+      sendHonorariosButton.addEventListener("click", () => {
+        onSendToHonorarios({ item, interpretationItem, translationItem });
+      });
+      actions.appendChild(sendHonorariosButton);
+    }
     actions.appendChild(deleteButton);
     card.appendChild(actions);
     container.appendChild(card);

@@ -42,8 +42,9 @@ Ask before executing any of the following:
 - Use `.\.venv311\Scripts\python.exe` for pytest. Do not use bare/global Python for project tests.
 - Standard docs/product validation:
   - `.\.venv311\Scripts\python.exe -m pytest -q <targeted tests>`
-  - `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1`
-  - `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full` before merge or when code/test/workflow files changed.
+  - `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Changed` (change-aware suite + `tooling/privacy_gate.py --outgoing`)
+  - `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full` before core shared changes/release.
+- Encrypted backups (`C:\Users\FA507\LegalPDF-Backups\`): see `docs/assistant/BACKUP_AND_RECOVERY.md` (`tooling/legalpdf_backup.py backup` / `restore-test`, scheduled daily via `LegalPDFDailyEncryptedBackup`).
 - If `dart run ...` fails with `Unable to find AOT snapshot for dartdev`, record it and rely on the direct-Dart fallback when the wrapper reports fallback success.
 
 ## ExecPlans

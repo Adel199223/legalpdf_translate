@@ -86,6 +86,7 @@ export function deriveRecentWorkPresentation(options = {}) {
     recentCasesEmpty: "No saved cases yet.",
     recentWorkCount: `${recentItemCount} recent item(s) ready.`,
     recentOpenLabel: recordAvailable ? "Open" : "Open unavailable",
+    recentSendToHonorariosLabel: "Send Case to Honorários",
     recentDeleteLabel: "Delete record",
     interpretationHistoryEmpty: "No saved interpretation requests yet.",
     interpretationHistoryOpenLabel: "Open",

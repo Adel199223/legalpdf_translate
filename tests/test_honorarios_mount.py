@@ -422,3 +422,61 @@ def test_honorarios_mount_never_spawns_subprocess(tmp_path: Path, monkeypatch) -
     assert status["honorarios_branch"]
     assert status["honorarios_short_sha"]
     assert status["honorarios_short_sha"] != "unknown"
+
+
+def test_translate_recent_work_prefill_preserves_date_role_separation() -> None:
+    root = Path(__file__).resolve().parents[1]
+    presentation_js = (root / "src" / "legalpdf_translate" / "shadow_web" / "static" / "recent_work_presentation.js").read_text(encoding="utf-8")
+    recent_ui_js = (root / "src" / "legalpdf_translate" / "shadow_web" / "static" / "recent_work_ui.js").read_text(encoding="utf-8")
+    app_js = (root / "src" / "legalpdf_translate" / "shadow_web" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "Send Case to Honorários" in presentation_js
+    assert "onSendToHonorarios" in recent_ui_js
+    assert "buildHonorariosPrefillDetailFromHistoryItem" in app_js
+    assert 'date_role: "translation_reference_only"' in app_js
+    assert "document_language" in app_js
+
+    from tests.test_shadow_web_api import run_browser_esm_json_probe
+
+    probe_script = r"""
+const mod = await import(__RECENT_WORK_UI_URL__);
+function mk(tag = "div") {
+  const listeners = {};
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    className: "",
+    children: [],
+    type: "",
+    disabled: false,
+    _text: "",
+    appendChild(c) { if (c) this.children.push(c); return c; },
+    replaceChildren(...n) { this.children = [...n]; },
+    addEventListener(t, fn) { (listeners[t] ||= []).push(fn); },
+    click() { (listeners.click || []).forEach((fn) => fn({ target: this, preventDefault() {} })); },
+  };
+  Object.defineProperty(el, "textContent", {
+    get() { return this.children.length ? this.children.map((c) => c.textContent || "").join("") : this._text; },
+    set(v) { this._text = String(v ?? ""); this.children = []; },
+  });
+  return el;
+}
+globalThis.document = {
+  createElement: mk,
+  createTextNode: (v) => ({ textContent: String(v ?? ""), children: [] }),
+};
+const container = mk("div");
+let clickedPayload = null;
+const items = [{ id: 7, job_type: "Translation", case_number: "99/26.0TSTXX", case_entity: "Tribunal", case_city: "Beja", target_lang: "AR", completed_at: "2026-12-01" }];
+const transById = new Map([[7, { row: { id: 7, job_type: "Translation", case_number: "99/26.0TSTXX", case_entity: "Tribunal", case_city: "Beja", target_lang: "AR", completed_at: "2026-12-01" }, seed: { source_filename: "sample.pdf" } }]]);
+mod.renderRecentJobsInto(container, items, new Map(), transById, {
+  onSendToHonorarios(payload) { clickedPayload = payload; },
+});
+const buttons = [];
+function collect(n) { if (n.tagName === "BUTTON") buttons.push(n); for (const c of n.children || []) collect(c); }
+collect(container);
+const sendBtn = buttons.find((b) => b.textContent === "Send Case to Honorários");
+if (sendBtn) sendBtn.click();
+console.log(JSON.stringify({ buttonTexts: buttons.map((b) => b.textContent), clickedId: clickedPayload?.item?.id ?? null }));
+"""
+    probe = run_browser_esm_json_probe(probe_script, {"__RECENT_WORK_UI_URL__": "recent_work_ui.js"}, timeout_seconds=30)
+    assert probe["buttonTexts"] == ["Open", "Send Case to Honorários", "Delete record"]
+    assert probe["clickedId"] == 7

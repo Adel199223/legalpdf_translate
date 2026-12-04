@@ -80,9 +80,14 @@ powershell -ExecutionPolicy Bypass -File scripts/setup_python311_env.ps1 -Recrea
 `setup_python311_env.ps1` validates `xml/dom/minidom.py` completeness, falls back automatically to the signed PSF CPython 3.11.9 installation if `uv python find` returns the incomplete host Python, installs `--locked --extra dev --extra honorarios`, and verifies all required imports.
 
 ### Validation Commands
+- **Change-aware Translate validation (recommended for routine/isolated edits)**:
+  `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Changed` (routes via `tooling/select_validation.py`, runs targeted pytest + `compileall` + `tooling/privacy_gate.py --outgoing` + relevant direct-Dart docs/hygiene checks; escalates to full extra groups on core shared changes).
 - **Translate targeted**: `.\.venv311\Scripts\python.exe -m pytest -q tests/test_honorarios_mount.py tests/test_honorarios_docx.py tests/test_shadow_web_api.py`
 - **Translate full wrapper**: `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full -Workers 4`
 - **Translate complete suite**: `.\.venv311\Scripts\python.exe tooling/test_shards.py run --workers 4 --timings tooling/test_timings.json --output tmp/validation/<run-id> -- tests`
+- **Translate privacy & encrypted backup**:
+  - `.\.venv311\Scripts\python.exe tooling/privacy_gate.py --outgoing`
+  - `.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py backup` & `restore-test` (see `docs/assistant/BACKUP_AND_RECOVERY.md`)
 - **Translate docs & hygiene (direct Dart fallback)**:
   - `& 'C:\dev\tools\flutter\bin\cache\dart-sdk\bin\dart.exe' tooling/validate_agent_docs.dart`
   - `& 'C:\dev\tools\flutter\bin\cache\dart-sdk\bin\dart.exe' tooling/validate_workspace_hygiene.dart`
@@ -90,6 +95,11 @@ powershell -ExecutionPolicy Bypass -File scripts/setup_python311_env.ps1 -Recrea
   - `cd C:\Users\FA507\Documents\Codex\2026-05-02\gmail-plugin-gmail-openai-curated-do`
   - `powershell -ExecutionPolicy Bypass -File scripts/validate_dev.ps1 -Full`
   - `.\.venv311\Scripts\python.exe scripts/public_repo_gate.py --tracked --json`
+  - `.\.venv311\Scripts\python.exe scripts/public_repo_gate.py --outgoing --json`
+
+### Safe Cross-App Prefill & Non-Merged Reuse
+- Recent Work / current case handoffs from Translate post `legalpdf:prefill-honorarios` with explicit `date_role` (`"translation_reference_only"` for translations -> Honorários keeps `service_date` strictly empty; `"service_date"` for interpretation cases).
+- Honorários inspects only its own local ledgers (`related_case_records_for_intake`) rather than querying Translate's `job_log.sqlite3`.
 
 ### Coordinated Rollback
 1. **Instant sub-app disable (zero code revert)**: Set `$env:LEGALPDF_HONORARIOS_DISABLED = "1"` and restart LegalPDF Translate on `8877`, and launch standalone Honorários via `scripts\start_dev.ps1 -Port 8878`.

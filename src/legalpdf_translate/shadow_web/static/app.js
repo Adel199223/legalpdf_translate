@@ -2096,26 +2096,91 @@ function syncHonorariosModuleFrame({ forceReload = false } = {}) {
   }
 }
 
-function buildHonorariosPrefillDetailFromCurrentCase() {
+export function buildHonorariosPrefillDetailFromCurrentCase() {
   const values = collectInterpretationFormValues();
   const rawPlace = values.use_service_location_in_honorarios
     ? (values.service_entity || values.service_city)
     : (values.case_city || values.service_entity);
+  const caseEntity = String(values.case_entity || "").trim();
+  const city = String(values.case_city || values.service_city || "").trim();
   return {
+    source_module: "translate",
+    record_id: Number(appState.currentSeed?.row_id || 0) || null,
     case_number: String(values.case_number || "").trim(),
-    payment_entity: String(values.case_entity || "").trim(),
+    court_name: caseEntity,
+    payment_entity: caseEntity,
     service_place: String(rawPlace || "").trim(),
-    closing_city: String(values.case_city || values.service_city || "").trim(),
+    city,
+    closing_city: city,
+    document_language: "PT",
     date_role: values.service_date ? "service_date" : "",
     service_date: String(values.service_date || "").trim(),
+    translation_date: "",
     source_filename: String(appState.currentSeed?.source_filename || "").trim(),
   };
 }
 
-function sendCurrentCaseDetailsToHonorarios() {
-  honorariosUiState.pendingPrefill = buildHonorariosPrefillDetailFromCurrentCase();
+export function buildHonorariosPrefillDetailFromHistoryItem({ item = null, interpretationItem = null, translationItem = null } = {}) {
+  if (interpretationItem && typeof interpretationItem === "object") {
+    const row = interpretationItem.row || {};
+    const seed = interpretationItem.seed || {};
+    const courtName = String(row.case_entity || item?.case_entity || "").trim();
+    const city = String(row.case_city || item?.case_city || "").trim();
+    const servicePlace = String(row.service_entity || row.service_city || city || "").trim();
+    const serviceDate = String(row.service_date || item?.service_date || "").trim();
+    return {
+      source_module: "translate",
+      record_id: Number(row.id || item?.id || 0) || null,
+      job_type: "Interpretation",
+      case_number: String(row.case_number || item?.case_number || "").trim(),
+      court_name: courtName,
+      payment_entity: courtName,
+      service_place: servicePlace,
+      city,
+      closing_city: city,
+      document_language: "PT",
+      date_role: serviceDate ? "service_date" : "",
+      service_date: serviceDate,
+      translation_date: "",
+      source_filename: String(seed.source_filename || "").trim(),
+    };
+  }
+  const row = (translationItem && translationItem.row) || item || {};
+  const seed = (translationItem && translationItem.seed) || {};
+  const courtName = String(row.case_entity || item?.case_entity || "").trim();
+  const city = String(row.case_city || item?.case_city || "").trim();
+  const targetLang = String(row.target_lang || item?.target_lang || "").trim();
+  const translationDate = String(row.completed_at || item?.completed_at || row.created_at || "").trim();
+  return {
+    source_module: "translate",
+    record_id: Number(row.id || item?.id || 0) || null,
+    job_type: String(row.job_type || item?.job_type || "Translation"),
+    case_number: String(row.case_number || item?.case_number || "").trim(),
+    court_name: courtName,
+    payment_entity: courtName,
+    service_place: "",
+    city,
+    closing_city: city,
+    document_language: targetLang,
+    target_lang: targetLang,
+    date_role: "translation_reference_only",
+    service_date: "",
+    translation_date: translationDate,
+    source_filename: String(seed.source_filename || "").trim(),
+  };
+}
+
+function sendCaseDetailToHonorarios(detail) {
+  if (!detail || typeof detail !== "object") {
+    return;
+  }
+  honorariosUiState.pendingPrefill = detail;
   setActiveView("honorarios");
   renderShellVisibility();
+}
+
+function sendCurrentCaseDetailsToHonorarios() {
+  sendCaseDetailToHonorarios(buildHonorariosPrefillDetailFromCurrentCase());
 }
 
 function renderDashboardCards(cards) {
@@ -2165,6 +2230,7 @@ function renderRecentJobs(items, history, translationHistory = []) {
   renderRecentJobsInto(container, items, historyById, translationHistoryById, {
     onOpenInterpretation: (item) => applyHistoryItem(item),
     onOpenTranslation: (item) => loadTranslationHistoryItem(item),
+    onSendToHonorarios: (payload) => sendCaseDetailToHonorarios(buildHonorariosPrefillDetailFromHistoryItem(payload)),
     onDelete: async (item) => {
       try {
         await handleDeleteJobLogRow(item.id, { jobType: item.job_type, source: "recent jobs" });
