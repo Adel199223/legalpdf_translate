@@ -1483,6 +1483,22 @@ def _run_gdrive(
     return last_proc
 
 
+def _extract_gdrive_created_id(stdout: str) -> str:
+    """Parse Drive object ID from either `--json` dict output or `gdrive` plain-text lines."""
+    raw = str(stdout or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict) and obj.get("id"):
+                return str(obj["id"]).strip()
+        except json.JSONDecodeError:
+            pass
+    match = re.search(r"\(ID:\s*([A-Za-z0-9_-]+)\)", raw)
+    return match.group(1).strip() if match else ""
+
+
 def _find_or_create_drive_folder(
     name: str,
     *,
@@ -1512,8 +1528,16 @@ def _find_or_create_drive_folder(
     created = _run_gdrive(mkdir_args, runner=runner, sleep_fn=sleep_fn)
     if created.returncode != 0:
         raise CloudOpsError(f"`gdrive` folder creation failed: {created.stderr or created.stdout}")
-    obj = json.loads(created.stdout or "{}")
-    return str(obj.get("id") or "")
+    folder_id = _extract_gdrive_created_id(created.stdout)
+    if not folder_id:
+        retry_search = _run_gdrive(query_args, runner=runner, sleep_fn=sleep_fn)
+        if retry_search.returncode == 0:
+            retry_items = json.loads(retry_search.stdout or "[]")
+            if isinstance(retry_items, list) and retry_items:
+                folder_id = str(retry_items[0].get("id") or "")
+    if not folder_id:
+        raise CloudOpsError(f"`gdrive` folder creation succeeded without returning an ID for '{name}'.")
+    return folder_id
 
 
 def drive_sync(
@@ -1585,33 +1609,44 @@ def drive_sync(
                 if not file_path.is_file():
                     continue
                 rel_name = file_path.name
-                if rel_name in remote_by_name:
+                existing_id = remote_by_name.get(rel_name, "")
+                if existing_id and sub != "snapshot":
                     continue
                 transferred.append(f"{sub}/{rel_name}")
                 if not dry_run:
-                    up = _run_gdrive(["mutate", "upload", str(file_path), "--parent", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
-                    if up.returncode != 0:
-                        raise CloudOpsError(f"`gdrive mutate upload` failed for {rel_name}: {up.stderr or up.stdout}")
-                    uploaded_id = ""
-                    try:
-                        up_obj = json.loads(up.stdout or "{}")
-                        if isinstance(up_obj, dict):
-                            uploaded_id = str(up_obj.get("id") or "")
-                    except json.JSONDecodeError:
-                        uploaded_id = ""
-                    if not uploaded_id:
-                        verify_ls = _run_gdrive(["readonly", "ls", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
-                        if verify_ls.returncode == 0:
-                            for vitem in json.loads(verify_ls.stdout or "[]"):
-                                if isinstance(vitem, dict) and vitem.get("name") == rel_name:
-                                    uploaded_id = str(vitem.get("id") or "")
-                                    break
-                    if not uploaded_id:
-                        raise CloudOpsError(f"`gdrive mutate upload` completed without verifying remote file ID for {sub}/{rel_name}.")
+                    if existing_id and sub == "snapshot":
+                        up = _run_gdrive(["mutate", "update", existing_id, str(file_path)], runner=runner, sleep_fn=sleep_fn)
+                        if up.returncode != 0:
+                            raise CloudOpsError(f"`gdrive mutate update` failed for {rel_name}: {up.stderr or up.stdout}")
+                        uploaded_id = _extract_gdrive_created_id(up.stdout) or existing_id
+                    else:
+                        up = _run_gdrive(["mutate", "upload", str(file_path), "--parent", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+                        if up.returncode != 0:
+                            raise CloudOpsError(f"`gdrive mutate upload` failed for {rel_name}: {up.stderr or up.stdout}")
+                        uploaded_id = _extract_gdrive_created_id(up.stdout)
+                        if not uploaded_id:
+                            verify_ls = _run_gdrive(["readonly", "ls", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+                            if verify_ls.returncode == 0:
+                                for vitem in json.loads(verify_ls.stdout or "[]"):
+                                    if isinstance(vitem, dict) and vitem.get("name") == rel_name:
+                                        uploaded_id = str(vitem.get("id") or "")
+                                        break
+                        if not uploaded_id:
+                            raise CloudOpsError(f"`gdrive mutate upload` completed without verifying remote file ID for {sub}/{rel_name}.")
                     remote_by_name[rel_name] = uploaded_id
                     verified_uploads.append({"path": f"{sub}/{rel_name}", "file_id": uploaded_id})
         else:
             raise CloudOpsError(f"Unsupported drive sync direction: {direction}")
+
+    if direction == "push":
+        _find_or_create_drive_folder(
+            "inbox",
+            parent_id=root_id,
+            create_if_missing=True,
+            dry_run=dry_run,
+            runner=runner,
+            sleep_fn=sleep_fn,
+        )
 
     return {
         "status": "ok",

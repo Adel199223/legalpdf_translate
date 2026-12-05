@@ -939,3 +939,48 @@ def test_session_locks_pending_reservations_stale_snapshot_corrupt_ops_and_clean
     assert not (rt_b / "appdata").exists()
     assert not (rt_b / "honorarios").exists()
     assert not (rt_b / "hydration_state.json").exists()
+
+
+def test_gdrive_plain_text_output_and_snapshot_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cloud_ops.shutil, "which", lambda name: "/usr/bin/gdrive" if name == "gdrive" else None)
+    folders_created: list[str] = []
+    cmds: list[list[str]] = []
+
+    def _text_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmds.append(cmd)
+        if cmd[1:3] == ["readonly", "search"]:
+            name = cmd[4]
+            if name == "LegalPDF-Cloud-Ops":
+                return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+            if name == "snapshot":
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "snap-dir-id", "name": "snapshot"}]), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        if cmd[1:3] == ["mutate", "mkdir"]:
+            name = cmd[3]
+            folders_created.append(name)
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"Created folder: {name} (ID: dir_{name})\n", stderr="")
+        if cmd[1:3] == ["readonly", "ls"]:
+            folder_id = cmd[3]
+            if folder_id == "snap-dir-id":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps([{"id": "existing-snap-file-id", "name": "cloud_ops_snapshot.lpdfcloud"}]),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        if cmd[1:3] == ["mutate", "update"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Updated file\n", stderr="")
+        if cmd[1:3] == ["mutate", "upload"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"Uploaded: {Path(cmd[3]).name} (ID: file_new_123)\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    stage = tmp_path / "stage_text"
+    (stage / "snapshot").mkdir(parents=True)
+    (stage / "snapshot" / "cloud_ops_snapshot.lpdfcloud").write_bytes(b"new-snap")
+    res = drive_sync(direction="push", local_root=stage, runner=_text_runner, sleep_fn=lambda _s: None)
+    assert res["persisted"] is True
+    assert "LegalPDF-Cloud-Ops" in folders_created
+    assert "inbox" in folders_created
+    assert any(c[1:3] == ["mutate", "update"] and c[3] == "existing-snap-file-id" for c in cmds)
+    assert res["verified_uploads"] == [{"path": "snapshot/cloud_ops_snapshot.lpdfcloud", "file_id": "existing-snap-file-id"}]
