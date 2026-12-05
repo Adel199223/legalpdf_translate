@@ -17,6 +17,11 @@ Quick guardrails for coding agents (Antigravity and other coding agents) working
 - Primary UI: local browser app; live/Gmail port `8877` (mounted Honorários at `/honorarios` live and `/honorarios-shadow` isolated synthetic); Gmail bridge port `8765`
 - Development UI review mode: browser `mode=shadow` with isolated app data
 
+## Remote Agents / Cloud Operational Auto-Routing
+- When running inside Antigravity Remote Agents / Linux cloud (`/home/antigravity` or `.venv-cloud`), automatically treat natural-language translation, OCR, Honorários fee-request, shared-transport, history/duplicate lookup, and deliverable-retrieval requests as **Operational Mode** via `.agents/skills/legalpdf-cloud-operations/SKILL.md` (`tooling/legalpdf_cloud_ops.py`) — even when the user does not mention a skill name, slash command, or CLI flags.
+- Never modify source code, run software test suites, or create Git commits for routine professional requests unless the user explicitly asks for development/fixes.
+- Ask questions ONLY when genuinely required by Honorários clarification gates or safety blockers.
+
 ## Translation quality work
 - Success means an ordinary Start produces editable Word output with accurate legal meaning, intact literals and the original relationships among headings, fields, rows, paragraphs, signatures and footers. Review the actual Word pages. Record appearance differences separately.
 - For a defect, use the smallest ordinary-path replay that can distinguish source extraction, translation and rendering. Check an unaffected control. Keep fresh-run acceptance and installed status separate. See `agent.md` under “Translation quality decisions”.

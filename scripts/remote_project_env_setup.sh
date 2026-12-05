@@ -61,12 +61,16 @@ fi
 
 checkout_cloud_branch() {
   local repo_dir="$1"
-  git -C "${repo_dir}" fetch origin "${TARGET_BRANCH}" --quiet
-  git -C "${repo_dir}" checkout -B "${TARGET_BRANCH}" "origin/${TARGET_BRANCH}" --quiet
+  local current_branch
+  current_branch="$(git -C "${repo_dir}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  if [[ "${current_branch}" != "${TARGET_BRANCH}" || "${LEGALPDF_CLOUD_FORCE_FETCH:-0}" == "1" ]]; then
+    git -C "${repo_dir}" fetch origin "${TARGET_BRANCH}" --quiet
+    git -C "${repo_dir}" checkout -B "${TARGET_BRANCH}" "origin/${TARGET_BRANCH}" --quiet
+  fi
   local branch sha
   branch="$(git -C "${repo_dir}" rev-parse --abbrev-ref HEAD)"
   sha="$(git -C "${repo_dir}" rev-parse --short HEAD)"
-  echo "Checked out ${repo_dir}: ${branch} @ ${sha}"
+  echo "Using ${repo_dir}: ${branch} @ ${sha}"
 }
 
 checkout_cloud_branch "${HONORARIOS_DIR}"

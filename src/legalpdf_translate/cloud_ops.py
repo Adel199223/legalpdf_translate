@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import concurrent.futures
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 import hashlib
@@ -54,6 +55,9 @@ DEFAULT_MAX_SNAPSHOT_AGE_DAYS = 14
 CLOUD_DRIVE_ROOT_FOLDER = "LegalPDF-Cloud-Ops"
 CLOUD_DRIVE_SUBFOLDERS = ("snapshot", "ops", "pending", "locks", "deliverables", "inbox")
 _DOCX_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_SYNTHETIC_CASE_RE = re.compile(r"(?:SYNTH|TSTXX|SMOKE)\b", re.IGNORECASE)
+_DRIVE_FOLDER_CACHE_FILENAME = ".drive_folder_cache.json"
+_DRIVE_SYNC_STATE_FILENAME = ".drive_sync_state.json"
 
 _FORBIDDEN_KEY_PATH_TOKENS = (
     "legalpdf-recovery-key",
@@ -526,6 +530,40 @@ def _safe_extract_tar(tar_bytes: bytes, dest_map: Mapping[str, Path]) -> int:
     return count
 
 
+def _is_synthetic_case_number(value: str) -> bool:
+    return bool(_SYNTHETIC_CASE_RE.search(str(value or "").strip()))
+
+
+def _op_is_synthetic(payload: Mapping[str, Any]) -> bool:
+    if payload.get("synthetic_test") is True:
+        return True
+    module = str(payload.get("module") or "").strip().lower()
+    if module == "translate":
+        for key in ("source_filename", "output_docx_filename"):
+            if str(payload.get(key) or "").strip().lower().startswith("synthetic_"):
+                return True
+        row = payload.get("reconciled_job_row")
+        if isinstance(row, Mapping) and _is_synthetic_case_number(str(row.get("case_number") or "")):
+            return True
+    elif module == "honorarios":
+        for collection_key in ("duplicate_index_entries", "draft_log_entries"):
+            for entry in payload.get(collection_key) or []:
+                if isinstance(entry, Mapping) and _is_synthetic_case_number(str(entry.get("case_number") or "")):
+                    return True
+    return False
+
+
+def _runtime_is_synthetic(runtime_dir: Path) -> bool:
+    state_file = runtime_dir.expanduser().resolve() / "hydration_state.json"
+    if not state_file.is_file():
+        return False
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        return bool(isinstance(state, dict) and state.get("synthetic_test") is True)
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
 def _canonical_op_digest(payload: Mapping[str, Any]) -> str:
     return _sha256_bytes(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
@@ -886,11 +924,13 @@ def hydrate_session(
     snapshot_created_at = ""
     snapshot_age_days: float | None = None
     snapshot_stale_warning = False
+    snapshot_synthetic = False
     meta_file = meta_dir / "snapshot_meta.json"
     if meta_file.is_file():
         try:
             meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
             snapshot_created_at = str(meta_obj.get("created_at") or "").strip()
+            snapshot_synthetic = bool(meta_obj.get("synthetic_test", False))
             if snapshot_created_at:
                 created_dt = datetime.fromisoformat(snapshot_created_at.replace("Z", "+00:00"))
                 age_days = max(0.0, (datetime.now(UTC) - created_dt).total_seconds() / 86400.0)
@@ -913,7 +953,15 @@ def hydrate_session(
     incoming_dup: list[dict[str, Any]] = []
     incoming_log: list[dict[str, Any]] = []
     if ops_dir is not None:
-        for _, payload in _load_op_records(ops_dir.expanduser().resolve(), key_material=key_material):
+        loaded_ops = _load_op_records(ops_dir.expanduser().resolve(), key_material=key_material)
+        if snapshot_loaded and not snapshot_synthetic:
+            for _, payload in loaded_ops:
+                if _op_is_synthetic(payload):
+                    raise CloudOpsError(
+                        f"Refusing to replay synthetic test operation '{payload.get('operation_id')}' "
+                        "onto a production snapshot. Separate or archive synthetic test ops first."
+                    )
+        for _, payload in loaded_ops:
             replayed_ops.append(str(payload["operation_id"]))
             if payload["module"] == "translate":
                 row = payload.get("reconciled_job_row")
@@ -958,6 +1006,7 @@ def hydrate_session(
         "translate_appdata_dir": str(translate_appdata),
         "honorarios_runtime_dir": str(honorarios_dir),
         "snapshot_loaded": snapshot_loaded,
+        "synthetic_test": snapshot_synthetic,
         "snapshot_sha256": snapshot_sha,
         "snapshot_created_at": snapshot_created_at,
         "snapshot_age_days": snapshot_age_days,
@@ -1209,11 +1258,13 @@ def run_cloud_translate(
             "operation_id": op_id,
             "created_at": now_iso,
             "module": "translate",
+            "synthetic_test": _runtime_is_synthetic(root),
             "run_id": run_id,
             "target_lang": target_lang.value,
             "pages": job_row["pages"],
             "word_count": job_row["word_count"],
             "quality_risk_score": job_row["quality_risk_score"],
+            "source_filename": input_path.name,
             "source_sha256": _sha256_file(input_path.expanduser().resolve()),
             "output_docx_filename": docx_path.name,
             "output_docx_sha256": docx_sha,
@@ -1423,6 +1474,7 @@ def run_cloud_honorarios(
             "operation_id": op_id,
             "created_at": _utc_now_iso(),
             "module": "honorarios",
+            "synthetic_test": _runtime_is_synthetic(root),
             "cloud_delivery_stage": stage,
             "draft_id": result["draft_id"],
             "message_id": result["message_id"],
@@ -1542,6 +1594,71 @@ def _find_or_create_drive_folder(
     return folder_id
 
 
+def _load_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _looks_like_not_found(text: str) -> bool:
+    lower = str(text or "").lower()
+    return any(tok in lower for tok in (" 404", "not found", "notfound", "does not exist"))
+
+
+def _normalize_drive_subfolders(subfolders: list[str] | tuple[str, ...] | None) -> list[str] | None:
+    if subfolders is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in subfolders:
+        for part in str(raw or "").split(","):
+            item = part.strip().lower()
+            if not item:
+                continue
+            if item not in CLOUD_DRIVE_SUBFOLDERS:
+                raise CloudOpsError(
+                    f"Unsupported LegalPDF-Cloud-Ops subfolder '{item}'. "
+                    f"Allowed: {', '.join(CLOUD_DRIVE_SUBFOLDERS)}."
+                )
+            if item not in seen:
+                seen.add(item)
+                cleaned.append(item)
+    return cleaned or None
+
+
+def _can_skip_cached_pull(
+    *,
+    sub: str,
+    name: str,
+    file_id: str,
+    target: Path,
+    item_meta: Mapping[str, Any],
+    cached_files: Mapping[str, Any],
+) -> bool:
+    if not target.is_file():
+        return False
+    if sub in {"ops", "pending", "locks"}:
+        return True
+    prev = cached_files.get(f"{sub}/{name}")
+    if not isinstance(prev, Mapping) or str(prev.get("id") or "") != file_id:
+        return False
+    md5_now = str(item_meta.get("md5Checksum") or "").strip()
+    md5_prev = str(prev.get("md5Checksum") or "").strip()
+    if md5_now and md5_prev and md5_now == md5_prev:
+        return True
+    mod_now = str(item_meta.get("modifiedTime") or "").strip()
+    mod_prev = str(prev.get("modifiedTime") or "").strip()
+    size_now = str(item_meta.get("size") or "").strip()
+    size_prev = str(prev.get("size") or "").strip()
+    if mod_now and mod_prev and mod_now == mod_prev and size_now and size_now == size_prev:
+        return True
+    return False
+
+
 def drive_sync(
     *,
     direction: str,
@@ -1549,70 +1666,227 @@ def drive_sync(
     drive_folder: str = CLOUD_DRIVE_ROOT_FOLDER,
     dry_run: bool = False,
     include_inbox: bool = False,
+    state_only: bool = False,
+    include_deliverables: bool = False,
+    subfolders: list[str] | tuple[str, ...] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Pull or push ONLY encrypted snapshot/ops/pending/locks and deliverables under private `LegalPDF-Cloud-Ops`."""
+    started = time.monotonic()
     folder = _validate_drive_folder_name(drive_folder)
     local = local_root.expanduser().resolve()
     local.mkdir(parents=True, exist_ok=True)
-    root_id = _find_or_create_drive_folder(
-        folder,
-        create_if_missing=(direction == "push"),
-        dry_run=dry_run,
-        runner=runner,
-        sleep_fn=sleep_fn,
+    if direction not in {"pull", "push"}:
+        raise CloudOpsError(f"Unsupported drive sync direction: {direction}")
+
+    explicit_subfolders = _normalize_drive_subfolders(subfolders)
+    if explicit_subfolders is not None:
+        target_subfolders = explicit_subfolders
+    elif direction == "pull" and state_only:
+        target_subfolders = ["snapshot", "ops", "pending", "locks"]
+        if include_deliverables:
+            target_subfolders.append("deliverables")
+        if include_inbox:
+            target_subfolders.append("inbox")
+    else:
+        target_subfolders = ["snapshot", "ops", "pending", "locks", "deliverables"]
+        if direction == "pull" and include_inbox:
+            target_subfolders.append("inbox")
+
+    folder_cache_path = local / _DRIVE_FOLDER_CACHE_FILENAME
+    sync_state_path = local / _DRIVE_SYNC_STATE_FILENAME
+    folder_cache = _load_json_dict(folder_cache_path)
+    if folder_cache.get("drive_folder") != folder:
+        folder_cache = {}
+    cached_sub_map: dict[str, str] = (
+        {str(k): str(v) for k, v in (folder_cache.get("subfolders") or {}).items() if str(k) and str(v)}
+        if isinstance(folder_cache.get("subfolders"), dict)
+        else {}
     )
-    if not root_id:
-        return {"status": "empty", "direction": direction, "drive_folder": folder, "persisted": False, "transferred_count": 0, "transferred_files": []}
-
-    subfolders = ["snapshot", "ops", "pending", "locks", "deliverables"]
-    if direction == "pull" and include_inbox:
-        subfolders.append("inbox")
-
-    transferred: list[str] = []
-    verified_uploads: list[dict[str, str]] = []
-    for sub in subfolders:
-        sub_local = local / sub
-        sub_local.mkdir(parents=True, exist_ok=True)
-        sub_id = _find_or_create_drive_folder(
-            sub,
-            parent_id=root_id,
+    used_folder_cache = False
+    root_id = str(folder_cache.get("root_id") or "").strip() if folder_cache else ""
+    if root_id:
+        used_folder_cache = True
+    else:
+        root_id = _find_or_create_drive_folder(
+            folder,
             create_if_missing=(direction == "push"),
             dry_run=dry_run,
             runner=runner,
             sleep_fn=sleep_fn,
-        )
-        if not sub_id:
-            continue
-        if dry_run and sub_id.startswith("dry-run-folder-"):
-            remote_by_name: dict[str, str] = {}
-        else:
-            ls_proc = _run_gdrive(["readonly", "ls", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
-            if ls_proc.returncode != 0:
-                raise CloudOpsError(f"`gdrive readonly ls` failed for {sub}: {ls_proc.stderr or ls_proc.stdout}")
-            remote_items = json.loads(ls_proc.stdout or "[]")
-            remote_by_name = {str(item.get("name") or ""): str(item.get("id") or "") for item in remote_items if isinstance(item, dict)}
+        ) or ""
+    if not root_id:
+        return {
+            "status": "empty",
+            "direction": direction,
+            "drive_folder": folder,
+            "persisted": False,
+            "transferred_count": 0,
+            "skipped_cached_count": 0,
+            "transferred_files": [],
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+        }
 
-        if direction == "pull":
-            for name, file_id in sorted(remote_by_name.items()):
-                if not file_id or not name:
-                    continue
+    def _resolve_sub_ids(allow_cache: bool) -> dict[str, str]:
+        nonlocal root_id, used_folder_cache
+        resolved_ids: dict[str, str] = {}
+        missing_subs: list[str] = []
+        for sub in target_subfolders:
+            (local / sub).mkdir(parents=True, exist_ok=True)
+            cached_id = cached_sub_map.get(sub, "") if allow_cache else ""
+            if cached_id:
+                resolved_ids[sub] = cached_id
+                used_folder_cache = True
+            else:
+                missing_subs.append(sub)
+        if missing_subs:
+            def _fetch(sub_name: str) -> tuple[str, str]:
+                sid = _find_or_create_drive_folder(
+                    sub_name,
+                    parent_id=root_id,
+                    create_if_missing=(direction == "push"),
+                    dry_run=dry_run,
+                    runner=runner,
+                    sleep_fn=sleep_fn,
+                )
+                return sub_name, (sid or "")
+
+            if len(missing_subs) == 1:
+                sname, sid = _fetch(missing_subs[0])
+                if sid:
+                    resolved_ids[sname] = sid
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    for sname, sid in pool.map(_fetch, missing_subs):
+                        if sid:
+                            resolved_ids[sname] = sid
+        return resolved_ids
+
+    sub_ids = _resolve_sub_ids(allow_cache=True)
+
+    def _list_remote_items(sub_map: Mapping[str, str]) -> dict[str, list[dict[str, Any]]]:
+        live_subs = [
+            sub
+            for sub in target_subfolders
+            if sub in sub_map and not (dry_run and sub_map[sub].startswith("dry-run-folder-"))
+        ]
+        listed: dict[str, list[dict[str, Any]]] = {sub: [] for sub in target_subfolders}
+
+        def _ls_one(sub_name: str) -> tuple[str, list[dict[str, Any]]]:
+            ls_proc = _run_gdrive(["readonly", "ls", sub_map[sub_name], "--json"], runner=runner, sleep_fn=sleep_fn)
+            if ls_proc.returncode != 0:
+                raise CloudOpsError(f"`gdrive readonly ls` failed for {sub_name}: {ls_proc.stderr or ls_proc.stdout}")
+            raw_items = json.loads(ls_proc.stdout or "[]")
+            items = [item for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
+            return sub_name, items
+
+        if len(live_subs) == 1:
+            sname, items = _ls_one(live_subs[0])
+            listed[sname] = items
+        elif len(live_subs) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                for sname, items in pool.map(_ls_one, live_subs):
+                    listed[sname] = items
+        return listed
+
+    try:
+        listed_by_sub = _list_remote_items(sub_ids)
+    except CloudOpsError as exc:
+        if used_folder_cache and _looks_like_not_found(str(exc)):
+            folder_cache_path.unlink(missing_ok=True)
+            cached_sub_map.clear()
+            used_folder_cache = False
+            root_id = _find_or_create_drive_folder(
+                folder,
+                create_if_missing=(direction == "push"),
+                dry_run=dry_run,
+                runner=runner,
+                sleep_fn=sleep_fn,
+            ) or ""
+            if not root_id:
+                raise
+            sub_ids = _resolve_sub_ids(allow_cache=False)
+            listed_by_sub = _list_remote_items(sub_ids)
+        else:
+            raise
+
+    transferred: list[str] = []
+    verified_uploads: list[dict[str, str]] = []
+    skipped_cached_count = 0
+
+    if direction == "pull":
+        sync_state = _load_json_dict(sync_state_path) if not dry_run else {}
+        cached_files: dict[str, Any] = dict(sync_state.get("files") or {}) if isinstance(sync_state.get("files"), dict) else {}
+        downloads: list[tuple[str, str, str, Path, dict[str, Any]]] = []
+        for sub in target_subfolders:
+            if sub not in sub_ids:
+                continue
+            sub_local = local / sub
+            remote_by_name: dict[str, dict[str, Any]] = {}
+            for item in listed_by_sub.get(sub) or []:
+                name = str(item.get("name") or "")
+                file_id = str(item.get("id") or "")
+                if name and file_id:
+                    remote_by_name[name] = item
+            for name in sorted(remote_by_name):
+                item = remote_by_name[name]
+                file_id = str(item["id"])
                 target = sub_local / name
-                if target.exists() and sub in {"ops", "pending", "locks"}:
+                if _can_skip_cached_pull(
+                    sub=sub,
+                    name=name,
+                    file_id=file_id,
+                    target=target,
+                    item_meta=item,
+                    cached_files=cached_files,
+                ):
+                    skipped_cached_count += 1
                     continue
-                transferred.append(f"{sub}/{name}")
-                if not dry_run:
-                    dl = _run_gdrive(["readonly", "download", file_id, "--out", str(target)], runner=runner, sleep_fn=sleep_fn)
-                    if dl.returncode != 0 or not target.is_file():
-                        raise CloudOpsError(f"`gdrive readonly download` failed for {name}: {dl.stderr or dl.stdout}")
-        elif direction == "push":
+                downloads.append((sub, name, file_id, target, item))
+
+        transferred = [f"{sub}/{name}" for sub, name, _, _, _ in downloads]
+        if downloads and not dry_run:
+            def _dl_one(entry: tuple[str, str, str, Path, dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+                sub_name, fname, fid, tgt, meta = entry
+                dl = _run_gdrive(["readonly", "download", fid, "--out", str(tgt)], runner=runner, sleep_fn=sleep_fn)
+                if dl.returncode != 0 or not tgt.is_file():
+                    raise CloudOpsError(f"`gdrive readonly download` failed for {fname}: {dl.stderr or dl.stdout}")
+                return f"{sub_name}/{fname}", {
+                    "id": fid,
+                    "size": str(meta.get("size") or tgt.stat().st_size),
+                    "modifiedTime": str(meta.get("modifiedTime") or ""),
+                    "md5Checksum": str(meta.get("md5Checksum") or ""),
+                }
+
+            if len(downloads) == 1:
+                rel_key, state_entry = _dl_one(downloads[0])
+                cached_files[rel_key] = state_entry
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    for rel_key, state_entry in pool.map(_dl_one, downloads):
+                        cached_files[rel_key] = state_entry
+
+        if not dry_run:
+            _atomic_write_json(sync_state_path, {"schema_version": 1, "files": cached_files})
+
+    elif direction == "push":
+        for sub in target_subfolders:
+            sub_id = sub_ids.get(sub)
+            if not sub_id:
+                continue
+            sub_local = local / sub
+            remote_by_name = {
+                str(item.get("name") or ""): str(item.get("id") or "")
+                for item in (listed_by_sub.get(sub) or [])
+            }
             for file_path in sorted(sub_local.rglob("*")):
                 if not file_path.is_file():
                     continue
                 rel_name = file_path.name
                 existing_id = remote_by_name.get(rel_name, "")
                 if existing_id and sub != "snapshot":
+                    skipped_cached_count += 1
                     continue
                 transferred.append(f"{sub}/{rel_name}")
                 if not dry_run:
@@ -1637,28 +1911,38 @@ def drive_sync(
                             raise CloudOpsError(f"`gdrive mutate upload` completed without verifying remote file ID for {sub}/{rel_name}.")
                     remote_by_name[rel_name] = uploaded_id
                     verified_uploads.append({"path": f"{sub}/{rel_name}", "file_id": uploaded_id})
-        else:
-            raise CloudOpsError(f"Unsupported drive sync direction: {direction}")
 
-    if direction == "push":
-        _find_or_create_drive_folder(
-            "inbox",
-            parent_id=root_id,
-            create_if_missing=True,
-            dry_run=dry_run,
-            runner=runner,
-            sleep_fn=sleep_fn,
+        if explicit_subfolders is None and "inbox" not in cached_sub_map and "inbox" not in sub_ids:
+            inbox_id = _find_or_create_drive_folder(
+                "inbox",
+                parent_id=root_id,
+                create_if_missing=True,
+                dry_run=dry_run,
+                runner=runner,
+                sleep_fn=sleep_fn,
+            )
+            if inbox_id:
+                sub_ids["inbox"] = inbox_id
+
+    if not dry_run:
+        merged_sub_cache = {**cached_sub_map, **{k: v for k, v in sub_ids.items() if v}}
+        _atomic_write_json(
+            folder_cache_path,
+            {"schema_version": 1, "drive_folder": folder, "root_id": root_id, "subfolders": merged_sub_cache},
         )
 
     return {
         "status": "ok",
         "direction": direction,
         "drive_folder": folder,
+        "subfolders": target_subfolders,
         "dry_run": dry_run,
         "persisted": bool(direction == "push" and not dry_run),
         "transferred_count": len(transferred),
+        "skipped_cached_count": skipped_cached_count,
         "transferred_files": transferred,
         "verified_uploads": verified_uploads,
+        "elapsed_seconds": round(time.monotonic() - started, 3),
     }
 
 
@@ -1681,6 +1965,7 @@ def reconcile_return(
     deliverables_dest: Path | None = None,
     apply: bool = False,
     honorarios_repo: Path | None = None,
+    allow_synthetic: bool = False,
 ) -> dict[str, Any]:
     """Safely and idempotently reconcile cloud operations back into canonical Windows storage."""
     ops = _load_op_records(ops_dir.expanduser().resolve(), key_material=key_material)
@@ -1704,6 +1989,12 @@ def reconcile_return(
         op_id = str(payload["operation_id"])
         if op_id in reconciled_ids:
             already_reconciled.append(op_id)
+            continue
+        if not allow_synthetic and _op_is_synthetic(payload):
+            conflicts.append(
+                f"Refusing to reconcile synthetic test operation '{op_id}' into production ledgers "
+                "(pass --allow-synthetic only in isolated test environments)."
+            )
             continue
         pending_op_ids.append(op_id)
 
@@ -1953,6 +2244,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         p_d.add_argument("--drive-folder", default=CLOUD_DRIVE_ROOT_FOLDER)
         p_d.add_argument("--dry-run", action="store_true")
         p_d.add_argument("--include-inbox", action="store_true")
+        p_d.add_argument("--state-only", action="store_true")
+        p_d.add_argument("--include-deliverables", action="store_true")
+        p_d.add_argument("--subfolders", default="", help="Optional comma-separated Drive subfolders.")
 
     p_rec = sub.add_parser("reconcile-return", help="Reconcile encrypted cloud ops into Windows production.")
     p_rec.add_argument("--ops-dir", type=Path, required=True)
@@ -1964,6 +2258,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--key-file", type=Path, default=None)
     p_rec.add_argument("--honorarios-repo", type=Path, default=None)
     p_rec.add_argument("--apply", action="store_true")
+    p_rec.add_argument("--allow-synthetic", action="store_true")
 
     return parser
 
@@ -2091,6 +2386,9 @@ def main(argv: list[str] | None = None) -> int:
                 drive_folder=args.drive_folder,
                 dry_run=bool(args.dry_run),
                 include_inbox=bool(args.include_inbox),
+                state_only=bool(args.state_only),
+                include_deliverables=bool(args.include_deliverables),
+                subfolders=[args.subfolders] if str(args.subfolders or "").strip() else None,
             )
         elif args.command == "reconcile-return":
             key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
@@ -2103,6 +2401,7 @@ def main(argv: list[str] | None = None) -> int:
                 deliverables_dest=args.deliverables_dest,
                 apply=bool(args.apply),
                 honorarios_repo=args.honorarios_repo,
+                allow_synthetic=bool(args.allow_synthetic),
             )
             if res.get("status") == "conflict":
                 print(json.dumps(res, ensure_ascii=False, indent=2))

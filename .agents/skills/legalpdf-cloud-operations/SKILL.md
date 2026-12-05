@@ -3,13 +3,24 @@ name: legalpdf-cloud-operations
 description: >-
   Run LegalPDF Translate and LegalPDF Honorários operationally inside Antigravity
   Remote Agents (from mobile or web) while the Windows workstation is offline.
-  Strictly separates Operational Mode (default for professional tasks) from
+  Automatically handles natural-language requests (translate documents, exclude
+  pages, prepare single or shared-transport fee requests, list history/yesterday's
+  requests, retrieve earlier DOCX/PDF deliverables) without requiring slash
+  commands or technical syntax. Strictly separates Operational Mode (default) from
   Development Mode (explicit code/fix requests only).
 ---
 
 # LegalPDF Cloud Operations (Operational Skill)
 
-Use this skill whenever the user asks to translate a document, analyze a court/police summons or photograph, or prepare an interpreting `requerimento de honorários` in a Remote Agent / cloud session.
+Use this skill automatically whenever the user asks (in plain natural language or via `/legalpdf-cloud-operations`) to translate a document, analyze/OCR a summons or photo, prepare single or shared-transport interpreting fee requests, check operational history or yesterday's fee requests, or retrieve earlier PDF/DOCX deliverables in a Remote Agent / cloud session.
+
+### Natural-Language Request Routing (No CLI Syntax Required From User)
+- `"Translate this document into Arabic"` → `drive-pull --state-only` (`--include-inbox` if referencing Drive inbox) → lock + `hydrate` → `translate --lang AR` → push `ops,deliverables` → unlock & clean.
+- `"Translate this into French, ignoring the first page"` → same flow with `--lang FR --start-page 2`.
+- `"Prepare the fee request for this document"` → `drive-pull --state-only` → lock + `hydrate` → `honorarios-intake` → Clarification Gate (only ask missing facts) → `honorarios-prepare` (push `pending,deliverables`) → `honorarios-record --delivery-stage generated` (push `ops,pending,deliverables`) → unlock & clean + Gmail draft handoff.
+- `"Prepare both fee requests with shared transport"` → run `honorarios-intake` for both inputs → Clarification Gate → `honorarios-prepare -- --intake <a.json> <b.json> --email-grouping shared_visit` → record ops for all handoffs → push `ops,pending,deliverables` → unlock & clean.
+- `"Show me the fee requests I prepared yesterday"` / history check → **read-only fast path**: `drive-pull --state-only` + `hydrate` (no lock push needed) → inspect hydrated `gmail-draft-log.json` / `duplicate-index.json` / `job_log.sqlite3` filtered cleanly.
+- `"Get / show the PDF/DOCX I generated earlier"` → `drive-pull --subfolders deliverables` (or list Drive `deliverables/`).
 
 ## 1. Mode Separation (CRITICAL)
 
@@ -28,21 +39,34 @@ Enter **Development Mode** ONLY if the user explicitly asks for code changes, bu
 
 1. Verify environment configuration without printing secret values (`LEGALPDF_CLOUD_OPS_KEY`, plus Gemini/OpenAI credentials via Network secrets or restricted env vars).
 2. Always run cloud CLI commands with the Python 3.11 cloud venv (`CLOUD_PY="${HOME}/.venv-cloud/bin/python"; [ -x "$CLOUD_PY" ] || CLOUD_PY=".venv-cloud/bin/python"`), ensure both attached repos are checked out to `feat/cloud-operations`, and ensure `LEGALPDF_HONORARIOS_REPO` points to `honorarios-interpreting`.
-3. Pull encrypted state from private Drive folder `LegalPDF-Cloud-Ops` (never `LegalPDF-Encrypted-Backups`), acquire a session lock, hydrate, and push lock immediately:
-   ```bash
-   CLOUD_PY="${HOME}/.venv-cloud/bin/python"; [ -x "$CLOUD_PY" ] || CLOUD_PY=".venv-cloud/bin/python"
-   SID="sess-$(date -u +%Y%m%d%H%M%S)"
-   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-pull --local-root /tmp/legalpdf_drive --include-inbox
-   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py acquire-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
-   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
-   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py hydrate \
-     --runtime-dir /tmp/legalpdf_cloud_session \
-     --snapshot /tmp/legalpdf_drive/snapshot/cloud_ops_snapshot.lpdfcloud \
-     --ops-dir /tmp/legalpdf_drive/ops \
-     --pending-dir /tmp/legalpdf_drive/pending \
-     --locks-dir /tmp/legalpdf_drive/locks \
-     --session-id "${SID}"
-   ```
+3. **Fast Incremental State Pull & Safe Reuse:**
+   - **Read-only checks** (history, status, yesterday's requests): pull only encrypted state (no lock push needed):
+     ```bash
+     CLOUD_PY="${HOME}/.venv-cloud/bin/python"; [ -x "$CLOUD_PY" ] || CLOUD_PY=".venv-cloud/bin/python"
+     "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-pull --local-root /tmp/legalpdf_drive --state-only
+     "$CLOUD_PY" tooling/legalpdf_cloud_ops.py hydrate \
+       --runtime-dir /tmp/legalpdf_cloud_session \
+       --snapshot /tmp/legalpdf_drive/snapshot/cloud_ops_snapshot.lpdfcloud \
+       --ops-dir /tmp/legalpdf_drive/ops \
+       --pending-dir /tmp/legalpdf_drive/pending \
+       --locks-dir /tmp/legalpdf_drive/locks
+     ```
+   - **Mutating jobs** (translations or fee requests): keep `/tmp/legalpdf_drive` across turns when continuing inside an already-open conversation (avoiding the ~60s fresh-container setup AND skipping cached unchanged Drive files!), acquire lock, push `locks`, hydrate, execute, push `ops,pending,deliverables`, release lock, push `locks`, and clean temporary plaintext runtime dirs:
+     ```bash
+     CLOUD_PY="${HOME}/.venv-cloud/bin/python"; [ -x "$CLOUD_PY" ] || CLOUD_PY=".venv-cloud/bin/python"
+     SID="sess-$(date -u +%Y%m%d%H%M%S)"
+     "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-pull --local-root /tmp/legalpdf_drive --state-only # add --include-inbox only when reading from Drive inbox/
+     "$CLOUD_PY" tooling/legalpdf_cloud_ops.py acquire-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
+     "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders locks
+     "$CLOUD_PY" tooling/legalpdf_cloud_ops.py hydrate \
+       --runtime-dir /tmp/legalpdf_cloud_session \
+       --snapshot /tmp/legalpdf_drive/snapshot/cloud_ops_snapshot.lpdfcloud \
+       --ops-dir /tmp/legalpdf_drive/ops \
+       --pending-dir /tmp/legalpdf_drive/pending \
+       --locks-dir /tmp/legalpdf_drive/locks \
+       --session-id "${SID}"
+     ```
+   - When retrieving earlier completed files, pull deliverables on demand with `drive-pull --local-root /tmp/legalpdf_drive --subfolders deliverables`.
 4. Inspect `hydration_state.json`:
    - If `empty_duplicate_state_warning` or `snapshot_stale_warning` is `true`, STOP and ask the user explicitly before running Honorários `prepare`.
    - If `unresolved_pending_ops` or `active_external_locks` is non-empty, STOP and resolve the interrupted session cleanly with the user (`resolve-pending`) before creating any new PDF or fee request.
@@ -63,13 +87,13 @@ python tooling/legalpdf_cloud_ops.py translate \
 - Verify `ooxml_validation.valid_ooxml == true` and (for `AR`) `ooxml_validation.rtl_verified == true`.
 - Push encrypted op record and deliverable DOCX to private `LegalPDF-Cloud-Ops` (fail closed if `persisted != true`):
   ```bash
-  python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
+  "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders ops,deliverables
   ```
 - Release lock and wipe temporary plaintext session files:
   ```bash
-  python tooling/legalpdf_cloud_ops.py release-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
-  python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
-  python tooling/legalpdf_cloud_ops.py cleanup-session --runtime-dir /tmp/legalpdf_cloud_session
+  "$CLOUD_PY" tooling/legalpdf_cloud_ops.py release-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
+  "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders locks
+  "$CLOUD_PY" tooling/legalpdf_cloud_ops.py cleanup-session --runtime-dir /tmp/legalpdf_cloud_session
   ```
 
 ## 4. LegalPDF Honorários Workflow (Operational Mode)
@@ -88,30 +112,30 @@ Preserve `interprete_canonical_v1`, accounting/transport rules, clarification ga
    - Apply user answers via `honorarios-review -- --intake <path> --answers "<answers>"`.
 3. **Prepare Canonical PDF & Pending Reservation**:
    ```bash
-   python tooling/legalpdf_cloud_ops.py honorarios-prepare \
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py honorarios-prepare \
      --runtime-dir /tmp/legalpdf_cloud_session \
      --pending-dir /tmp/legalpdf_drive/pending \
      --deliverables-dir /tmp/legalpdf_drive/deliverables \
      -- --intake <intake1.json> [--intake <intake2.json> --email-grouping shared_visit]
-   python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders pending,deliverables
    ```
 4. **Record Cloud Operation Immediately** (non-sent stage `generated`, `drafted`, or `submitted` only; `sent` is forbidden):
    ```bash
-   python tooling/legalpdf_cloud_ops.py honorarios-record \
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py honorarios-record \
      --runtime-dir /tmp/legalpdf_cloud_session \
      --ops-dir /tmp/legalpdf_drive/ops \
      --pending-dir /tmp/legalpdf_drive/pending \
      --deliverables-dir /tmp/legalpdf_drive/deliverables \
      --pending-operation-id "<pending_operation_id>" \
      -- --payload <prepared.draft.json> --delivery-stage generated
-   python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders ops,pending,deliverables
    ```
 5. **Gmail Draft Safety**:
    - Provide copy-ready `to`, `subject`, `body`, and downloadable PDF path/Drive location for the Android Gmail app (`send_allowed: false` is immutable).
    - Never report the operation as persisted until `drive-push` completes with `"persisted": true`.
 6. **Unlock & Cleanup** (run even if an operation stops cleanly):
    ```bash
-   python tooling/legalpdf_cloud_ops.py release-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
-   python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
-   python tooling/legalpdf_cloud_ops.py cleanup-session --runtime-dir /tmp/legalpdf_cloud_session
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py release-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders locks
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py cleanup-session --runtime-dir /tmp/legalpdf_cloud_session
    ```

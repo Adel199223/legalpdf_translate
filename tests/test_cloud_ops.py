@@ -547,6 +547,7 @@ def test_cross_session_persistence_duplicate_gate_and_idempotent_return_reconcil
         deliverables_dest=tmp_path / "win_deliverables",
         apply=False,
         honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
     )
     assert dry["status"] == "dry_run"
     assert dry["pending_ops"] == 2
@@ -562,6 +563,7 @@ def test_cross_session_persistence_duplicate_gate_and_idempotent_return_reconcil
         deliverables_dest=tmp_path / "win_deliverables",
         apply=True,
         honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
     )
     assert applied["status"] == "applied"
     assert applied["translate_rows_inserted"] == 1
@@ -582,6 +584,7 @@ def test_cross_session_persistence_duplicate_gate_and_idempotent_return_reconcil
         deliverables_dest=tmp_path / "win_deliverables",
         apply=True,
         honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
     )
     assert repeat["pending_ops"] == 0
     assert repeat["already_reconciled_count"] == 2
@@ -604,6 +607,7 @@ def test_cross_session_persistence_duplicate_gate_and_idempotent_return_reconcil
         deliverables_dir=tampered_deliv,
         apply=True,
         honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
     )
     assert conflict_sha["status"] == "conflict"
     assert conflict_sha["applied"] is False
@@ -626,6 +630,7 @@ def test_cross_session_persistence_duplicate_gate_and_idempotent_return_reconcil
         deliverables_dir=deliverables_dir,
         apply=True,
         honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
     )
     assert conflict_sent["status"] == "conflict"
     assert conflict_sent["applied"] is False
@@ -929,6 +934,7 @@ def test_session_locks_pending_reservations_stale_snapshot_corrupt_ops_and_clean
         deliverables_dir=missing_deliv,
         apply=True,
         honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
     )
     assert rec_missing["status"] == "conflict"
     assert rec_missing["applied"] is False
@@ -1003,3 +1009,157 @@ def test_cli_strips_double_dash_and_cleanup_removes_out_prefixed_dirs(tmp_path: 
     assert "out_scan" in cleaned["removed"]
     assert not (rt / "out_ar").exists()
     assert not (rt / "out_scan").exists()
+
+
+def test_drive_sync_caches_folders_skips_unchanged_and_supports_scoped_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud_ops.shutil, "which", lambda name: "/usr/bin/gdrive" if name == "gdrive" else None)
+    commands: list[list[str]] = []
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(cmd)
+        if cmd[1:3] == ["readonly", "search"]:
+            name = cmd[4]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": f"dir_{name}", "name": name}]), stderr="")
+        if cmd[1:3] == ["readonly", "ls"]:
+            fid = cmd[3]
+            if fid == "dir_snapshot":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "id": "file_snap",
+                                "name": "cloud_ops_snapshot.lpdfcloud",
+                                "size": "12",
+                                "modifiedTime": "2026-12-05T10:00:00Z",
+                                "md5Checksum": "abc123",
+                            }
+                        ]
+                    ),
+                    stderr="",
+                )
+            if fid == "dir_deliverables":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        [
+                            {
+                                "id": "file_deliv",
+                                "name": "out.pdf",
+                                "size": "7",
+                                "modifiedTime": "2026-12-05T10:00:00Z",
+                                "md5Checksum": "deliv1",
+                            }
+                        ]
+                    ),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        if cmd[1:3] == ["readonly", "download"]:
+            out_path = Path(cmd[cmd.index("--out") + 1])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"payload-data")
+            return subprocess.CompletedProcess(cmd, 0, stdout="Downloaded", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    stage = tmp_path / "cached_drive"
+    first = drive_sync(direction="pull", local_root=stage, state_only=True, runner=_runner, sleep_fn=lambda _s: None)
+    assert first["subfolders"] == ["snapshot", "ops", "pending", "locks"]
+    assert first["transferred_files"] == ["snapshot/cloud_ops_snapshot.lpdfcloud"]
+    assert (stage / "snapshot" / "cloud_ops_snapshot.lpdfcloud").is_file()
+    assert not any(c[1:3] == ["readonly", "ls"] and c[3] == "dir_deliverables" for c in commands)
+
+    commands.clear()
+    second = drive_sync(direction="pull", local_root=stage, state_only=True, runner=_runner, sleep_fn=lambda _s: None)
+    assert not any(c[1:3] == ["readonly", "search"] for c in commands)
+    assert not any(c[1:3] == ["readonly", "download"] for c in commands)
+    assert second["skipped_cached_count"] == 1
+    assert second["transferred_count"] == 0
+
+    commands.clear()
+    (stage / "locks" / "lock_test.lpdflock").write_bytes(b"lock-bytes")
+    scoped_push = drive_sync(
+        direction="push",
+        local_root=stage,
+        subfolders=["locks"],
+        dry_run=True,
+        runner=_runner,
+        sleep_fn=lambda _s: None,
+    )
+    assert scoped_push["subfolders"] == ["locks"]
+    assert scoped_push["transferred_files"] == ["locks/lock_test.lpdf" + "lock"]
+    assert not any(c[1:3] == ["readonly", "search"] for c in commands)
+
+
+def test_synthetic_vs_production_isolation_blocks_contamination(tmp_path: Path) -> None:
+    honorarios_repo = resolve_honorarios_repo_root()
+    assert honorarios_repo is not None
+    key = generate_trip_key()
+
+    # Build a synthetic op record
+    synth_snap = tmp_path / "synth.lpdfcld"
+    export_snapshot(output_path=synth_snap, key_material=key, synthetic_test=True, honorarios_root=honorarios_repo)
+    ops_dir = tmp_path / "ops"
+    synth_rt = tmp_path / "synth_rt"
+    hydrate_session(runtime_dir=synth_rt, snapshot_path=synth_snap, ops_dir=ops_dir, key_material=key, honorarios_repo=honorarios_repo)
+
+    pt_pdf = _create_digital_pdf(tmp_path / "synthetic_notice.pdf", [["Processo 999/26.0SYNTH"]])
+    run_cloud_translate(
+        runtime_dir=synth_rt,
+        input_path=pt_pdf,
+        target_lang=TargetLang.AR,
+        outdir=tmp_path / "synth_out",
+        ops_dir=ops_dir,
+        deliverables_dir=tmp_path / "deliverables",
+        key_material=key,
+        workers=1,
+        workflow_factory=lambda: TranslationWorkflow(
+            client=_FakeTranslationClient(TargetLang.AR),
+            environment_loader=lambda: None,
+            ocr_engine_factory=lambda *a, **kw: _FakeOcrEngine(),
+        ),
+    )
+
+    # Create a non-synthetic (production-flagged) snapshot
+    t_app = tmp_path / "prod_t"
+    t_app.mkdir()
+    (t_app / "settings.json").write_text('{"translation_provider": "gemini"}', encoding="utf-8")
+    h_root = tmp_path / "prod_h"
+    (h_root / "data").mkdir(parents=True)
+    (h_root / "data" / "duplicate-index.json").write_text("[]", encoding="utf-8")
+    (h_root / "data" / "gmail-draft-log.json").write_text("[]", encoding="utf-8")
+    prod_snap = tmp_path / "prod.lpdfcld"
+    export_snapshot(
+        output_path=prod_snap,
+        key_material=key,
+        translate_appdata_dir=t_app,
+        honorarios_root=h_root,
+        synthetic_test=False,
+    )
+
+    with pytest.raises(CloudOpsError, match="Refusing to replay synthetic test operation"):
+        hydrate_session(
+            runtime_dir=tmp_path / "prod_rt",
+            snapshot_path=prod_snap,
+            ops_dir=ops_dir,
+            key_material=key,
+            honorarios_repo=honorarios_repo,
+        )
+
+    blocked = reconcile_return(
+        ops_dir=ops_dir,
+        key_material=key,
+        translate_appdata_dir=t_app,
+        honorarios_root=h_root,
+        deliverables_dir=tmp_path / "deliverables",
+        apply=True,
+        honorarios_repo=honorarios_repo,
+        allow_synthetic=False,
+    )
+    assert blocked["status"] == "conflict"
+    assert blocked["applied"] is False
+    assert any("synthetic test operation" in msg for msg in blocked["conflicts"])

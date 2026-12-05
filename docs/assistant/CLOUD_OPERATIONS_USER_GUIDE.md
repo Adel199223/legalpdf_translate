@@ -26,18 +26,17 @@ This guide explains how to operate **LegalPDF Translate** and **LegalPDF Honorá
 
 1. **Which website/app to open**: Open Chrome or Samsung Internet on your phone and go to **[antigravity.google.com](https://antigravity.google.com)** (optionally install it as a home-screen web shortcut).
 2. **Which project to select**: Select **LegalPDF Cloud Operations** in the project switcher (ensure **Remote** mode, not a local PC under Remote Control).
-3. **How to start a new operation**: Tap **New Conversation**. The setup script prepares the environment automatically.
+3. **How to start or reuse a conversation (fast path)**: Tap **New Conversation** (takes ~1 minute the first time while Google prepares the isolated cloud environment), or **reuse an already-open cloud conversation** in **LegalPDF Cloud Operations** to skip fresh-container setup — the agent safely refreshes Google Drive state, acquires a session lock, and cleans up temporary plaintext files between jobs.
 4. **How to upload a PDF or photograph**:
    - **Recommended for confidential judicial files**: Upload the PDF/photo to private Drive folder `LegalPDF-Cloud-Ops/inbox/`, then paste its filename/Drive link in chat so document content does not sit directly in chat upload history.
    - **Direct upload**: Tap the attachment (`+` / paperclip) icon in the chat box to upload a PDF or camera photo (up to 8 MiB per file).
-5. **What to say for translations**:
-   - *"Use `/legalpdf-cloud-operations` to translate this Portuguese PDF into Arabic using my usual LegalPDF settings and generate the Word document."*
-   - *"Translate this PDF into French and English."*
-   - *"Translate this document into Arabic, ignoring page 1 (start at page 2)."*
-6. **What to say for fee requests (Honorários)**:
-   - *"Use `/legalpdf-cloud-operations` to analyze this summons/photo and prepare the Honorários PDF."*
-   - *"Analyze these two assignments and prepare both fee requests as a shared visit."*
-   - *"Prepare this fee request without transport expenses."*
+5. **What to say in plain language (no commands needed)**:
+   - *"Translate this document into Arabic."*
+   - *"Translate this into French, ignoring the first page."*
+   - *"Prepare the fee request for this document."*
+   - *"Prepare both fee requests with shared transport."*
+   - *"Show me the fee requests I prepared yesterday."*
+   - *"Show or retrieve the PDF/Word document I generated earlier."*
 7. **How to answer missing-information questions**: If LegalPDF asks numbered questions (e.g., completed service date, physical venue, or transport), reply with numbered answers (e.g., `1. 2026-10-22` or `2. Posto da GNR Exemplo`). Never guess — if you omit something, LegalPDF pauses safely.
 8. **How to download generated Word documents (`.docx`)**: Download the generated `.docx` from the chat artifact/file link OR open **Google Drive > `LegalPDF-Cloud-Ops/deliverables/translate/`** on your phone.
 9. **How to download generated fee request PDFs**: Download the generated `.pdf` from the chat artifact/file link OR open **Google Drive > `LegalPDF-Cloud-Ops/deliverables/honorarios/`** on your phone.
