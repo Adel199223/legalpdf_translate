@@ -84,6 +84,7 @@ Preserve `interprete_canonical_v1`, accounting/transport rules, clarification ga
 2. **Clarification Gate**:
    - If `needs_info == true` or `questions` is non-empty, ask the user the exact `formatted_questions` in chat. Never invent case numbers, completed dates, payment entities, court emails, or transport kilometers.
    - If `set_aside == true`, `duplicate_found == true`, or `already_issued_fee_note == true`, report the exact guard status and stop.
+   - **Portuguese PDF Addressee & Locality Guardrail:** Even when the user chats in English on mobile, never copy English conversational words (such as `office`, `court`, or `police station`) verbatim into Portuguese PDF fields (`payment_entity`, `addressee`, or `service_place`). Resolve against hydrated `data/court-emails.json` and `data/service-profiles.json` official Portuguese names first; when no directory record matches, confirm the exact official Portuguese entity name including the city/locality (for example, `Ministério Público de <Cidade>` or the official Portuguese tribunal/DIAP name) before calling `honorarios-prepare`.
    - Apply user answers via `honorarios-review -- --intake <path> --answers "<answers>"`.
 3. **Prepare Canonical PDF & Pending Reservation**:
    ```bash
