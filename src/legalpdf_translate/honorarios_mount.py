@@ -35,6 +35,10 @@ def resolve_honorarios_repo_root(explicit_repo_root: Path | str | None = None) -
     env_repo = str(os.environ.get("LEGALPDF_HONORARIOS_REPO", "")).strip()
     if env_repo:
         candidates.append(Path(env_repo))
+    # Support paired dual-repo workspaces (e.g., Antigravity Remote Agents or sibling worktrees).
+    repo_parent = Path(__file__).resolve().parents[3]
+    candidates.append(repo_parent / "honorarios-interpreting")
+    candidates.append(Path("/workspace/honorarios-interpreting"))
     candidates.append(_DEFAULT_SIBLING_REPO)
 
     for candidate in candidates:

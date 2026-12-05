@@ -1,0 +1,77 @@
+# LegalPDF Cloud Operations — Everyday Mobile & Return Guide
+
+This guide explains how to operate **LegalPDF Translate** and **LegalPDF Honorários** from your phone while your Windows computer is switched off, and how to safely reconcile completed work when you return to Windows.
+
+---
+
+## Before Departure (One-Time Setup on Windows)
+
+1. Generate a dedicated trip-only encryption key (never reuse your `master_recovery_key.json`):
+   ```powershell
+   .\.venv311\Scripts\python.exe tooling/legalpdf_cloud_ops.py generate-key
+   ```
+   Save this key in your password manager and paste it into Antigravity **Project Settings > Environment > Environment variables** as `LEGALPDF_CLOUD_OPS_KEY`.
+2. Also add your restricted cloud API keys in **Project Settings > Environment > Environment variables** (`GEMINI_API_KEY`, and optionally `OPENAI_API_KEY`).
+3. Export a minimal, secret-free encrypted operational snapshot (preferences, glossaries, court directories, duplicate-prevention ledgers — zero secrets and zero historical documents):
+   ```powershell
+   .\.venv311\Scripts\python.exe tooling/legalpdf_cloud_ops.py export-snapshot --output C:\temp\cloud_ops_snapshot.lpdfcloud
+   ```
+4. Upload `cloud_ops_snapshot.lpdfcloud` to a dedicated private Google Drive folder named **`LegalPDF-Cloud-Ops/snapshot/`** (strictly separate from `LegalPDF-Encrypted-Backups`).
+5. On [antigravity.google.com](https://antigravity.google.com), open **LegalPDF Cloud Operations**, connect both GitHub repositories (`legalpdf_translate` and `honorarios-interpreting`, both owned by `Adel199223`), and connect the **Google Drive** Marketplace plugin.
+
+---
+
+## Everyday Mobile Workflow (Samsung Galaxy S25 Ultra)
+
+1. **Which website/app to open**: Open Chrome or Samsung Internet on your phone and go to **[antigravity.google.com](https://antigravity.google.com)** (optionally install it as a home-screen web shortcut).
+2. **Which project to select**: Select **LegalPDF Cloud Operations** in the project switcher (ensure **Remote** mode, not a local PC under Remote Control).
+3. **How to start a new operation**: Tap **New Conversation**. The setup script prepares the environment automatically.
+4. **How to upload a PDF or photograph**:
+   - **Recommended for confidential judicial files**: Upload the PDF/photo to private Drive folder `LegalPDF-Cloud-Ops/inbox/`, then paste its filename/Drive link in chat so document content does not sit directly in chat upload history.
+   - **Direct upload**: Tap the attachment (`+` / paperclip) icon in the chat box to upload a PDF or camera photo (up to 8 MiB per file).
+5. **What to say for translations**:
+   - *"Use `/legalpdf-cloud-operations` to translate this Portuguese PDF into Arabic using my usual LegalPDF settings and generate the Word document."*
+   - *"Translate this PDF into French and English."*
+   - *"Translate this document into Arabic, ignoring page 1 (start at page 2)."*
+6. **What to say for fee requests (Honorários)**:
+   - *"Use `/legalpdf-cloud-operations` to analyze this summons/photo and prepare the Honorários PDF."*
+   - *"Analyze these two assignments and prepare both fee requests as a shared visit."*
+   - *"Prepare this fee request without transport expenses."*
+7. **How to answer missing-information questions**: If LegalPDF asks numbered questions (e.g., completed service date, physical venue, or transport), reply with numbered answers (e.g., `1. 2026-10-22` or `2. Posto da GNR de Cuba`). Never guess — if you omit something, LegalPDF pauses safely.
+8. **How to download generated Word documents (`.docx`)**: Download the generated `.docx` from the chat artifact/file link OR open **Google Drive > `LegalPDF-Cloud-Ops/deliverables/translate/`** on your phone.
+9. **How to download generated fee request PDFs**: Download the generated `.pdf` from the chat artifact/file link OR open **Google Drive > `LegalPDF-Cloud-Ops/deliverables/honorarios/`** on your phone.
+10. **How to prepare Gmail drafts safely**: Copy the exact validated recipient (`To`), `Subject`, and Portuguese `Body` provided by LegalPDF into your Android Gmail app, attach the downloaded PDF, and **Save as Draft** (or send manually after reviewing). Automated email sending is permanently disabled (`send_allowed: false`).
+11. **How to retrieve previously completed work**: Open **Google Drive > `LegalPDF-Cloud-Ops/deliverables/`** at any time, or ask in a new conversation: *"Hydrate my LegalPDF Cloud Operations session and list the latest completed deliverables."*
+12. **How completed work is preserved safely**: Every completed translation and recorded Honorários request writes an AES-256-GCM encrypted `op_*.lpdfop` journal file pushed to `LegalPDF-Cloud-Ops/ops/` plus the finished document in `LegalPDF-Cloud-Ops/deliverables/`.
+13. **What to do if a session expires or fails**: Start a **New Conversation** in **LegalPDF Cloud Operations** and ask it to hydrate from `LegalPDF-Cloud-Ops`. Completed operations already pushed to `ops/` are restored automatically; if an operation failed mid-run, re-run it cleanly.
+14. **How to avoid duplicate fee requests**: Always confirm recording when Honorários finishes preparing a PDF (`honorarios-record` + `drive-push`). Never override an empty-duplicate-state warning unless you are sure the case is new.
+15. **How to continue from a fresh conversation**: Simply start a new conversation and say: *"Hydrate LegalPDF Cloud Operations from Google Drive and continue with [new task]."* It automatically replays the snapshot plus every prior encrypted `.lpdfop` file.
+
+---
+
+## Return to Windows — Safe Idempotent Reconciliation
+
+When your laptop is repaired and back online:
+
+1. Download `LegalPDF-Cloud-Ops/ops/` and `LegalPDF-Cloud-Ops/deliverables/` from Google Drive to a local staging folder (for example, `C:\temp\cloud_return\`).
+2. Run a **read-only dry run** first (zero database or ledger changes):
+   ```powershell
+   $env:LEGALPDF_CLOUD_OPS_KEY = "<your-trip-key>"
+   .\.venv311\Scripts\python.exe tooling/legalpdf_cloud_ops.py reconcile-return `
+     --ops-dir C:\temp\cloud_return\ops `
+     --deliverables-dir C:\temp\cloud_return\deliverables `
+     --translate-appdata "$env:APPDATA\LegalPDFTranslate" `
+     --honorarios-root "C:\Users\<user>\Documents\Codex\2026-05-02\gmail-plugin-gmail-openai-curated-do"
+   ```
+3. Verify `conflicts: []` and inspect the counts (`translate_rows_pending`, `honorarios_duplicate_entries_pending`, `deliverables_to_copy`).
+4. Apply the import (creates timestamped pre-reconcile safety copies first, verifies every SHA-256, and skips already-imported operations idempotently):
+   ```powershell
+   .\.venv311\Scripts\python.exe tooling/legalpdf_cloud_ops.py reconcile-return `
+     --ops-dir C:\temp\cloud_return\ops `
+     --deliverables-dir C:\temp\cloud_return\deliverables `
+     --deliverables-dest "$env:USERPROFILE\Documents\LegalPDF-Cloud-Deliverables" `
+     --translate-appdata "$env:APPDATA\LegalPDFTranslate" `
+     --honorarios-root "C:\Users\<user>\Documents\Codex\2026-05-02\gmail-plugin-gmail-openai-curated-do" `
+     --apply
+   ```
+5. Run an immediate Windows encrypted backup (`.\.venv311\Scripts\python.exe tooling/legalpdf_backup.py backup`), verify `http://127.0.0.1:8877/` shows the imported records, and remove the temporary staging folder.

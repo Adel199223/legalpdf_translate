@@ -97,6 +97,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Allow adaptive per-page xhigh escalation: true|false.",
     )
     parser.add_argument("--images", default="off", choices=["off", "auto", "always"], help="Image mode.")
+    parser.add_argument("--start-page", type=int, default=1, help="1-based start page (default: 1).")
+    parser.add_argument("--end-page", type=int, default=None, help="Optional 1-based inclusive end page.")
     parser.add_argument("--max-pages", type=int, default=None, help="Optional maximum pages to translate.")
     parser.add_argument("--workers", type=int, default=3, help="Parallel workers (1..6).")
     parser.add_argument("--budget-cap-usd", type=float, default=None, help="Optional USD budget cap for the run.")
@@ -319,6 +321,8 @@ def _build_run_config_from_args(
         helper_thinking_level=helper_thinking_level,
         gemini_decisions_advisory_enabled=decisions_advisory,
         image_mode=parse_image_mode(args.images),
+        start_page=int(getattr(args, "start_page", 1) or 1),
+        end_page=getattr(args, "end_page", None),
         max_pages=args.max_pages,
         workers=_clamp_workers(int(args.workers)),
         resume=bool_from_text(args.resume),
