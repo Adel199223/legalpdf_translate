@@ -17,7 +17,8 @@ Use this skill whenever the user asks to translate a document, analyze a court/p
 Enter **Operational Mode** automatically for any request to translate documents, OCR/analyze notices or photos, check duplicates, or prepare fee requests:
 - Execute the **actual** LegalPDF workflows via `tooling/legalpdf_cloud_ops.py` (never improvise translations, accounting calculations, or simplified templates).
 - **DO NOT** edit source code, **DO NOT** run software tests, **DO NOT** create Git branches, and **DO NOT** commit or push anything to GitHub.
-- **DO NOT** print raw confidential judicial text, IBANs, NIFs, API keys, or OAuth tokens into chat replies. Keep outputs to concise metadata, clarification questions, and deliverable file paths/links.
+- **DO NOT** print raw confidential judicial text, IBANs, NIFs, API keys, trip keys, or OAuth tokens into chat replies. Keep outputs to concise metadata, clarification questions, and deliverable file paths/links.
+- Enforce **Single-Active-Session**: acquire the Drive session lock before mutating state and release it when done.
 - If a genuine technical limitation blocks execution, stop, explain the exact error, and propose a safe workaround rather than editing application source code.
 
 ### Development Mode (Explicit Request Only)
@@ -25,17 +26,25 @@ Enter **Development Mode** ONLY if the user explicitly asks for code changes, bu
 
 ## 2. Pre-Flight & Session Hydration
 
-1. Verify environment variables without printing secret values (`LEGALPDF_CLOUD_OPS_KEY`, `GEMINI_API_KEY` or `OPENAI_API_KEY` via Remote Agents Environment Variables).
-2. Choose an ephemeral session directory (e.g., `/tmp/legalpdf_cloud_session`), pull encrypted state from the private Google Drive folder `LegalPDF-Cloud-Ops` (never `LegalPDF-Encrypted-Backups`), and hydrate:
+1. Verify environment configuration without printing secret values (`LEGALPDF_CLOUD_OPS_KEY`, plus Gemini/OpenAI credentials via Network secrets or restricted env vars).
+2. Always ensure both attached repos are checked out to `feat/cloud-operations` and `LEGALPDF_HONORARIOS_REPO` points to `honorarios-interpreting`.
+3. Pull encrypted state from private Drive folder `LegalPDF-Cloud-Ops` (never `LegalPDF-Encrypted-Backups`), acquire a session lock, hydrate, and push lock immediately:
    ```bash
-   python tooling/legalpdf_cloud_ops.py drive-pull --local-root /tmp/legalpdf_drive
+   SID="sess-$(date -u +%Y%m%d%H%M%S)"
+   python tooling/legalpdf_cloud_ops.py drive-pull --local-root /tmp/legalpdf_drive --include-inbox
+   python tooling/legalpdf_cloud_ops.py acquire-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
+   python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
    python tooling/legalpdf_cloud_ops.py hydrate \
      --runtime-dir /tmp/legalpdf_cloud_session \
      --snapshot /tmp/legalpdf_drive/snapshot/cloud_ops_snapshot.lpdfcloud \
-     --ops-dir /tmp/legalpdf_drive/ops
+     --ops-dir /tmp/legalpdf_drive/ops \
+     --pending-dir /tmp/legalpdf_drive/pending \
+     --locks-dir /tmp/legalpdf_drive/locks \
+     --session-id "${SID}"
    ```
-3. Check `hydration_state.json`: if `empty_duplicate_state_warning` is `true`, warn the user explicitly before running any Honorários `prepare` and require confirmation (`--confirm-empty-duplicate-state`).
-4. For highest confidentiality, prefer reading input documents from `/tmp/legalpdf_drive/inbox/` (downloaded directly via `gdrive` into `/tmp` without pasting text into chat) rather than uploading sensitive files straight into the chat thread when Drive inbox is practical.
+4. Inspect `hydration_state.json`:
+   - If `empty_duplicate_state_warning` or `snapshot_stale_warning` is `true`, STOP and ask the user explicitly before running Honorários `prepare`.
+   - If `unresolved_pending_ops` or `active_external_locks` is non-empty, STOP and resolve the interrupted session cleanly with the user (`resolve-pending`) before creating any new PDF or fee request.
 
 ## 3. LegalPDF Translate Workflow (Operational Mode)
 
@@ -49,17 +58,22 @@ python tooling/legalpdf_cloud_ops.py translate \
   --ops-dir /tmp/legalpdf_drive/ops \
   --deliverables-dir /tmp/legalpdf_drive/deliverables
 ```
-- Pass `--start-page N` / `--end-page M` / `--max-pages K` whenever the user requests ignoring pages or translating a subset.
+- Pass `--start-page N` / `--end-page M` / `--max-pages K` whenever the user specifies page exclusions or ranges; add `--render-preview` when visual layout verification is needed and LibreOffice/Poppler are present.
 - Verify `ooxml_validation.valid_ooxml == true` and (for `AR`) `ooxml_validation.rtl_verified == true`.
-- Push encrypted op record and deliverable DOCX to private `LegalPDF-Cloud-Ops` (never use `gdrive mutate share`):
+- Push encrypted op record and deliverable DOCX to private `LegalPDF-Cloud-Ops` (fail closed if `persisted != true`):
   ```bash
   python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
   ```
-- Deliver the `.docx` artifact link / Drive location cleanly without printing document body prose.
+- Release lock and wipe temporary plaintext session files:
+  ```bash
+  python tooling/legalpdf_cloud_ops.py release-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
+  python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
+  python tooling/legalpdf_cloud_ops.py cleanup-session --runtime-dir /tmp/legalpdf_cloud_session
+  ```
 
 ## 4. LegalPDF Honorários Workflow (Operational Mode)
 
-Preserve `interprete_canonical_v1`, accounting/transport rules, human clarification gates, duplicate detection, and `draft_only: true` / `send_allowed: false`:
+Preserve `interprete_canonical_v1`, accounting/transport rules, clarification gates, duplicate detection, and `draft_only: true` / `send_allowed: false`:
 1. **Intake**:
    ```bash
    python tooling/legalpdf_cloud_ops.py honorarios-intake \
@@ -67,26 +81,35 @@ Preserve `interprete_canonical_v1`, accounting/transport rules, human clarificat
      -- --file "<path-to-pdf-or-photo>" --allow-ai true
    ```
 2. **Clarification Gate**:
-   - If `needs_info == true` or `questions` is non-empty, stop and ask the user the exact `formatted_questions` in chat. Never invent case numbers, completed service dates, payment entities, court emails, or transport kilometers!
-   - If `set_aside == true` (written translation notice) or `duplicate_found == true` or `already_issued_fee_note == true`, report the exact guard status and stop unless the user explicitly instructs otherwise.
+   - If `needs_info == true` or `questions` is non-empty, ask the user the exact `formatted_questions` in chat. Never invent case numbers, completed dates, payment entities, court emails, or transport kilometers.
+   - If `set_aside == true`, `duplicate_found == true`, or `already_issued_fee_note == true`, report the exact guard status and stop.
    - Apply user answers via `honorarios-review -- --intake <path> --answers "<answers>"`.
-3. **Prepare Canonical PDF & Draft Handoff**:
+3. **Prepare Canonical PDF & Pending Reservation**:
    ```bash
    python tooling/legalpdf_cloud_ops.py honorarios-prepare \
      --runtime-dir /tmp/legalpdf_cloud_session \
+     --pending-dir /tmp/legalpdf_drive/pending \
      --deliverables-dir /tmp/legalpdf_drive/deliverables \
      -- --intake <intake1.json> [--intake <intake2.json> --email-grouping shared_visit]
+   python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
    ```
-4. **Record Cloud Operation Immediately** (prevents duplicates in future fresh sessions):
+4. **Record Cloud Operation Immediately** (non-sent stage `generated`, `drafted`, or `submitted` only; `sent` is forbidden):
    ```bash
    python tooling/legalpdf_cloud_ops.py honorarios-record \
      --runtime-dir /tmp/legalpdf_cloud_session \
      --ops-dir /tmp/legalpdf_drive/ops \
+     --pending-dir /tmp/legalpdf_drive/pending \
      --deliverables-dir /tmp/legalpdf_drive/deliverables \
-     -- --payload <prepared.draft.json>
+     --pending-operation-id "<pending_operation_id>" \
+     -- --payload <prepared.draft.json> --delivery-stage generated
    python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
    ```
 5. **Gmail Draft Safety**:
-   - Never send emails (`send_allowed: false` is immutable).
-   - Provide the copy-ready `to`, `subject`, `body`, and downloadable PDF path/Drive file for the user to attach or save as a draft safely (or create an unsent draft ONLY if a draft-only Gmail flow is explicitly enabled and confirmed).
-6. **Cleanup**: Remove temporary unencrypted plaintext files under `/tmp/legalpdf_cloud_session` once `drive-push` confirms upload.
+   - Provide copy-ready `to`, `subject`, `body`, and downloadable PDF path/Drive location for the Android Gmail app (`send_allowed: false` is immutable).
+   - Never report the operation as persisted until `drive-push` completes with `"persisted": true`.
+6. **Unlock & Cleanup** (run even if an operation stops cleanly):
+   ```bash
+   python tooling/legalpdf_cloud_ops.py release-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
+   python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
+   python tooling/legalpdf_cloud_ops.py cleanup-session --runtime-dir /tmp/legalpdf_cloud_session
+   ```

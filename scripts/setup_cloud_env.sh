@@ -79,14 +79,30 @@ fi
 if command -v apt-get >/dev/null 2>&1; then
   APT_PKGS=()
   command -v pdftoppm >/dev/null 2>&1 || APT_PKGS+=("poppler-utils")
-  command -v tesseract >/dev/null 2>&1 || APT_PKGS+=("tesseract-ocr" "tesseract-ocr-por")
-  if [[ "${#APT_PKGS[@]}" -gt 0 ]]; then
+  command -v tesseract >/dev/null 2>&1 || APT_PKGS+=("tesseract-ocr")
+  for lang_pkg in tesseract-ocr-por tesseract-ocr-ara tesseract-ocr-eng tesseract-ocr-fra; do
+    APT_PKGS+=("${lang_pkg}")
+  done
+  command -v soffice >/dev/null 2>&1 || APT_PKGS+=("libreoffice-writer")
+  APT_PKGS+=("fonts-dejavu-core" "fonts-noto-core" "fonts-hosny-amiri")
+
+  install_apt_pkg() {
+    local pkg="$1"
     if [[ "$(id -u)" -eq 0 ]]; then
-      apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${APT_PKGS[@]}" >/dev/null || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkg}" >/dev/null 2>&1 || true
     elif command -v sudo >/dev/null 2>&1; then
-      sudo -n apt-get update -qq >/dev/null 2>&1 && sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${APT_PKGS[@]}" >/dev/null 2>&1 || true
+      sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkg}" >/dev/null 2>&1 || true
     fi
+  }
+
+  if [[ "$(id -u)" -eq 0 ]]; then
+    apt-get update -qq >/dev/null 2>&1 || true
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -n apt-get update -qq >/dev/null 2>&1 || true
   fi
+  for pkg in "${APT_PKGS[@]}"; do
+    install_apt_pkg "${pkg}"
+  done
 fi
 
 "${VENV_PY}" -c "

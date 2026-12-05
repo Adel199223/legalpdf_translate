@@ -22,12 +22,18 @@ from legalpdf_translate.cloud_ops import (
     OP_MAGIC,
     SNAPSHOT_MAGIC,
     CloudOpsError,
+    acquire_session_lock,
+    cleanup_session,
     decrypt_with_key,
     drive_sync,
+    encrypt_blob,
     export_snapshot,
     generate_trip_key,
     hydrate_session,
     reconcile_return,
+    release_session_lock,
+    reserve_pending_op,
+    resolve_pending_op,
     run_cloud_honorarios,
     run_cloud_translate,
     sanitize_translate_settings,
@@ -195,8 +201,8 @@ def test_snapshot_strips_secrets_oauth_and_windows_paths(tmp_path: Path) -> None
         "openai_api_key": "dummy-secret-value-not-allowed",
         "ocr_api_key": "dummy-ocr-secret-value",
         "gmail_oauth_token": "dummy-oauth-token",
-        "last_outdir": r"C:\Users\FA507\Documents\Translations",
-        "default_outdir": r"C:\Users\FA507\Desktop\Out",
+        "last_outdir": r"C:\Users\ExampleUser\Documents\Translations",
+        "default_outdir": r"C:\Users\ExampleUser\Desktop\Out",
         "default_workers": 2,
         "personal_glossaries_by_lang": {
             "AR": [{"source_text": "Auto de Notificação", "preferred_translation": "محضر إخطار", "tier": 1}]
@@ -689,7 +695,7 @@ def test_cloud_ops_cli_outputs_clean_json(tmp_path: Path) -> None:
             sys.executable,
             str(script),
             "export-snapshot",
-            "--out",
+            "--output",
             str(snap),
             "--synthetic-test",
         ],
@@ -702,3 +708,234 @@ def test_cloud_ops_cli_outputs_clean_json(tmp_path: Path) -> None:
     payload = json.loads(proc.stdout)
     assert payload["synthetic_test"] is True
     assert snap.is_file()
+
+
+def test_gdrive_rate_limit_retry_upload_verification_and_snapshot_refresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cloud_ops.shutil, "which", lambda name: "/usr/bin/gdrive" if name == "gdrive" else None)
+    attempts: dict[str, int] = {"upload": 0}
+    sleeps: list[float] = []
+
+    def _retry_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["readonly", "search"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "folder-id", "name": cmd[4]}]), stderr="")
+        if cmd[1:3] == ["readonly", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        if cmd[1:3] == ["mutate", "upload"]:
+            attempts["upload"] += 1
+            if attempts["upload"] == 1:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="googleapi: Error 403: rateLimitExceeded")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": "file-123", "name": Path(cmd[3]).name}), stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    stage = tmp_path / "stage"
+    (stage / "ops").mkdir(parents=True)
+    (stage / "ops" / "op_1.lpdfop").write_bytes(b"encrypted-op")
+    res = drive_sync(
+        direction="push",
+        local_root=stage,
+        runner=_retry_runner,
+        sleep_fn=sleeps.append,
+    )
+    assert res["persisted"] is True
+    assert attempts["upload"] == 2
+    assert sleeps == [1.0]
+    assert res["verified_uploads"][0]["file_id"] == "file-123"
+
+    def _failing_upload_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["readonly", "search"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "folder-id", "name": cmd[4]}]), stderr="")
+        if cmd[1:3] == ["readonly", "ls"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        if cmd[1:3] == ["mutate", "upload"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="fatal upload permission error")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with pytest.raises(CloudOpsError, match="mutate upload"):
+        drive_sync(direction="push", local_root=stage, runner=_failing_upload_runner, sleep_fn=lambda _s: None)
+
+
+def test_session_locks_pending_reservations_stale_snapshot_corrupt_ops_and_cleanup(tmp_path: Path) -> None:
+    honorarios_repo = resolve_honorarios_repo_root()
+    assert honorarios_repo is not None
+    key = generate_trip_key()
+    stale_snap = tmp_path / "stale.lpdfcld"
+    export_snapshot(
+        output_path=stale_snap,
+        key_material=key,
+        synthetic_test=True,
+        created_at="2020-01-01T00:00:00Z",
+    )
+
+    locks_dir = tmp_path / "locks"
+    pending_dir = tmp_path / "pending"
+    ops_dir = tmp_path / "ops"
+    deliverables_dir = tmp_path / "deliverables"
+
+    # 1) Single-active-session lock blocks second concurrent session until released
+    acquire_session_lock(locks_dir, key_material=key, session_id="sess-A")
+    with pytest.raises(CloudOpsError, match="active LegalPDF Cloud Operations session lock"):
+        acquire_session_lock(locks_dir, key_material=key, session_id="sess-B")
+
+    # 2) Stale snapshot gate blocks prepare until confirmed
+    rt_stale = tmp_path / "rt_stale"
+    hyd_stale = hydrate_session(
+        runtime_dir=rt_stale,
+        snapshot_path=stale_snap,
+        ops_dir=ops_dir,
+        pending_dir=pending_dir,
+        locks_dir=locks_dir,
+        session_id="sess-A",
+        max_snapshot_age_days=14,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    assert hyd_stale["snapshot_stale_warning"] is True
+    intake_json = tmp_path / "intake.json"
+    intake_json.write_text(
+        json.dumps(
+            {
+                "case_number": "102/26.0SYNTH",
+                "service_date": "2026-10-18",
+                "service_date_source": "user_confirmed",
+                "addressee": "Exmo. Sr. Procurador da República\nExample Court",
+                "payment_entity": "Example Court",
+                "service_entity": "Example Court",
+                "service_entity_type": "court",
+                "entities_differ": False,
+                "service_place": "Example Court",
+                "claim_interpreting": True,
+                "claim_transport": False,
+                "closing_city": "Example City",
+                "closing_date": "2026-10-19",
+                "recipient_email": "court@" + "tribunais.org.pt",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(CloudOpsError, match="stale"):
+        run_cloud_honorarios(
+            subcommand="prepare",
+            runtime_dir=rt_stale,
+            cli_args=["--intake", str(intake_json)],
+            key_material=key,
+            honorarios_repo=honorarios_repo,
+        )
+
+    # 3) Release lock -> fresh session with fresh snapshot reserves pending op before prepare
+    release_session_lock(locks_dir, key_material=key, session_id="sess-A")
+    acquire_session_lock(locks_dir, key_material=key, session_id="sess-B")
+
+    fresh_snap = tmp_path / "fresh.lpdfcld"
+    export_snapshot(output_path=fresh_snap, key_material=key, synthetic_test=True)
+    rt_b = tmp_path / "rt_b"
+    hydrate_session(
+        runtime_dir=rt_b,
+        snapshot_path=fresh_snap,
+        ops_dir=ops_dir,
+        pending_dir=pending_dir,
+        locks_dir=locks_dir,
+        session_id="sess-B",
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    prep = run_cloud_honorarios(
+        subcommand="prepare",
+        runtime_dir=rt_b,
+        cli_args=["--intake", str(intake_json)],
+        pending_dir=pending_dir,
+        locks_dir=locks_dir,
+        session_id="sess-B",
+        deliverables_dir=deliverables_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    pend_id = prep["pending_operation_id"]
+    assert pend_id.startswith("pend-")
+
+    # Simulate crash BEFORE record-cloud-op: next session C sees unresolved pending op and refuses prepare
+    rt_c = tmp_path / "rt_c"
+    hyd_c = hydrate_session(
+        runtime_dir=rt_c,
+        snapshot_path=fresh_snap,
+        ops_dir=ops_dir,
+        pending_dir=pending_dir,
+        locks_dir=locks_dir,
+        session_id="sess-B",
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    assert pend_id in hyd_c["unresolved_pending_ops"]
+    with pytest.raises(CloudOpsError, match="Unresolved interrupted Honorários reservation"):
+        run_cloud_honorarios(
+            subcommand="prepare",
+            runtime_dir=rt_c,
+            cli_args=["--intake", str(intake_json)],
+            key_material=key,
+            honorarios_repo=honorarios_repo,
+        )
+
+    # Resolving or recording the pending op clears the gate and preserves distinct cloud_delivery_stage
+    rec = run_cloud_honorarios(
+        subcommand="record-cloud-op",
+        runtime_dir=rt_b,
+        cli_args=["--payload", prep["handoffs"][0]["payload_path"], "--delivery-stage", "drafted"],
+        ops_dir=ops_dir,
+        pending_dir=pending_dir,
+        deliverables_dir=deliverables_dir,
+        pending_operation_id=pend_id,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    assert rec["cloud_delivery_stage"] == "drafted"
+    hyd_after = hydrate_session(
+        runtime_dir=tmp_path / "rt_after",
+        snapshot_path=fresh_snap,
+        ops_dir=ops_dir,
+        pending_dir=pending_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    assert hyd_after["unresolved_pending_ops"] == []
+
+    # 4) Identical duplicate op file is deduplicated; conflicting duplicate op_id fails closed
+    op_file = Path(rec["op_record_path"])
+    dup_copy = ops_dir / f"op_99999999T000000Z_{rec['operation_id']}_copy.lpdfop"
+    dup_copy.write_bytes(op_file.read_bytes())
+    assert len(cloud_ops._load_op_records(ops_dir, key_material=key)) == 1
+    tampered_payload = json.loads(decrypt_with_key(op_file.read_bytes(), expected_magic=OP_MAGIC, key_material=key).decode("utf-8"))
+    tampered_payload["cloud_delivery_stage"] = "submitted"
+    dup_copy.write_bytes(
+        encrypt_blob(json.dumps(tampered_payload).encode("utf-8"), magic=OP_MAGIC, key_material=key)
+    )
+    with pytest.raises(CloudOpsError, match="Conflicting duplicate cloud operation ID"):
+        cloud_ops._load_op_records(ops_dir, key_material=key)
+    dup_copy.unlink()
+
+    # 5) Corrupted op file fails closed
+    corrupt_op = ops_dir / "op_99999999T000001Z_corrupt.lpdfop"
+    corrupt_op.write_bytes(b"not-valid-cipher")
+    with pytest.raises(CloudOpsError):
+        cloud_ops._load_op_records(ops_dir, key_material=key)
+    corrupt_op.unlink()
+
+    # 6) Missing expected deliverable blocks reconcile_return
+    missing_deliv = tmp_path / "empty_deliverables"
+    missing_deliv.mkdir()
+    rec_missing = reconcile_return(
+        ops_dir=ops_dir,
+        key_material=key,
+        translate_appdata_dir=tmp_path / "win_t_miss",
+        honorarios_root=tmp_path / "win_h_miss",
+        deliverables_dir=missing_deliv,
+        apply=True,
+        honorarios_repo=honorarios_repo,
+    )
+    assert rec_missing["status"] == "conflict"
+    assert rec_missing["applied"] is False
+
+    # 7) cleanup_session removes plaintext directories cleanly
+    cleaned = cleanup_session(rt_b)
+    assert cleaned["status"] == "cleaned"
+    assert not (rt_b / "appdata").exists()
+    assert not (rt_b / "honorarios").exists()
+    assert not (rt_b / "hydration_state.json").exists()

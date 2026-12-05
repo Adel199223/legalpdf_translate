@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import time
 from typing import Any, Callable, Mapping
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
@@ -41,11 +42,17 @@ from .workflow import TranslationWorkflow
 
 SNAPSHOT_MAGIC = b"LPDFCLD1"
 OP_MAGIC = b"LPDFOP01"
+PENDING_MAGIC = b"LPDFPN01"
+RESOLVED_MAGIC = b"LPDFRS01"
+LOCK_MAGIC = b"LPDFLK01"
+UNLOCK_MAGIC = b"LPDFUL01"
 KEY_MODE_RAW = b"\x01"
 KEY_MODE_PASSPHRASE = b"\x02"
 PBKDF2_ITERATIONS = 600_000
+DEFAULT_SESSION_LOCK_TTL_SECONDS = 1800
+DEFAULT_MAX_SNAPSHOT_AGE_DAYS = 14
 CLOUD_DRIVE_ROOT_FOLDER = "LegalPDF-Cloud-Ops"
-CLOUD_DRIVE_SUBFOLDERS = ("snapshot", "ops", "deliverables", "inbox")
+CLOUD_DRIVE_SUBFOLDERS = ("snapshot", "ops", "pending", "locks", "deliverables", "inbox")
 _DOCX_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
 _FORBIDDEN_KEY_PATH_TOKENS = (
@@ -390,8 +397,10 @@ def export_snapshot(
     translate_appdata_dir: Path | None = None,
     honorarios_root: Path | None = None,
     synthetic_test: bool = False,
+    created_at: str | None = None,
 ) -> dict[str, Any]:
     """Export a minimal, secret-free, AES-256-GCM encrypted operational snapshot."""
+    snapshot_created_at = str(created_at or "").strip() or _utc_now_iso()
     if synthetic_test:
         ok, _, reason = _ensure_honorarios_importable(honorarios_root)
         if not ok:
@@ -439,6 +448,19 @@ def export_snapshot(
             "draft_log_count": log_count,
         }
 
+    files["meta/snapshot_meta.json"] = (
+        json.dumps(
+            {
+                "schema_version": 1,
+                "created_at": snapshot_created_at,
+                "synthetic_test": bool(synthetic_test),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n"
+    ).encode("utf-8")
+
     tar_buf = io.BytesIO()
     with tarfile.open(fileobj=tar_buf, mode="w:gz") as tar:
         for rel_name in sorted(files):
@@ -456,7 +478,7 @@ def export_snapshot(
     manifest_path = out_resolved.with_suffix(".manifest.json")
     manifest = {
         "schema_version": 1,
-        "created_at": _utc_now_iso(),
+        "created_at": snapshot_created_at,
         "snapshot_file": out_resolved.name,
         "snapshot_sha256": _sha256_bytes(encrypted),
         "encrypted_bytes": len(encrypted),
@@ -487,6 +509,9 @@ def _safe_extract_tar(tar_bytes: bytes, dest_map: Mapping[str, Path]) -> int:
             elif rel.startswith("honorarios/"):
                 sub = rel[len("honorarios/") :]
                 base = dest_map["honorarios"]
+            elif rel.startswith("meta/") and "meta" in dest_map:
+                sub = rel[len("meta/") :]
+                base = dest_map["meta"]
             else:
                 raise CloudOpsError(f"Unexpected snapshot namespace: {member.name}")
             target = (base / sub).resolve()
@@ -501,10 +526,15 @@ def _safe_extract_tar(tar_bytes: bytes, dest_map: Mapping[str, Path]) -> int:
     return count
 
 
+def _canonical_op_digest(payload: Mapping[str, Any]) -> str:
+    return _sha256_bytes(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
 def _load_op_records(ops_dir: Path, *, key_material: str) -> list[tuple[Path, dict[str, Any]]]:
     if not ops_dir.is_dir():
         return []
     records: list[tuple[Path, dict[str, Any]]] = []
+    seen_digests: dict[str, str] = {}
     for path in sorted(ops_dir.glob("op_*.lpdfop")):
         plaintext = decrypt_with_key(path.read_bytes(), expected_magic=OP_MAGIC, key_material=key_material)
         try:
@@ -513,8 +543,260 @@ def _load_op_records(ops_dir: Path, *, key_material: str) -> list[tuple[Path, di
             raise CloudOpsError(f"Corrupted cloud operation payload in {path.name}") from exc
         if not isinstance(payload, dict) or not payload.get("operation_id") or payload.get("module") not in {"translate", "honorarios"}:
             raise CloudOpsError(f"Invalid cloud operation schema in {path.name}")
+        op_id = str(payload["operation_id"])
+        digest = _canonical_op_digest(payload)
+        if op_id in seen_digests:
+            if seen_digests[op_id] == digest:
+                continue
+            raise CloudOpsError(f"Conflicting duplicate cloud operation ID '{op_id}' in {path.name}")
+        seen_digests[op_id] = digest
         records.append((path, payload))
     return records
+
+
+def _write_encrypted_json_record(directory: Path, filename: str, payload: Mapping[str, Any], *, magic: bytes, key_material: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    _chmod_owner_only(directory)
+    target = directory / filename
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    encrypted = encrypt_blob(encoded, magic=magic, key_material=key_material)
+    _atomic_write_bytes(target, encrypted)
+    _chmod_owner_only(target)
+    return target
+
+
+def _load_encrypted_json_records(directory: Path | None, pattern: str, *, magic: bytes, key_material: str) -> list[tuple[Path, dict[str, Any]]]:
+    if directory is None or not directory.is_dir():
+        return []
+    items: list[tuple[Path, dict[str, Any]]] = []
+    for path in sorted(directory.glob(pattern)):
+        plaintext = decrypt_with_key(path.read_bytes(), expected_magic=magic, key_material=key_material)
+        try:
+            payload = json.loads(plaintext.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CloudOpsError(f"Corrupted encrypted record in {path.name}") from exc
+        if not isinstance(payload, dict):
+            raise CloudOpsError(f"Invalid encrypted record schema in {path.name}")
+        items.append((path, payload))
+    return items
+
+
+def inspect_active_locks(
+    locks_dir: Path | None,
+    *,
+    key_material: str,
+    current_session_id: str | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect immutable encrypted session locks and filter expired or unlocked entries."""
+    now_dt = now or datetime.now(UTC)
+    unlocked_ids = {
+        str(item.get("lock_id") or "")
+        for _, item in _load_encrypted_json_records(locks_dir, "unlock_*.lpdfunlk", magic=UNLOCK_MAGIC, key_material=key_material)
+        if item.get("lock_id")
+    }
+    active: list[dict[str, Any]] = []
+    for path, lock in _load_encrypted_json_records(locks_dir, "lock_*.lpdflock", magic=LOCK_MAGIC, key_material=key_material):
+        lock_id = str(lock.get("lock_id") or "")
+        session_id = str(lock.get("session_id") or "")
+        if not lock_id or not session_id or lock_id in unlocked_ids:
+            continue
+        expires_raw = str(lock.get("expires_at") or "").strip()
+        if expires_raw:
+            try:
+                expires_dt = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+                if now_dt > expires_dt:
+                    continue
+            except ValueError as exc:
+                raise CloudOpsError(f"Corrupted lock timestamp in {path.name}") from exc
+        if current_session_id and session_id == current_session_id:
+            continue
+        active.append({**lock, "lock_path": str(path)})
+    return active
+
+
+def acquire_session_lock(
+    locks_dir: Path,
+    *,
+    key_material: str,
+    session_id: str | None = None,
+    ttl_seconds: int = DEFAULT_SESSION_LOCK_TTL_SECONDS,
+    force_break_stale_lock: bool = False,
+) -> dict[str, Any]:
+    """Acquire an append-only encrypted single-active-session lock."""
+    resolved = locks_dir.expanduser().resolve()
+    sid = str(session_id or "").strip() or f"sess-{_utc_stamp()}-{secrets.token_hex(3)}"
+    active = inspect_active_locks(resolved, key_material=key_material, current_session_id=sid)
+    if active and not force_break_stale_lock:
+        owners = ", ".join(str(item.get("session_id") or "unknown") for item in active)
+        raise CloudOpsError(
+            f"Another active LegalPDF Cloud Operations session lock exists ({owners}). "
+            "Wait for it to finish/release or pass --force-break-stale-lock after verifying no remote task is running."
+        )
+    now_dt = datetime.now(UTC)
+    expires_dt = datetime.fromtimestamp(now_dt.timestamp() + max(60, int(ttl_seconds)), tz=UTC)
+    lock_id = f"lock-{now_dt.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(4)}"
+    payload = {
+        "schema_version": 1,
+        "lock_id": lock_id,
+        "session_id": sid,
+        "acquired_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expires_at": expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "forced_override_of": [str(item.get("lock_id") or "") for item in active] if active else [],
+    }
+    lock_path = _write_encrypted_json_record(
+        resolved,
+        f"lock_{now_dt.strftime('%Y%m%dT%H%M%SZ')}_{sid}.lpdflock",
+        payload,
+        magic=LOCK_MAGIC,
+        key_material=key_material,
+    )
+    return {"status": "locked", **payload, "lock_path": str(lock_path)}
+
+
+def release_session_lock(
+    locks_dir: Path,
+    *,
+    key_material: str,
+    session_id: str,
+    lock_id: str | None = None,
+) -> dict[str, Any]:
+    """Write an immutable encrypted unlock marker for locks held by `session_id`."""
+    resolved = locks_dir.expanduser().resolve()
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise CloudOpsError("session_id is required when releasing a session lock.")
+    all_active = inspect_active_locks(resolved, key_material=key_material, current_session_id=None)
+    matching = [
+        item
+        for item in all_active
+        if item.get("session_id") == sid and (not lock_id or item.get("lock_id") == lock_id)
+    ]
+    unlock_paths: list[str] = []
+    stamp = _utc_stamp()
+    for item in matching:
+        lid = str(item["lock_id"])
+        u_payload = {
+            "schema_version": 1,
+            "lock_id": lid,
+            "session_id": sid,
+            "released_at": _utc_now_iso(),
+        }
+        up = _write_encrypted_json_record(
+            resolved,
+            f"unlock_{stamp}_{lid}.lpdfunlk",
+            u_payload,
+            magic=UNLOCK_MAGIC,
+            key_material=key_material,
+        )
+        unlock_paths.append(str(up))
+    return {"status": "unlocked", "session_id": sid, "released_count": len(unlock_paths), "unlock_paths": unlock_paths}
+
+
+def inspect_pending_ops(
+    pending_dir: Path | None,
+    *,
+    ops_dir: Path | None = None,
+    key_material: str,
+) -> list[dict[str, Any]]:
+    """Return any encrypted two-phase pending operations not yet resolved or committed in ops/."""
+    committed_pending_ids: set[str] = set()
+    if ops_dir is not None:
+        for _, op in _load_op_records(ops_dir.expanduser().resolve(), key_material=key_material):
+            pid = str(op.get("pending_operation_id") or "").strip()
+            if pid:
+                committed_pending_ids.add(pid)
+    resolved_ids = {
+        str(item.get("pending_operation_id") or "").strip()
+        for _, item in _load_encrypted_json_records(pending_dir, "resolved_*.lpdfres", magic=RESOLVED_MAGIC, key_material=key_material)
+        if item.get("pending_operation_id")
+    }
+    unresolved: list[dict[str, Any]] = []
+    for path, pend in _load_encrypted_json_records(pending_dir, "pending_*.lpdfpend", magic=PENDING_MAGIC, key_material=key_material):
+        pid = str(pend.get("pending_operation_id") or "").strip()
+        if not pid:
+            raise CloudOpsError(f"Missing pending_operation_id in {path.name}")
+        if pid in committed_pending_ids or pid in resolved_ids:
+            continue
+        unresolved.append({**pend, "pending_path": str(path)})
+    return unresolved
+
+
+def reserve_pending_op(
+    pending_dir: Path,
+    *,
+    key_material: str,
+    module: str = "honorarios",
+    summary_meta: Mapping[str, Any] | None = None,
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Write an encrypted two-phase reservation before generating a PDF/request."""
+    resolved = pending_dir.expanduser().resolve()
+    pid = f"pend-{_utc_stamp()}-{secrets.token_hex(4)}"
+    payload = {
+        "schema_version": 1,
+        "pending_operation_id": pid,
+        "module": module,
+        "session_id": str(session_id or ""),
+        "created_at": _utc_now_iso(),
+        "summary_meta": dict(summary_meta or {}),
+    }
+    path = _write_encrypted_json_record(
+        resolved,
+        f"pending_{pid}.lpdfpend",
+        payload,
+        magic=PENDING_MAGIC,
+        key_material=key_material,
+    )
+    return {"status": "reserved", **payload, "pending_path": str(path)}
+
+
+def resolve_pending_op(
+    pending_dir: Path,
+    *,
+    key_material: str,
+    pending_operation_id: str,
+    resolution: str = "verified_handled",
+    notes: str = "",
+) -> dict[str, Any]:
+    """Mark an interrupted or completed pending reservation as resolved cleanly."""
+    pid = str(pending_operation_id or "").strip()
+    if not pid:
+        raise CloudOpsError("pending_operation_id is required to resolve a pending reservation.")
+    if resolution not in {"verified_handled", "abandoned_no_output", "superseded"}:
+        raise CloudOpsError(f"Unsupported pending resolution '{resolution}'.")
+    resolved = pending_dir.expanduser().resolve()
+    payload = {
+        "schema_version": 1,
+        "pending_operation_id": pid,
+        "resolution": resolution,
+        "resolved_at": _utc_now_iso(),
+        "notes": str(notes or ""),
+    }
+    path = _write_encrypted_json_record(
+        resolved,
+        f"resolved_{pid}.lpdfres",
+        payload,
+        magic=RESOLVED_MAGIC,
+        key_material=key_material,
+    )
+    return {"status": "resolved", **payload, "resolved_path": str(path)}
+
+
+def cleanup_session(runtime_dir: Path) -> dict[str, Any]:
+    """Wipe temporary unencrypted session directories after Drive push confirmation."""
+    root = runtime_dir.expanduser().resolve()
+    removed: list[str] = []
+    for sub in ("appdata", "honorarios", "out", "meta", "inbox_tmp"):
+        target = root / sub
+        if target.exists():
+            shutil.rmtree(target)
+            removed.append(sub)
+    state_file = root / "hydration_state.json"
+    if state_file.is_file():
+        state_file.unlink()
+        removed.append("hydration_state.json")
+    return {"status": "cleaned", "runtime_dir": str(root), "removed": removed}
 
 
 def _write_op_record(ops_dir: Path, payload: dict[str, Any], *, key_material: str) -> Path:
@@ -573,12 +855,17 @@ def hydrate_session(
     ops_dir: Path | None,
     key_material: str,
     honorarios_repo: Path | None = None,
+    pending_dir: Path | None = None,
+    locks_dir: Path | None = None,
+    session_id: str | None = None,
+    max_snapshot_age_days: int = DEFAULT_MAX_SNAPSHOT_AGE_DAYS,
 ) -> dict[str, Any]:
     """Hydrate an isolated session runtime from encrypted snapshot + encrypted op records."""
     root = runtime_dir.expanduser().resolve()
     translate_appdata = root / "appdata" / "LegalPDFTranslate"
     honorarios_dir = root / "honorarios"
-    for folder in (root, translate_appdata, honorarios_dir / "config", honorarios_dir / "data", honorarios_dir / "output"):
+    meta_dir = root / "meta"
+    for folder in (root, meta_dir, translate_appdata, honorarios_dir / "config", honorarios_dir / "data", honorarios_dir / "output"):
         folder.mkdir(parents=True, exist_ok=True)
         _chmod_owner_only(folder)
 
@@ -591,10 +878,26 @@ def hydrate_session(
         tar_bytes = decrypt_with_key(blob, expected_magic=SNAPSHOT_MAGIC, key_material=key_material)
         extracted_files = _safe_extract_tar(
             tar_bytes,
-            {"translate": translate_appdata, "honorarios": honorarios_dir},
+            {"translate": translate_appdata, "honorarios": honorarios_dir, "meta": meta_dir},
         )
         snapshot_loaded = True
         snapshot_sha = _sha256_bytes(blob)
+
+    snapshot_created_at = ""
+    snapshot_age_days: float | None = None
+    snapshot_stale_warning = False
+    meta_file = meta_dir / "snapshot_meta.json"
+    if meta_file.is_file():
+        try:
+            meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+            snapshot_created_at = str(meta_obj.get("created_at") or "").strip()
+            if snapshot_created_at:
+                created_dt = datetime.fromisoformat(snapshot_created_at.replace("Z", "+00:00"))
+                age_days = max(0.0, (datetime.now(UTC) - created_dt).total_seconds() / 86400.0)
+                snapshot_age_days = round(age_days, 3)
+                snapshot_stale_warning = snapshot_loaded and age_days > float(max(1, int(max_snapshot_age_days)))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise CloudOpsError(f"Corrupted snapshot metadata in {meta_file.name}") from exc
 
     if not (translate_appdata / "settings.json").is_file():
         _atomic_write_json(translate_appdata / "settings.json", {})
@@ -632,18 +935,33 @@ def hydrate_session(
         _atomic_write_json(honorarios_dir / "data" / "duplicate-index.json", merged_dup)
         _atomic_write_json(honorarios_dir / "data" / "gmail-draft-log.json", merged_log)
 
+    unresolved_pending = inspect_pending_ops(
+        pending_dir.expanduser().resolve() if pending_dir is not None else None,
+        ops_dir=ops_dir,
+        key_material=key_material,
+    )
+    active_locks = inspect_active_locks(
+        locks_dir.expanduser().resolve() if locks_dir is not None else None,
+        key_material=key_material,
+        current_session_id=session_id,
+    )
+
     dup_list = json.loads((honorarios_dir / "data" / "duplicate-index.json").read_text(encoding="utf-8"))
     log_list = json.loads((honorarios_dir / "data" / "gmail-draft-log.json").read_text(encoding="utf-8"))
     empty_duplicate_warning = not snapshot_loaded and len(dup_list) == 0 and len(log_list) == 0
 
     state = {
-        "schema_version": 1,
+        "schema_version": 2,
         "hydrated_at": _utc_now_iso(),
+        "session_id": str(session_id or ""),
         "runtime_dir": str(root),
         "translate_appdata_dir": str(translate_appdata),
         "honorarios_runtime_dir": str(honorarios_dir),
         "snapshot_loaded": snapshot_loaded,
         "snapshot_sha256": snapshot_sha,
+        "snapshot_created_at": snapshot_created_at,
+        "snapshot_age_days": snapshot_age_days,
+        "snapshot_stale_warning": snapshot_stale_warning,
         "extracted_files": extracted_files,
         "ops_replayed": len(replayed_ops),
         "replayed_operation_ids": replayed_ops,
@@ -651,6 +969,8 @@ def hydrate_session(
         "duplicate_index_count": len(dup_list),
         "draft_log_count": len(log_list),
         "empty_duplicate_state_warning": empty_duplicate_warning,
+        "unresolved_pending_ops": [item["pending_operation_id"] for item in unresolved_pending],
+        "active_external_locks": [item["session_id"] for item in active_locks],
     }
     _atomic_write_json(root / "hydration_state.json", state)
     return state
@@ -922,7 +1242,13 @@ def run_cloud_translate(
     }
 
 
-def _check_honorarios_hydration_gate(runtime_dir: Path, *, confirm_empty_duplicate_state: bool) -> None:
+def _check_honorarios_hydration_gate(
+    runtime_dir: Path,
+    *,
+    confirm_empty_duplicate_state: bool = False,
+    confirm_stale_snapshot: bool = False,
+    force_break_stale_lock: bool = False,
+) -> None:
     state_path = runtime_dir.expanduser().resolve() / "hydration_state.json"
     if not state_path.is_file():
         return
@@ -931,6 +1257,23 @@ def _check_honorarios_hydration_gate(runtime_dir: Path, *, confirm_empty_duplica
         raise CloudOpsError(
             "Honorários duplicate history is empty (no snapshot was hydrated). "
             "Confirm --confirm-empty-duplicate-state or hydrate an encrypted snapshot before preparing a fee request."
+        )
+    if state.get("snapshot_stale_warning") and not confirm_stale_snapshot:
+        raise CloudOpsError(
+            f"Hydrated encrypted snapshot is stale ({state.get('snapshot_age_days')} days old). "
+            "Export/pull a fresh snapshot or confirm --confirm-stale-snapshot before preparing a fee request."
+        )
+    unresolved = state.get("unresolved_pending_ops") or []
+    if unresolved:
+        raise CloudOpsError(
+            f"Unresolved interrupted Honorários reservation(s) detected ({', '.join(unresolved)}). "
+            "Verify prior Drive deliverables/Gmail drafts and run `resolve-pending` before preparing another fee request."
+        )
+    external_locks = state.get("active_external_locks") or []
+    if external_locks and not force_break_stale_lock:
+        raise CloudOpsError(
+            f"Another active cloud session lock is held ({', '.join(external_locks)}). "
+            "Wait for that session to release or run `acquire-lock --force-break-stale-lock` after verifying it is inactive."
         )
 
 
@@ -966,22 +1309,79 @@ def run_cloud_honorarios(
     runtime_dir: Path,
     cli_args: list[str],
     ops_dir: Path | None = None,
+    pending_dir: Path | None = None,
+    locks_dir: Path | None = None,
+    session_id: str | None = None,
     deliverables_dir: Path | None = None,
     key_material: str | None = None,
     honorarios_repo: Path | None = None,
     confirm_empty_duplicate_state: bool = False,
+    confirm_stale_snapshot: bool = False,
+    force_break_stale_lock: bool = False,
+    pending_operation_id: str = "",
 ) -> dict[str, Any]:
     """Delegate an Honorários operation to honorarios_app.cloud_cli with safety & op recording."""
     root = runtime_dir.expanduser().resolve()
     honorarios_root = root / "honorarios"
     honorarios_root.mkdir(parents=True, exist_ok=True)
-    if subcommand == "prepare":
-        _check_honorarios_hydration_gate(root, confirm_empty_duplicate_state=confirm_empty_duplicate_state)
+    if locks_dir is not None and subcommand == "prepare":
+        active_ext = inspect_active_locks(
+            locks_dir.expanduser().resolve(),
+            key_material=key_material or "",
+            current_session_id=session_id,
+        )
+        if active_ext and not force_break_stale_lock:
+            owners = ", ".join(str(item.get("session_id") or "") for item in active_ext)
+            raise CloudOpsError(f"Blocked prepare: active external session lock exists ({owners}).")
 
-    result = _run_honorarios_cloud_cli(
-        [subcommand, "--runtime-root", str(honorarios_root), *cli_args],
-        honorarios_repo=honorarios_repo,
-    )
+    reserved_pending_id = str(pending_operation_id or "").strip()
+    if subcommand == "prepare":
+        _check_honorarios_hydration_gate(
+            root,
+            confirm_empty_duplicate_state=confirm_empty_duplicate_state,
+            confirm_stale_snapshot=confirm_stale_snapshot,
+            force_break_stale_lock=force_break_stale_lock,
+        )
+        if pending_dir is not None:
+            if not key_material:
+                raise CloudOpsError("key_material is required when writing encrypted pending reservations.")
+            resv = reserve_pending_op(
+                pending_dir.expanduser().resolve(),
+                key_material=key_material,
+                module="honorarios",
+                summary_meta={"cli_args": cli_args[:6]},
+                session_id=str(session_id or ""),
+            )
+            reserved_pending_id = str(resv["pending_operation_id"])
+
+    try:
+        result = _run_honorarios_cloud_cli(
+            [subcommand, "--runtime-root", str(honorarios_root), *cli_args],
+            honorarios_repo=honorarios_repo,
+        )
+    except Exception:
+        if subcommand == "prepare" and reserved_pending_id and pending_dir is not None and key_material:
+            resolve_pending_op(
+                pending_dir.expanduser().resolve(),
+                key_material=key_material,
+                pending_operation_id=reserved_pending_id,
+                resolution="abandoned_no_output",
+                notes="Auto-resolved cleanly because prepare exited before generating a PDF.",
+            )
+        raise
+
+    if subcommand == "prepare":
+        if result.get("status") != "prepared" and reserved_pending_id and pending_dir is not None and key_material:
+            resolve_pending_op(
+                pending_dir.expanduser().resolve(),
+                key_material=key_material,
+                pending_operation_id=reserved_pending_id,
+                resolution="abandoned_no_output",
+                notes=f"Auto-resolved cleanly (prepare returned status={result.get('status')}).",
+            )
+            reserved_pending_id = ""
+        elif reserved_pending_id:
+            result["pending_operation_id"] = reserved_pending_id
 
     if subcommand == "prepare" and result.get("status") == "prepared" and deliverables_dir is not None:
         dest_dir = deliverables_dir.expanduser().resolve() / "honorarios"
@@ -999,6 +1399,9 @@ def run_cloud_honorarios(
     if subcommand == "record-cloud-op" and result.get("status") == "recorded" and ops_dir is not None:
         if not key_material:
             raise CloudOpsError("key_material is required when recording Honorários cloud operations.")
+        stage = str(result.get("cloud_delivery_stage") or "generated").strip().lower()
+        if stage == "sent" or stage not in {"generated", "drafted", "submitted"}:
+            raise CloudOpsError(f"Forbidden cloud delivery stage '{stage}' during record.")
         op_id = f"hon-{_utc_stamp()}-{secrets.token_hex(4)}"
         log_entries = result.get("draft_log_entries") or []
         deliverables: list[dict[str, str]] = []
@@ -1015,18 +1418,29 @@ def run_cloud_honorarios(
                     dest = dest_dir / pdf_path.name
                     if dest.resolve() != pdf_path.resolve():
                         shutil.copy2(pdf_path, dest)
-        op_payload = {
+        op_payload: dict[str, Any] = {
             "schema_version": 1,
             "operation_id": op_id,
             "created_at": _utc_now_iso(),
             "module": "honorarios",
+            "cloud_delivery_stage": stage,
             "draft_id": result["draft_id"],
             "message_id": result["message_id"],
             "duplicate_index_entries": result.get("duplicate_index_entries") or [],
             "draft_log_entries": log_entries,
             "deliverables": deliverables,
         }
+        if reserved_pending_id:
+            op_payload["pending_operation_id"] = reserved_pending_id
         op_path = _write_op_record(ops_dir.expanduser().resolve(), op_payload, key_material=key_material)
+        if reserved_pending_id and pending_dir is not None:
+            resolve_pending_op(
+                pending_dir.expanduser().resolve(),
+                key_material=key_material,
+                pending_operation_id=reserved_pending_id,
+                resolution="verified_handled",
+                notes=f"Committed by operation {op_id}.",
+            )
         result["operation_id"] = op_id
         result["op_record_path"] = str(op_path)
     return result
@@ -1048,13 +1462,25 @@ def _run_gdrive(
     args: list[str],
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> subprocess.CompletedProcess[str]:
-    if args[:2] == ["mutate", "share"] or "--type" in args and "anyone" in args:
-        raise CloudOpsError("Public Drive sharing (`mutate share`) is strictly forbidden for confidential LegalPDF documents.")
+    if args[:2] == ["mutate", "share"] or ("--type" in args and "anyone" in args) or args[:2] in (["mutate", "trash"], ["mutate", "delete"], ["mutate", "empty-trash"]):
+        raise CloudOpsError("Public sharing and remote Drive deletion are strictly forbidden for LegalPDF Cloud Operations.")
     exe = shutil.which("gdrive")
     if not exe:
         raise CloudOpsError("Antigravity `gdrive` CLI is not installed or not on PATH.")
-    return runner([exe, *args], capture_output=True, text=True, check=False, timeout=60)
+    last_proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(3):
+        last_proc = runner([exe, *args], capture_output=True, text=True, check=False, timeout=60)
+        if last_proc.returncode == 0:
+            return last_proc
+        err_text = f"{last_proc.stderr or ''}\n{last_proc.stdout or ''}".lower()
+        transient = any(tok in err_text for tok in ("ratelimitexceeded", "quota exceeded", " 429", " 500", " 502", " 503", " 504"))
+        if not transient or attempt == 2:
+            return last_proc
+        sleep_fn(float(1 << attempt))
+    assert last_proc is not None
+    return last_proc
 
 
 def _find_or_create_drive_folder(
@@ -1064,12 +1490,13 @@ def _find_or_create_drive_folder(
     create_if_missing: bool = False,
     dry_run: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str | None:
     _validate_drive_folder_name(name)
     query_args = ["readonly", "search", "--name-exact", name, "--type", "folder", "--json"]
     if parent_id:
         query_args.extend(["--parent-id", parent_id])
-    proc = _run_gdrive(query_args, runner=runner)
+    proc = _run_gdrive(query_args, runner=runner, sleep_fn=sleep_fn)
     if proc.returncode != 0:
         raise CloudOpsError(f"`gdrive` folder search failed: {proc.stderr or proc.stdout}")
     items = json.loads(proc.stdout or "[]")
@@ -1082,7 +1509,7 @@ def _find_or_create_drive_folder(
     mkdir_args = ["mutate", "mkdir", name, "--json"]
     if parent_id:
         mkdir_args.extend(["--parent", parent_id])
-    created = _run_gdrive(mkdir_args, runner=runner)
+    created = _run_gdrive(mkdir_args, runner=runner, sleep_fn=sleep_fn)
     if created.returncode != 0:
         raise CloudOpsError(f"`gdrive` folder creation failed: {created.stderr or created.stdout}")
     obj = json.loads(created.stdout or "{}")
@@ -1095,9 +1522,11 @@ def drive_sync(
     local_root: Path,
     drive_folder: str = CLOUD_DRIVE_ROOT_FOLDER,
     dry_run: bool = False,
+    include_inbox: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Pull or push ONLY encrypted snapshot/ops and deliverables under private `LegalPDF-Cloud-Ops`."""
+    """Pull or push ONLY encrypted snapshot/ops/pending/locks and deliverables under private `LegalPDF-Cloud-Ops`."""
     folder = _validate_drive_folder_name(drive_folder)
     local = local_root.expanduser().resolve()
     local.mkdir(parents=True, exist_ok=True)
@@ -1106,12 +1535,18 @@ def drive_sync(
         create_if_missing=(direction == "push"),
         dry_run=dry_run,
         runner=runner,
+        sleep_fn=sleep_fn,
     )
     if not root_id:
-        return {"status": "empty", "direction": direction, "drive_folder": folder, "files": []}
+        return {"status": "empty", "direction": direction, "drive_folder": folder, "persisted": False, "transferred_count": 0, "transferred_files": []}
+
+    subfolders = ["snapshot", "ops", "pending", "locks", "deliverables"]
+    if direction == "pull" and include_inbox:
+        subfolders.append("inbox")
 
     transferred: list[str] = []
-    for sub in ("snapshot", "ops", "deliverables"):
+    verified_uploads: list[dict[str, str]] = []
+    for sub in subfolders:
         sub_local = local / sub
         sub_local.mkdir(parents=True, exist_ok=True)
         sub_id = _find_or_create_drive_folder(
@@ -1120,26 +1555,30 @@ def drive_sync(
             create_if_missing=(direction == "push"),
             dry_run=dry_run,
             runner=runner,
+            sleep_fn=sleep_fn,
         )
         if not sub_id:
             continue
-        ls_proc = _run_gdrive(["readonly", "ls", sub_id, "--json"], runner=runner)
-        if ls_proc.returncode != 0:
-            raise CloudOpsError(f"`gdrive readonly ls` failed for {sub}: {ls_proc.stderr or ls_proc.stdout}")
-        remote_items = json.loads(ls_proc.stdout or "[]")
-        remote_by_name = {str(item.get("name") or ""): str(item.get("id") or "") for item in remote_items if isinstance(item, dict)}
+        if dry_run and sub_id.startswith("dry-run-folder-"):
+            remote_by_name: dict[str, str] = {}
+        else:
+            ls_proc = _run_gdrive(["readonly", "ls", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+            if ls_proc.returncode != 0:
+                raise CloudOpsError(f"`gdrive readonly ls` failed for {sub}: {ls_proc.stderr or ls_proc.stdout}")
+            remote_items = json.loads(ls_proc.stdout or "[]")
+            remote_by_name = {str(item.get("name") or ""): str(item.get("id") or "") for item in remote_items if isinstance(item, dict)}
 
         if direction == "pull":
             for name, file_id in sorted(remote_by_name.items()):
                 if not file_id or not name:
                     continue
                 target = sub_local / name
-                if target.exists():
+                if target.exists() and sub in {"ops", "pending", "locks"}:
                     continue
                 transferred.append(f"{sub}/{name}")
                 if not dry_run:
-                    dl = _run_gdrive(["readonly", "download", file_id, "--out", str(target)], runner=runner)
-                    if dl.returncode != 0:
+                    dl = _run_gdrive(["readonly", "download", file_id, "--out", str(target)], runner=runner, sleep_fn=sleep_fn)
+                    if dl.returncode != 0 or not target.is_file():
                         raise CloudOpsError(f"`gdrive readonly download` failed for {name}: {dl.stderr or dl.stdout}")
         elif direction == "push":
             for file_path in sorted(sub_local.rglob("*")):
@@ -1150,9 +1589,27 @@ def drive_sync(
                     continue
                 transferred.append(f"{sub}/{rel_name}")
                 if not dry_run:
-                    up = _run_gdrive(["mutate", "upload", str(file_path), "--parent", sub_id], runner=runner)
+                    up = _run_gdrive(["mutate", "upload", str(file_path), "--parent", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
                     if up.returncode != 0:
                         raise CloudOpsError(f"`gdrive mutate upload` failed for {rel_name}: {up.stderr or up.stdout}")
+                    uploaded_id = ""
+                    try:
+                        up_obj = json.loads(up.stdout or "{}")
+                        if isinstance(up_obj, dict):
+                            uploaded_id = str(up_obj.get("id") or "")
+                    except json.JSONDecodeError:
+                        uploaded_id = ""
+                    if not uploaded_id:
+                        verify_ls = _run_gdrive(["readonly", "ls", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+                        if verify_ls.returncode == 0:
+                            for vitem in json.loads(verify_ls.stdout or "[]"):
+                                if isinstance(vitem, dict) and vitem.get("name") == rel_name:
+                                    uploaded_id = str(vitem.get("id") or "")
+                                    break
+                    if not uploaded_id:
+                        raise CloudOpsError(f"`gdrive mutate upload` completed without verifying remote file ID for {sub}/{rel_name}.")
+                    remote_by_name[rel_name] = uploaded_id
+                    verified_uploads.append({"path": f"{sub}/{rel_name}", "file_id": uploaded_id})
         else:
             raise CloudOpsError(f"Unsupported drive sync direction: {direction}")
 
@@ -1161,8 +1618,10 @@ def drive_sync(
         "direction": direction,
         "drive_folder": folder,
         "dry_run": dry_run,
+        "persisted": bool(direction == "push" and not dry_run),
         "transferred_count": len(transferred),
         "transferred_files": transferred,
+        "verified_uploads": verified_uploads,
     }
 
 
@@ -1215,7 +1674,11 @@ def reconcile_return(
             row = dict(payload.get("reconciled_job_row") or {})
             filename = str(payload.get("output_docx_filename") or "").strip()
             expected_sha = str(payload.get("output_docx_sha256") or "").strip()
-            src_file = _find_deliverable(deliverables_dir.expanduser().resolve() if deliverables_dir else None, filename)
+            resolved_deliverables = deliverables_dir.expanduser().resolve() if deliverables_dir else None
+            src_file = _find_deliverable(resolved_deliverables, filename)
+            if resolved_deliverables is not None and filename and src_file is None:
+                conflicts.append(f"Missing Translate deliverable '{filename}' expected by {op_id} in {resolved_deliverables}.")
+                continue
             if src_file is not None:
                 actual_sha = _sha256_file(src_file)
                 if expected_sha and actual_sha != expected_sha:
@@ -1230,10 +1693,17 @@ def reconcile_return(
             pending_translate_rows.append(row)
 
         elif payload["module"] == "honorarios":
+            if str(payload.get("cloud_delivery_stage") or "").strip().lower() == "sent":
+                conflicts.append(f"Operation {op_id} illegally claims cloud_delivery_stage='sent'.")
+                continue
+            resolved_deliverables = deliverables_dir.expanduser().resolve() if deliverables_dir else None
             for d_entry in payload.get("deliverables") or []:
                 filename = str(d_entry.get("filename") or "").strip()
                 expected_sha = str(d_entry.get("sha256") or "").strip()
-                src_file = _find_deliverable(deliverables_dir.expanduser().resolve() if deliverables_dir else None, filename)
+                src_file = _find_deliverable(resolved_deliverables, filename)
+                if resolved_deliverables is not None and filename and src_file is None:
+                    conflicts.append(f"Missing Honorários deliverable '{filename}' expected by {op_id} in {resolved_deliverables}.")
+                    continue
                 if src_file is not None:
                     actual_sha = _sha256_file(src_file)
                     if expected_sha and actual_sha != expected_sha:
@@ -1368,9 +1838,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_hyd.add_argument("--runtime-dir", type=Path, required=True)
     p_hyd.add_argument("--snapshot", type=Path, default=None)
     p_hyd.add_argument("--ops-dir", type=Path, default=None)
+    p_hyd.add_argument("--pending-dir", type=Path, default=None)
+    p_hyd.add_argument("--locks-dir", type=Path, default=None)
+    p_hyd.add_argument("--session-id", default="")
+    p_hyd.add_argument("--max-snapshot-age-days", type=int, default=DEFAULT_MAX_SNAPSHOT_AGE_DAYS)
     p_hyd.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
     p_hyd.add_argument("--key-file", type=Path, default=None)
     p_hyd.add_argument("--honorarios-repo", type=Path, default=None)
+
+    p_lock = sub.add_parser("acquire-lock", help="Acquire encrypted single-active-session lock.")
+    p_lock.add_argument("--locks-dir", type=Path, required=True)
+    p_lock.add_argument("--session-id", default="")
+    p_lock.add_argument("--ttl-seconds", type=int, default=DEFAULT_SESSION_LOCK_TTL_SECONDS)
+    p_lock.add_argument("--force-break-stale-lock", action="store_true")
+    p_lock.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
+    p_lock.add_argument("--key-file", type=Path, default=None)
+
+    p_ulock = sub.add_parser("release-lock", help="Release encrypted single-active-session lock.")
+    p_ulock.add_argument("--locks-dir", type=Path, required=True)
+    p_ulock.add_argument("--session-id", required=True)
+    p_ulock.add_argument("--lock-id", default="")
+    p_ulock.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
+    p_ulock.add_argument("--key-file", type=Path, default=None)
+
+    p_rpend = sub.add_parser("reserve-pending", help="Create two-phase encrypted pending operation reservation.")
+    p_rpend.add_argument("--pending-dir", type=Path, required=True)
+    p_rpend.add_argument("--module", default="honorarios", choices=["honorarios", "translate"])
+    p_rpend.add_argument("--session-id", default="")
+    p_rpend.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
+    p_rpend.add_argument("--key-file", type=Path, default=None)
+
+    p_res = sub.add_parser("resolve-pending", help="Resolve an interrupted or completed pending reservation.")
+    p_res.add_argument("--pending-dir", type=Path, required=True)
+    p_res.add_argument("--pending-operation-id", required=True)
+    p_res.add_argument("--resolution", default="verified_handled", choices=["verified_handled", "abandoned_no_output", "superseded"])
+    p_res.add_argument("--notes", default="")
+    p_res.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
+    p_res.add_argument("--key-file", type=Path, default=None)
+
+    p_clean = sub.add_parser("cleanup-session", help="Remove temporary unencrypted plaintext session files.")
+    p_clean.add_argument("--runtime-dir", type=Path, required=True)
 
     p_tr = sub.add_parser("translate", help="Run LegalPDF Translate using hydrated settings and glossaries.")
     p_tr.add_argument("--runtime-dir", type=Path, required=True)
@@ -1391,17 +1898,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         p_h = sub.add_parser(cmd_name, help=f"Run Honorários `{cmd_name}` against hydrated runtime.")
         p_h.add_argument("--runtime-dir", type=Path, required=True)
         p_h.add_argument("--ops-dir", type=Path, default=None)
+        p_h.add_argument("--pending-dir", type=Path, default=None)
+        p_h.add_argument("--locks-dir", type=Path, default=None)
+        p_h.add_argument("--session-id", default="")
         p_h.add_argument("--deliverables-dir", type=Path, default=None)
+        p_h.add_argument("--pending-operation-id", default="")
         p_h.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
         p_h.add_argument("--key-file", type=Path, default=None)
         p_h.add_argument("--honorarios-repo", type=Path, default=None)
         p_h.add_argument("--confirm-empty-duplicate-state", action="store_true")
+        p_h.add_argument("--confirm-stale-snapshot", action="store_true")
+        p_h.add_argument("--force-break-stale-lock", action="store_true")
 
     for direction in ("drive-pull", "drive-push"):
         p_d = sub.add_parser(direction, help=f"Sync encrypted cloud ops files ({direction}).")
         p_d.add_argument("--local-root", type=Path, required=True)
         p_d.add_argument("--drive-folder", default=CLOUD_DRIVE_ROOT_FOLDER)
         p_d.add_argument("--dry-run", action="store_true")
+        p_d.add_argument("--include-inbox", action="store_true")
 
     p_rec = sub.add_parser("reconcile-return", help="Reconcile encrypted cloud ops into Windows production.")
     p_rec.add_argument("--ops-dir", type=Path, required=True)
@@ -1441,7 +1955,47 @@ def main(argv: list[str] | None = None) -> int:
                 ops_dir=args.ops_dir,
                 key_material=key,
                 honorarios_repo=args.honorarios_repo,
+                pending_dir=args.pending_dir,
+                locks_dir=args.locks_dir,
+                session_id=args.session_id or None,
+                max_snapshot_age_days=args.max_snapshot_age_days,
             )
+        elif args.command == "acquire-lock":
+            key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
+            res = acquire_session_lock(
+                args.locks_dir,
+                key_material=key,
+                session_id=args.session_id or None,
+                ttl_seconds=args.ttl_seconds,
+                force_break_stale_lock=bool(args.force_break_stale_lock),
+            )
+        elif args.command == "release-lock":
+            key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
+            res = release_session_lock(
+                args.locks_dir,
+                key_material=key,
+                session_id=args.session_id,
+                lock_id=args.lock_id or None,
+            )
+        elif args.command == "reserve-pending":
+            key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
+            res = reserve_pending_op(
+                args.pending_dir,
+                key_material=key,
+                module=args.module,
+                session_id=args.session_id or "",
+            )
+        elif args.command == "resolve-pending":
+            key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
+            res = resolve_pending_op(
+                args.pending_dir,
+                key_material=key,
+                pending_operation_id=args.pending_operation_id,
+                resolution=args.resolution,
+                notes=args.notes,
+            )
+        elif args.command == "cleanup-session":
+            res = cleanup_session(args.runtime_dir)
         elif args.command == "translate":
             key = (
                 resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
@@ -1471,20 +2025,26 @@ def main(argv: list[str] | None = None) -> int:
                 "honorarios-record": "record-cloud-op",
             }
             subcmd = sub_map[args.command]
-            key = (
-                resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
-                if (subcmd == "record-cloud-op" and args.ops_dir is not None)
-                else None
+            needs_key = (
+                (subcmd == "record-cloud-op" and (args.ops_dir is not None or args.pending_dir is not None))
+                or (subcmd == "prepare" and (args.pending_dir is not None or args.locks_dir is not None))
             )
+            key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file) if needs_key else None
             res = run_cloud_honorarios(
                 subcommand=subcmd,
                 runtime_dir=args.runtime_dir,
                 cli_args=unknown,
                 ops_dir=args.ops_dir,
+                pending_dir=args.pending_dir,
+                locks_dir=args.locks_dir,
+                session_id=args.session_id or None,
                 deliverables_dir=args.deliverables_dir,
                 key_material=key,
                 honorarios_repo=args.honorarios_repo,
                 confirm_empty_duplicate_state=bool(args.confirm_empty_duplicate_state),
+                confirm_stale_snapshot=bool(args.confirm_stale_snapshot),
+                force_break_stale_lock=bool(args.force_break_stale_lock),
+                pending_operation_id=str(args.pending_operation_id or ""),
             )
         elif args.command in {"drive-pull", "drive-push"}:
             res = drive_sync(
@@ -1492,6 +2052,7 @@ def main(argv: list[str] | None = None) -> int:
                 local_root=args.local_root,
                 drive_folder=args.drive_folder,
                 dry_run=bool(args.dry_run),
+                include_inbox=bool(args.include_inbox),
             )
         elif args.command == "reconcile-return":
             key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
