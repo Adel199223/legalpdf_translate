@@ -82,3 +82,4 @@ python ./tooling/launch_qt_build.py --worktree /abs/path/to/worktree --labels "f
 7. Treat a feature branch as valid for testing only if it still contains the approved-base floor recorded in `docs/assistant/runtime/CANONICAL_BUILD.json`.
 8. Once a feature is accepted, merge it into the approved base before starting the next unrelated feature branch.
 9. Treat "open the app" as incomplete unless the opened window is tied to a specific build identity packet.
+10. After merge and verification, remove the completed temporary worktree (`git worktree remove <path>` after unlinking any `.venv311` junction) and reuse canonical `.venv311` instead of creating duplicate per-worktree virtual environments.

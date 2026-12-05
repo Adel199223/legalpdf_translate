@@ -107,3 +107,12 @@ powershell -ExecutionPolicy Bypass -File scripts/setup_python311_env.ps1 -Recrea
 ### Coordinated Rollback
 1. **Instant sub-app disable (zero code revert)**: Set `$env:LEGALPDF_HONORARIOS_DISABLED = "1"` and restart LegalPDF Translate on `8877`, and launch standalone Honorários via `scripts\start_dev.ps1 -Port 8878`.
 2. **Code rollback**: Check `docs/assistant/runtime/UNIFIED_COMPATIBILITY.json` and revert/checkout the prior verified commits on both repos symmetrically (never leave `honorarios_mount.py` pointing at an incompatible Honorários branch). Production `data/`, `config/`, `output/`, and `%APPDATA%\LegalPDFTranslate\` remain untouched across code switches.
+
+---
+
+## 6. Storage, Worktree & Artifact Hygiene Policy
+
+1. **Post-Merge Git Worktree Removal**: Remove completed temporary Git worktrees promptly via `git worktree remove <path>` (unlinking any `.venv311` NTFS junction first with `rmdir` / `[IO.Directory]::Delete($p, $false)` rather than deleting recursively) and delete merged temporary branches when no longer needed.
+2. **Reuse Canonical `.venv311`**: Feature worktrees should reuse the canonical `.venv311` interpreter (via direct path or NTFS junction) rather than creating duplicate `~750 MiB` `.venv311` virtual environments per worktree. Keep `C:\Users\FA507\Documents\Codex\2026-05-02\gmail-plugin-gmail-openai-curated-do\.venv-python311-psf` and each canonical repo's `.venv311` intact.
+3. **Pytest & Validation Scratch Isolation**: Keep pytest `--basetemp` scratch directories out of permanent benchmark evidence folders, or purge temporary `temp/` / `pytest-of-*` scratch trees immediately after preserving `.json`/`.log`/JUnit receipts and reviewed `.docx`/`.pdf` outputs.
+4. **Periodic Package & WSL Maintenance**: Run `uv cache prune` and `npm cache clean --force` periodically when caches grow. For WSL2 `Ubuntu`, keep `ext4.vhdx` healthy via `fstrim -v /` plus offline elevated `diskpart` `compact vdisk` when `ext4.vhdx` diverges significantly from `df -h /` usage (avoid `wsl --manage ... --set-sparse true --allow-unsafe` due to Microsoft's data-corruption warning).
