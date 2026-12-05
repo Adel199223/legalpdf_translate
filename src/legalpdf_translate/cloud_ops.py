@@ -1467,6 +1467,8 @@ def _run_gdrive(
     if args[:2] == ["mutate", "share"] or ("--type" in args and "anyone" in args) or args[:2] in (["mutate", "trash"], ["mutate", "delete"], ["mutate", "empty-trash"]):
         raise CloudOpsError("Public sharing and remote Drive deletion are strictly forbidden for LegalPDF Cloud Operations.")
     exe = shutil.which("gdrive")
+    if not exe and Path("/opt/antigravity/bin/gdrive").is_file():
+        exe = "/opt/antigravity/bin/gdrive"
     if not exe:
         raise CloudOpsError("Antigravity `gdrive` CLI is not installed or not on PATH.")
     last_proc: subprocess.CompletedProcess[str] | None = None

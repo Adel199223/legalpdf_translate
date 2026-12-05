@@ -2,12 +2,14 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VENV_DIR="${LEGALPDF_CLOUD_VENV:-${REPO_ROOT}/.venv-cloud}"
+VENV_DIR="${LEGALPDF_CLOUD_VENV:-${HOME}/.venv-cloud}"
 HONORARIOS_DIR="${LEGALPDF_HONORARIOS_REPO:-}"
 
 if [[ -z "${HONORARIOS_DIR}" ]]; then
   for candidate in \
     "$(dirname "${REPO_ROOT}")/honorarios-interpreting" \
+    "/home/antigravity/Adel199223/honorarios-interpreting" \
+    "${HOME}/Adel199223/honorarios-interpreting" \
     "/workspace/honorarios-interpreting"
   do
     if [[ -f "${candidate}/honorarios_app/web.py" ]]; then
@@ -17,26 +19,31 @@ if [[ -z "${HONORARIOS_DIR}" ]]; then
   done
 fi
 
-choose_python() {
-  for candidate in python3.11 python3 python; do
-    if command -v "${candidate}" >/dev/null 2>&1; then
-      if "${candidate}" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>/dev/null; then
-        command -v "${candidate}"
-        return 0
-      fi
-    fi
-  done
-  return 1
-}
-
-PYTHON_BIN="$(choose_python || true)"
-if [[ -z "${PYTHON_BIN}" ]]; then
-  echo "ERROR: Python >=3.11 is required for LegalPDF Cloud Operations." >&2
-  exit 1
+if [[ -z "${HONORARIOS_DIR}" ]]; then
+  FOUND_WEB="$(find "${HOME}" -maxdepth 3 -path "*/honorarios-interpreting/honorarios_app/web.py" -print -quit 2>/dev/null || true)"
+  if [[ -n "${FOUND_WEB}" ]]; then
+    HONORARIOS_DIR="$(cd "$(dirname "${FOUND_WEB}")/.." && pwd)"
+  fi
 fi
 
-if [[ ! -d "${VENV_DIR}" ]]; then
-  "${PYTHON_BIN}" -m venv "${VENV_DIR}"
+if [[ -x "${VENV_DIR}/bin/python" ]]; then
+  if ! "${VENV_DIR}/bin/python" -c "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 11) else 1)" 2>/dev/null; then
+    rm -rf "${VENV_DIR}"
+  fi
+fi
+
+if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
+  if command -v uv >/dev/null 2>&1; then
+    uv --no-config venv --python 3.11.9 --seed "${VENV_DIR}" || uv --no-config venv --python 3.11 --seed "${VENV_DIR}"
+  elif command -v python3.11 >/dev/null 2>&1; then
+    python3.11 -m venv "${VENV_DIR}"
+  else
+    python3 -m venv "${VENV_DIR}"
+  fi
+fi
+
+if [[ ! -e "${REPO_ROOT}/.venv-cloud" ]]; then
+  ln -s "${VENV_DIR}" "${REPO_ROOT}/.venv-cloud" || true
 fi
 
 VENV_PY="${VENV_DIR}/bin/python"
@@ -62,10 +69,13 @@ PINNED_RUNTIME_DEPS=(
 )
 
 if command -v uv >/dev/null 2>&1; then
-  uv pip install --python "${VENV_PY}" --quiet "${PINNED_RUNTIME_DEPS[@]}"
-  uv pip install --python "${VENV_PY}" --quiet --no-deps -e "${REPO_ROOT}"
+  uv --no-config pip install --python "${VENV_PY}" --quiet "${PINNED_RUNTIME_DEPS[@]}"
+  uv --no-config pip install --python "${VENV_PY}" --quiet --no-deps -e "${REPO_ROOT}"
   if [[ -n "${HONORARIOS_DIR}" && -f "${HONORARIOS_DIR}/pyproject.toml" ]]; then
-    uv pip install --python "${VENV_PY}" --quiet --no-deps -e "${HONORARIOS_DIR}"
+    uv --no-config pip install --python "${VENV_PY}" --quiet --no-deps -e "${HONORARIOS_DIR}"
+    if [[ ! -e "${HONORARIOS_DIR}/.venv-cloud" ]]; then
+      ln -s "${VENV_DIR}" "${HONORARIOS_DIR}/.venv-cloud" || true
+    fi
   fi
 else
   "${VENV_PY}" -m pip install --quiet --upgrade pip
@@ -73,42 +83,43 @@ else
   "${VENV_PY}" -m pip install --quiet --no-deps -e "${REPO_ROOT}"
   if [[ -n "${HONORARIOS_DIR}" && -f "${HONORARIOS_DIR}/pyproject.toml" ]]; then
     "${VENV_PY}" -m pip install --quiet --no-deps -e "${HONORARIOS_DIR}"
+    if [[ ! -e "${HONORARIOS_DIR}/.venv-cloud" ]]; then
+      ln -s "${VENV_DIR}" "${HONORARIOS_DIR}/.venv-cloud" || true
+    fi
   fi
 fi
 
 if command -v apt-get >/dev/null 2>&1; then
-  APT_PKGS=()
-  command -v pdftoppm >/dev/null 2>&1 || APT_PKGS+=("poppler-utils")
-  command -v tesseract >/dev/null 2>&1 || APT_PKGS+=("tesseract-ocr")
-  for lang_pkg in tesseract-ocr-por tesseract-ocr-ara tesseract-ocr-eng tesseract-ocr-fra; do
-    APT_PKGS+=("${lang_pkg}")
-  done
-  command -v soffice >/dev/null 2>&1 || APT_PKGS+=("libreoffice-writer")
-  APT_PKGS+=("fonts-dejavu-core" "fonts-noto-core" "fonts-hosny-amiri")
-
-  install_apt_pkg() {
-    local pkg="$1"
-    if [[ "$(id -u)" -eq 0 ]]; then
-      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkg}" >/dev/null 2>&1 || true
-    elif command -v sudo >/dev/null 2>&1; then
-      sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkg}" >/dev/null 2>&1 || true
-    fi
-  }
-
-  if [[ "$(id -u)" -eq 0 ]]; then
-    apt-get update -qq >/dev/null 2>&1 || true
-  elif command -v sudo >/dev/null 2>&1; then
-    sudo -n apt-get update -qq >/dev/null 2>&1 || true
+  APT_PKGS=(
+    "poppler-utils"
+    "tesseract-ocr"
+    "tesseract-ocr-por"
+    "tesseract-ocr-ara"
+    "tesseract-ocr-eng"
+    "tesseract-ocr-fra"
+    "libreoffice-writer"
+    "fonts-dejavu-core"
+    "fonts-noto-core"
+    "fonts-hosny-amiri"
+  )
+  APT_PREFIX=()
+  if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
+    APT_PREFIX=("sudo" "-n")
   fi
-  for pkg in "${APT_PKGS[@]}"; do
-    install_apt_pkg "${pkg}"
-  done
+
+  if "${APT_PREFIX[@]}" apt-get update -qq >/dev/null 2>&1; then
+    if ! "${APT_PREFIX[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${APT_PKGS[@]}" >/dev/null 2>&1; then
+      for pkg in "${APT_PKGS[@]}"; do
+        "${APT_PREFIX[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${pkg}" >/dev/null 2>&1 || true
+      done
+    fi
+  fi
 fi
 
 "${VENV_PY}" -c "
-import fitz, docx, reportlab, pypdf, fastapi, httpx, cryptography, google.genai, openai
+import sys, fitz, docx, reportlab, pypdf, fastapi, httpx, cryptography, google.genai, openai
 import legalpdf_translate.cloud_ops
-print('LegalPDF Cloud Operations ready (Translate):', legalpdf_translate.cloud_ops.__name__)
+print('LegalPDF Cloud Operations ready (Translate):', sys.version.split()[0], legalpdf_translate.cloud_ops.__name__)
 "
 
 if [[ -n "${HONORARIOS_DIR}" ]]; then

@@ -8,28 +8,43 @@ set -euo pipefail
 TARGET_BRANCH="${LEGALPDF_CLOUD_BRANCH:-feat/cloud-operations}"
 
 find_repo_dir() {
-  local marker="$1"
-  shift
+  local repo_name="$1"
+  local marker="$2"
+  shift 2
   for candidate in "$@"; do
     if [[ -e "${candidate}/${marker}" ]]; then
       echo "${candidate}"
       return 0
     fi
   done
+  local found
+  found="$(find "${HOME}" /home/antigravity -maxdepth 4 -path "*/${repo_name}/${marker}" -print -quit 2>/dev/null || true)"
+  if [[ -n "${found}" ]]; then
+    local suffix="/${marker}"
+    echo "${found%${suffix}}"
+    return 0
+  fi
   return 1
 }
 
-TRANSLATE_DIR="$(find_repo_dir "src/legalpdf_translate/cloud_ops.py" \
+TRANSLATE_DIR="$(find_repo_dir "legalpdf_translate" "src/legalpdf_translate/cloud_ops.py" \
+  "/home/antigravity/Adel199223/legalpdf_translate" \
+  "${HOME}/Adel199223/legalpdf_translate" \
   "/workspace/legalpdf_translate" \
   "${HOME}/workspace/legalpdf_translate" \
   "${PWD}/legalpdf_translate" \
-  "${PWD}" || find_repo_dir "pyproject.toml" \
+  "${PWD}" \
+  || find_repo_dir "legalpdf_translate" "pyproject.toml" \
+  "/home/antigravity/Adel199223/legalpdf_translate" \
+  "${HOME}/Adel199223/legalpdf_translate" \
   "/workspace/legalpdf_translate" \
   "${HOME}/workspace/legalpdf_translate" \
   "${PWD}/legalpdf_translate" \
   "${PWD}" || true)"
 
-HONORARIOS_DIR="$(find_repo_dir "honorarios_app/web.py" \
+HONORARIOS_DIR="$(find_repo_dir "honorarios-interpreting" "honorarios_app/web.py" \
+  "/home/antigravity/Adel199223/honorarios-interpreting" \
+  "${HOME}/Adel199223/honorarios-interpreting" \
   "/workspace/honorarios-interpreting" \
   "${HOME}/workspace/honorarios-interpreting" \
   "${PWD}/honorarios-interpreting" \

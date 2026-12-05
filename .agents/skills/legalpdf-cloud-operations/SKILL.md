@@ -27,14 +27,15 @@ Enter **Development Mode** ONLY if the user explicitly asks for code changes, bu
 ## 2. Pre-Flight & Session Hydration
 
 1. Verify environment configuration without printing secret values (`LEGALPDF_CLOUD_OPS_KEY`, plus Gemini/OpenAI credentials via Network secrets or restricted env vars).
-2. Always ensure both attached repos are checked out to `feat/cloud-operations` and `LEGALPDF_HONORARIOS_REPO` points to `honorarios-interpreting`.
+2. Always run cloud CLI commands with the Python 3.11 cloud venv (`CLOUD_PY="${HOME}/.venv-cloud/bin/python"; [ -x "$CLOUD_PY" ] || CLOUD_PY=".venv-cloud/bin/python"`), ensure both attached repos are checked out to `feat/cloud-operations`, and ensure `LEGALPDF_HONORARIOS_REPO` points to `honorarios-interpreting`.
 3. Pull encrypted state from private Drive folder `LegalPDF-Cloud-Ops` (never `LegalPDF-Encrypted-Backups`), acquire a session lock, hydrate, and push lock immediately:
    ```bash
+   CLOUD_PY="${HOME}/.venv-cloud/bin/python"; [ -x "$CLOUD_PY" ] || CLOUD_PY=".venv-cloud/bin/python"
    SID="sess-$(date -u +%Y%m%d%H%M%S)"
-   python tooling/legalpdf_cloud_ops.py drive-pull --local-root /tmp/legalpdf_drive --include-inbox
-   python tooling/legalpdf_cloud_ops.py acquire-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
-   python tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
-   python tooling/legalpdf_cloud_ops.py hydrate \
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-pull --local-root /tmp/legalpdf_drive --include-inbox
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py acquire-lock --locks-dir /tmp/legalpdf_drive/locks --session-id "${SID}"
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py hydrate \
      --runtime-dir /tmp/legalpdf_cloud_session \
      --snapshot /tmp/legalpdf_drive/snapshot/cloud_ops_snapshot.lpdfcloud \
      --ops-dir /tmp/legalpdf_drive/ops \
