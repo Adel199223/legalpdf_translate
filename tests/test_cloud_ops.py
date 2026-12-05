@@ -984,3 +984,22 @@ def test_gdrive_plain_text_output_and_snapshot_update(tmp_path: Path, monkeypatc
     assert "inbox" in folders_created
     assert any(c[1:3] == ["mutate", "update"] and c[3] == "existing-snap-file-id" for c in cmds)
     assert res["verified_uploads"] == [{"path": "snapshot/cloud_ops_snapshot.lpdfcloud", "file_id": "existing-snap-file-id"}]
+
+
+def test_cli_strips_double_dash_and_cleanup_removes_out_prefixed_dirs(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rt = tmp_path / "rt_clean"
+    for name in ("appdata", "honorarios", "out_ar", "out_scan", "meta"):
+        (rt / name).mkdir(parents=True)
+    (rt / "hydration_state.json").write_text("{}", encoding="utf-8")
+
+    code = cloud_ops.main(["honorarios-status", "--runtime-dir", str(rt), "--"])
+    assert code == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["draft_only"] is True
+    assert status_out["send_allowed"] is False
+
+    cleaned = cleanup_session(rt)
+    assert "out_ar" in cleaned["removed"]
+    assert "out_scan" in cleaned["removed"]
+    assert not (rt / "out_ar").exists()
+    assert not (rt / "out_scan").exists()

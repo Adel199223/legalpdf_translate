@@ -787,11 +787,11 @@ def cleanup_session(runtime_dir: Path) -> dict[str, Any]:
     """Wipe temporary unencrypted session directories after Drive push confirmation."""
     root = runtime_dir.expanduser().resolve()
     removed: list[str] = []
-    for sub in ("appdata", "honorarios", "out", "meta", "inbox_tmp"):
-        target = root / sub
-        if target.exists():
-            shutil.rmtree(target)
-            removed.append(sub)
+    if root.is_dir():
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and (child.name in {"appdata", "honorarios", "out", "meta", "inbox_tmp"} or child.name.startswith("out")):
+                shutil.rmtree(child)
+                removed.append(child.name)
     state_file = root / "hydration_state.json"
     if state_file.is_file():
         state_file.unlink()
@@ -2067,10 +2067,11 @@ def main(argv: list[str] | None = None) -> int:
                 or (subcmd == "prepare" and (args.pending_dir is not None or args.locks_dir is not None))
             )
             key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file) if needs_key else None
+            forwarded_args = unknown[1:] if unknown and unknown[0] == "--" else unknown
             res = run_cloud_honorarios(
                 subcommand=subcmd,
                 runtime_dir=args.runtime_dir,
-                cli_args=unknown,
+                cli_args=forwarded_args,
                 ops_dir=args.ops_dir,
                 pending_dir=args.pending_dir,
                 locks_dir=args.locks_dir,
