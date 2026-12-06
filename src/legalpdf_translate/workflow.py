@@ -5210,7 +5210,13 @@ class TranslationWorkflow:
             return normalize_translation_provider(raw_provider).value
         return str(self._translation_provider or DEFAULT_TRANSLATION_PROVIDER)
 
-    def _checkpoint_v2_compat_kwargs(self, config: RunConfig, *, selected_page_count: int) -> dict[str, Any]:
+    def _checkpoint_v2_compat_kwargs(
+        self,
+        config: RunConfig,
+        *,
+        selected_page_count: int,
+        existing_state: RunState | None = None,
+    ) -> dict[str, Any]:
         """Compute identical v2 checkpoint compatibility fields for fresh init and resume preflight."""
         lang_key = config.target_lang.value
         glossary_digest = compute_glossary_compatibility_digest(
@@ -5235,6 +5241,14 @@ class TranslationWorkflow:
             quality_review_policy = f"gemini_structural_v1:semantic_{sem_policy}:v1"
         elif self._translation_protocol == "legal_blocks_v2":
             quality_review_policy = "legal_blocks_v2"
+        elif existing_state is not None:
+            existing_settings = existing_state.settings if isinstance(existing_state.settings, dict) else {}
+            if existing_settings.get("ordinary_semantic_audit_recipe") is not None:
+                quality_review_policy = "ordinary_semantic_audit_v1"
+            elif existing_settings.get("ordinary_semantic_audit_qualification") is not None:
+                quality_review_policy = "ordinary_semantic_audit_skipped_page_limit"
+            else:
+                quality_review_policy = "legacy_basic_v1"
         elif semantic_eligible_preview:
             quality_review_policy = (
                 "ordinary_semantic_audit_v1"
@@ -5273,7 +5287,11 @@ class TranslationWorkflow:
         if existing is None:
             existing = load_run_state(paths.run_state_path)
 
-        v2_compat = self._checkpoint_v2_compat_kwargs(config, selected_page_count=len(selected_pages))
+        v2_compat = self._checkpoint_v2_compat_kwargs(
+            config,
+            selected_page_count=len(selected_pages),
+            existing_state=existing if config.resume else None,
+        )
         glossary_digest = v2_compat["glossary_digest"]
         prompt_addendum_digest = v2_compat["prompt_addendum_digest"]
         quality_review_policy = v2_compat["quality_review_policy"]
@@ -5302,6 +5320,23 @@ class TranslationWorkflow:
                         "Checkpoint run directory mismatch. Start a new run with resume disabled."
                     )
 
+            frozen_completed_ordinary_audit = (
+                isinstance(existing.settings, dict)
+                and existing.settings.get("ordinary_semantic_audit_recipe") is not None
+                and int(existing.pending_count or 0) == 0
+                and int(existing.failed_count or 0) == 0
+                and all(
+                    str((existing.pages.get(str(p)) or {}).get("status", "")).strip().lower()
+                    == PageStatus.DONE.value
+                    for p in selected_pages
+                )
+            )
+            effective_glossary_digest = (
+                existing.settings.get("glossary_digest", glossary_digest)
+                if frozen_completed_ordinary_audit
+                else glossary_digest
+            )
+
             mismatch_reason = resume_incompatibility_reason(
                 existing,
                 config=config,
@@ -5322,7 +5357,7 @@ class TranslationWorkflow:
                 translation_protocol=self._translation_protocol,
                 translation_provider=self._translation_provider,
                 translation_model=self._translation_model,
-                glossary_digest=glossary_digest,
+                glossary_digest=effective_glossary_digest,
                 prompt_addendum_digest=prompt_addendum_digest,
                 quality_review_policy=quality_review_policy,
             )
@@ -5394,6 +5429,10 @@ class TranslationWorkflow:
         semantic_qualification = ({"version": "ordinary_semantic_audit_v1", "audit_not_run": "selected_page_limit",
             "selected_pages": list(selected_pages), "page_limit": 12}
             if semantic_eligible and len(selected_pages) > 12 else None)
+        fresh_v2 = self._checkpoint_v2_compat_kwargs(
+            config,
+            selected_page_count=len(selected_pages),
+        )
         state = new_run_state(
             config=config,
             paths=paths,
@@ -5408,12 +5447,12 @@ class TranslationWorkflow:
             primary_recipe=primary_recipe,
             semantic_recipe=semantic_recipe,
             semantic_qualification=semantic_qualification,
-            translation_protocol=self._translation_protocol,
-            translation_provider=self._translation_provider,
-            translation_model=self._translation_model,
-            glossary_digest=glossary_digest,
-            prompt_addendum_digest=prompt_addendum_digest,
-            quality_review_policy=quality_review_policy,
+            translation_protocol=fresh_v2["translation_protocol"],
+            translation_provider=fresh_v2["translation_provider"],
+            translation_model=fresh_v2["translation_model"],
+            glossary_digest=fresh_v2["glossary_digest"],
+            prompt_addendum_digest=fresh_v2["prompt_addendum_digest"],
+            quality_review_policy=fresh_v2["quality_review_policy"],
         )
         from .workflow_semantic_audit import capture_context
         capture_context(state=state, run_dir=paths.run_dir, context_text=context_text, context_hash=context_hash)
