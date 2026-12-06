@@ -1357,3 +1357,458 @@ def test_honorarios_manual_sent_status_update_persists_and_reconciles_safely(tmp
     )
     assert repeat["pending_ops"] == 0
     assert len(json.loads((win_h / "data" / "gmail-draft-log.json").read_text(encoding="utf-8"))) == 1
+
+
+def test_gmail_guard_intake_reply_draft_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cloud_ops.shutil, "which", lambda name: "/opt/antigravity/bin/gmail" if name == "gmail" else None)
+
+    for forbidden in (
+        ["mutate", "send", "--to", "x@example.invalid"],
+        ["mutate", "send-draft", "r-1"],
+        ["mutate", "reply", "--message", "m-1"],
+        ["mutate", "forward", "m-1", "x@example.invalid"],
+        ["mutate", "trash", "m-1"],
+        ["mutate", "delete-draft", "r-1"],
+        ["mutate", "archive", "m-1"],
+        ["mutate", "update-draft", "r-1"],
+        ["send", "--to", "x@example.invalid"],
+    ):
+        with pytest.raises(CloudOpsError, match="Forbidden Gmail CLI operation"):
+            cloud_ops._run_gmail(forbidden, runner=lambda *_a, **_k: pytest.fail("must not spawn subprocess"))
+
+    pdf_bytes = _create_digital_pdf(tmp_path / "source_src.pdf", [["Notificação Processo 201/26.0SYNTH"]]).read_bytes()
+    docx_path = tmp_path / "translated_AR.docx"
+    docx_path.write_bytes(b"PK\x03\x04synthetic-docx-content")
+
+    drafts_store: list[dict[str, Any]] = []
+    called_envs: list[dict[str, str]] = []
+    called_cmds: list[list[str]] = []
+
+    def _runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        called_cmds.append(cmd)
+        called_envs.append(dict(kwargs.get("env") or {}))
+        assert cmd[1:3] == ["--legacy-mode", "banned"]
+        sub = cmd[3:]
+        if sub[:2] == ["readonly", "search"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"messages": [{"id": "msg-intake-1"}]}), stderr="")
+        if sub[:2] == ["readonly", "get"] and sub[2] == "msg-intake-1":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "id": "msg-intake-1",
+                        "threadId": "thr-intake-1",
+                        "labelIds": ["INBOX"],
+                        "payload": {
+                            "headers": [
+                                {"name": "From", "value": "Tribunal Exemplo <court@example.invalid>"},
+                                {"name": "To", "value": "translator@example.invalid"},
+                                {"name": "Subject", "value": "Pedido de Tradução 201/26.0SYNTH"},
+                                {"name": "Date", "value": "Sun, 06 Dec 2026 09:00:00 +0000"},
+                            ],
+                            "parts": [
+                                {
+                                    "filename": "notificacao_201.pdf",
+                                    "mimeType": "application/pdf",
+                                    "body": {"attachmentId": "att-pdf-1", "size": len(pdf_bytes)},
+                                }
+                            ],
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        if sub[:2] == ["readonly", "download-attachment"]:
+            out_file = Path(sub[4])
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            out_file.write_bytes(pdf_bytes)
+            return subprocess.CompletedProcess(cmd, 0, stdout="Downloaded", stderr="")
+        if sub[:2] == ["readonly", "drafts"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"drafts": [{"id": d["id"]} for d in drafts_store]}),
+                stderr="",
+            )
+        if sub[:2] == ["readonly", "get-draft"]:
+            did = sub[2]
+            match = next((d for d in drafts_store if d["id"] == did), None)
+            if not match:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404 Not Found")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(match), stderr="")
+        if sub[:2] == ["mutate", "create-draft"]:
+            body_file = Path(sub[sub.index("--body-file") + 1])
+            body_text = body_file.read_text(encoding="utf-8")
+            assert "Bom dia," in body_text
+            assert "Envio em anexo a tradução solicitada." in body_text
+            assert "Synthetic Translator Name" in body_text
+            att_name = Path(sub[sub.index("--file") + 1]).name
+            draft_obj = {
+                "id": "r-reply-1",
+                "message": {
+                    "id": "m-reply-1",
+                    "threadId": "thr-intake-1",
+                    "labelIds": ["DRAFT"],
+                    "payload": {
+                        "headers": [
+                            {"name": "To", "value": "court@example.invalid"},
+                            {"name": "Subject", "value": "Re: Pedido de Tradução 201/26.0SYNTH"},
+                        ],
+                        "parts": [{"filename": att_name, "body": {"size": docx_path.stat().st_size}}],
+                    },
+                },
+            }
+            drafts_store.append(draft_obj)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(draft_obj), stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    rt = tmp_path / "rt_gmail"
+    (rt / "honorarios" / "config").mkdir(parents=True)
+    (rt / "honorarios" / "config" / "profile.json").write_text(
+        json.dumps({"name": "Synthetic Translator Name"}), encoding="utf-8"
+    )
+
+    listed = cloud_ops.gmail_intake_list(query="has:attachment", max_results=5, runner=_runner, sleep_fn=lambda _s: None)
+    assert listed["count"] == 1
+    assert listed["messages"][0]["attachments"][0]["is_translatable"] is True
+    assert all(env.get("AGY_UNATTENDED") == "1" for env in called_envs)
+
+    downloaded = cloud_ops.gmail_download_attachment(
+        runtime_dir=rt,
+        message_id="msg-intake-1",
+        runner=_runner,
+        sleep_fn=lambda _s: None,
+    )
+    assert Path(downloaded["local_path"]).is_file()
+    assert downloaded["sha256"] == cloud_ops._sha256_bytes(pdf_bytes)
+
+    reply1 = cloud_ops.gmail_create_translate_reply_draft(
+        runtime_dir=rt,
+        docx_path=docx_path,
+        message_id="msg-intake-1",
+        runner=_runner,
+        sleep_fn=lambda _s: None,
+    )
+    assert reply1["status"] == "created"
+    assert reply1["reused_existing_draft"] is False
+    assert reply1["draft_id"] == "r-reply-1"
+    assert reply1["verified_attachments"] == [docx_path.name]
+
+    # Retry must reuse existing draft instead of calling create-draft again
+    create_count_before = sum(1 for c in called_cmds if c[3:5] == ["mutate", "create-draft"])
+    reply2 = cloud_ops.gmail_create_translate_reply_draft(
+        runtime_dir=rt,
+        docx_path=docx_path,
+        message_id="msg-intake-1",
+        runner=_runner,
+        sleep_fn=lambda _s: None,
+    )
+    create_count_after = sum(1 for c in called_cmds if c[3:5] == ["mutate", "create-draft"])
+    assert create_count_after == create_count_before
+    assert reply2["status"] == "reused_existing_draft"
+    assert reply2["reused_existing_draft"] is True
+    assert reply2["draft_id"] == "r-reply-1"
+
+    cleaned = cleanup_session(rt)
+    assert "gmail_intake" in cleaned["removed"]
+    assert not (rt / "gmail_intake").exists()
+
+
+def test_gmail_honorarios_draft_dedup_sent_verification_and_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cloud_ops.shutil, "which", lambda name: "/opt/antigravity/bin/gmail" if name == "gmail" else None)
+    honorarios_repo = resolve_honorarios_repo_root()
+    assert honorarios_repo is not None
+    key = generate_trip_key()
+    snap = tmp_path / "snap.lpdfcld"
+    export_snapshot(output_path=snap, key_material=key, synthetic_test=True, honorarios_root=honorarios_repo)
+
+    ops_dir = tmp_path / "ops"
+    pending_dir = tmp_path / "pending"
+    deliverables_dir = tmp_path / "deliverables"
+    rt1 = tmp_path / "rt1"
+    hydrate_session(
+        runtime_dir=rt1,
+        snapshot_path=snap,
+        ops_dir=ops_dir,
+        pending_dir=pending_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+
+    def _prepare_case(case_no: str, date_str: str) -> dict[str, Any]:
+        intake_path = tmp_path / f"{case_no.replace('/', '_')}.json"
+        intake_path.write_text(
+            json.dumps(
+                {
+                    "case_number": case_no,
+                    "service_date": date_str,
+                    "service_date_source": "user_confirmed",
+                    "addressee": "Exmo. Sr. Procurador da República\nExample Court",
+                    "payment_entity": "Example Court",
+                    "service_entity": "Example Court",
+                    "service_entity_type": "court",
+                    "entities_differ": False,
+                    "service_place": "Example Court",
+                    "claim_interpreting": True,
+                    "claim_transport": False,
+                    "closing_city": "Example City",
+                    "closing_date": date_str,
+                    "recipient_email": "court@" + "tribunais.org.pt",
+                }
+            ),
+            encoding="utf-8",
+        )
+        res_prep = run_cloud_honorarios(
+            subcommand="prepare",
+            runtime_dir=rt1,
+            cli_args=["--intake", str(intake_path)],
+            pending_dir=pending_dir,
+            deliverables_dir=deliverables_dir,
+            key_material=key,
+            honorarios_repo=honorarios_repo,
+        )
+        assert res_prep["status"] == "prepared", res_prep
+        return res_prep
+
+    prep_verified = _prepare_case("211/26.0SYNTH", "2026-11-20")
+    prep_ambig = _prepare_case("212/26.0SYNTH", "2026-11-21")
+    prep_draft = _prepare_case("213/26.0SYNTH", "2026-11-22")
+    prep_missing = _prepare_case("214/26.0SYNTH", "2026-11-23")
+    prep_gen_only = _prepare_case("215/26.0SYNTH", "2026-11-24")
+
+    # Record prep_gen_only without creating a Gmail draft yet (generated_pdf_only)
+    run_cloud_honorarios(
+        subcommand="record-cloud-op",
+        runtime_dir=rt1,
+        cli_args=["--payload", prep_gen_only["handoffs"][0]["payload_path"], "--delivery-stage", "generated"],
+        ops_dir=ops_dir,
+        pending_dir=pending_dir,
+        deliverables_dir=deliverables_dir,
+        pending_operation_id=prep_gen_only["pending_operation_id"],
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+
+    drafts_db: dict[str, dict[str, Any]] = {}
+    sent_db: dict[str, tuple[dict[str, Any], dict[str, bytes]]] = {}
+    create_calls = 0
+
+    def _runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal create_calls
+        sub = cmd[3:]
+        if sub[:2] == ["readonly", "drafts"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"drafts": [{"id": did} for did in drafts_db]}),
+                stderr="",
+            )
+        if sub[:2] == ["readonly", "get-draft"]:
+            did = sub[2]
+            if did not in drafts_db:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="404 Not Found")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(drafts_db[did]), stderr="")
+        if sub[:2] == ["mutate", "create-draft"]:
+            create_calls += 1
+            to_val = sub[sub.index("--to") + 1]
+            subj_val = sub[sub.index("--subject") + 1]
+            att_path = Path(sub[sub.index("--file") + 1])
+            did = f"r-real-{create_calls}"
+            mid = f"m-real-{create_calls}"
+            tid = f"t-real-{create_calls}"
+            draft_obj = {
+                "id": did,
+                "message": {
+                    "id": mid,
+                    "threadId": tid,
+                    "labelIds": ["DRAFT"],
+                    "payload": {
+                        "headers": [
+                            {"name": "To", "value": to_val},
+                            {"name": "Subject", "value": subj_val},
+                        ],
+                        "parts": [{"filename": att_path.name, "body": {"size": att_path.stat().st_size}}],
+                    },
+                },
+            }
+            drafts_db[did] = draft_obj
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(draft_obj), stderr="")
+        if sub[:2] == ["readonly", "search"]:
+            rows = [{"id": mid} for mid in sent_db]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"messages": rows}), stderr="")
+        if sub[:2] == ["readonly", "get"]:
+            mid = sub[2]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(sent_db[mid][0]), stderr="")
+        if sub[:2] == ["readonly", "download-attachment"]:
+            mid, att_id, out_path = sub[2], sub[3], Path(sub[4])
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(sent_db[mid][1][att_id])
+            return subprocess.CompletedProcess(cmd, 0, stdout="Downloaded", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    created_drafts: list[dict[str, Any]] = []
+    for prep in (prep_verified, prep_ambig, prep_draft, prep_missing):
+        res = cloud_ops.gmail_create_honorarios_draft(
+            runtime_dir=rt1,
+            payload_path=Path(prep["handoffs"][0]["payload_path"]),
+            ops_dir=ops_dir,
+            pending_dir=pending_dir,
+            deliverables_dir=deliverables_dir,
+            pending_operation_id=prep["pending_operation_id"],
+            key_material=key,
+            honorarios_repo=honorarios_repo,
+            runner=_runner,
+            sleep_fn=lambda _s: None,
+        )
+        assert res["status"] == "created"
+        assert res["draft_id"].startswith("r-real-")
+        assert res["draft_only"] is True
+        assert res["send_allowed"] is False
+        created_drafts.append(res)
+
+    # Retrying gmail_create_honorarios_draft must reuse existing draft and not duplicate!
+    retried = cloud_ops.gmail_create_honorarios_draft(
+        runtime_dir=rt1,
+        payload_path=Path(prep_verified["handoffs"][0]["payload_path"]),
+        ops_dir=ops_dir,
+        deliverables_dir=deliverables_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+        runner=_runner,
+        sleep_fn=lambda _s: None,
+    )
+    assert retried["status"] == "reused_existing_draft"
+    assert retried["reused_existing_draft"] is True
+    assert retried["draft_id"] == created_drafts[0]["draft_id"]
+    assert create_calls == 4
+
+    # Simulate Gmail state before verification:
+    # 1) prep_verified sent with EXACT PDF bytes
+    ver_pdf_path = Path(prep_verified["items"][0]["pdf_path"])
+    drafts_db.pop(created_drafts[0]["draft_id"])
+    sent_db["sent-exact-211"] = (
+        {
+            "id": "sent-exact-211",
+            "threadId": created_drafts[0]["thread_id"],
+            "labelIds": ["SENT"],
+            "internalDate": str(int(1795600000 * 1000)),
+            "payload": {
+                "headers": [
+                    {"name": "To", "value": "court@tribunais.org.pt"},
+                    {"name": "Subject", "value": prep_verified["items"][0]["subject"]},
+                ],
+                "parts": [
+                    {
+                        "filename": ver_pdf_path.name,
+                        "mimeType": "application/pdf",
+                        "body": {"attachmentId": "att-sent-211", "size": ver_pdf_path.stat().st_size},
+                    }
+                ],
+            },
+        },
+        {"att-sent-211": ver_pdf_path.read_bytes()},
+    )
+    # 2) prep_ambig sent metadata match ONLY (different PDF bytes -> ambiguous)
+    ambig_pdf_path = Path(prep_ambig["items"][0]["pdf_path"])
+    drafts_db.pop(created_drafts[1]["draft_id"])
+    sent_db["sent-ambig-212"] = (
+        {
+            "id": "sent-ambig-212",
+            "threadId": created_drafts[1]["thread_id"],
+            "labelIds": ["SENT"],
+            "internalDate": str(int(1795600100 * 1000)),
+            "payload": {
+                "headers": [
+                    {"name": "To", "value": "court@tribunais.org.pt"},
+                    {"name": "Subject", "value": prep_ambig["items"][0]["subject"]},
+                ],
+                "parts": [
+                    {
+                        "filename": ambig_pdf_path.name,
+                        "mimeType": "application/pdf",
+                        "body": {"attachmentId": "att-ambig-212", "size": 12},
+                    }
+                ],
+            },
+        },
+        {"att-ambig-212": b"%PDF-altered"},
+    )
+    # 3) prep_draft still sits in drafts_db (`existing_gmail_draft`)
+    # 4) prep_missing vanished from drafts_db with NO Sent email (`missing_draft_unverified`)
+    drafts_db.pop(created_drafts[3]["draft_id"])
+
+    verified = cloud_ops.gmail_verify_sent(
+        runtime_dir=rt1,
+        apply=True,
+        ops_dir=ops_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+        runner=_runner,
+        sleep_fn=lambda _s: None,
+    )
+    by_case = {item["case_number"]: item for item in verified["items"]}
+    assert by_case["211/26.0SYNTH"]["verification_state"] == "independently_verified_sent"
+    assert by_case["211/26.0SYNTH"]["sent_message_id"] == "sent-exact-211"
+    assert by_case["212/26.0SYNTH"]["verification_state"] == "ambiguous_sent_candidate"
+    assert by_case["212/26.0SYNTH"]["ask_user_confirmation"] is True
+    assert by_case["213/26.0SYNTH"]["verification_state"] == "existing_gmail_draft"
+    assert by_case["214/26.0SYNTH"]["verification_state"] == "missing_draft_unverified"
+    assert by_case["215/26.0SYNTH"]["verification_state"] == "generated_pdf_only"
+    assert verified["counts"]["independently_verified_sent"] == 1
+    assert verified["counts"]["ambiguous_sent_candidate"] == 1
+    assert verified["counts"]["existing_gmail_draft"] == 1
+    assert verified["counts"]["missing_draft_unverified"] == 1
+    assert verified["counts"]["generated_pdf_only"] == 1
+
+    # Fresh session hydrates exact verified_sent status while keeping ambiguous/missing drafts active (not sent)
+    rt2 = tmp_path / "rt2"
+    hydrate_session(
+        runtime_dir=rt2,
+        snapshot_path=snap,
+        ops_dir=ops_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    rt2_log = {row["case_number"]: row for row in json.loads((rt2 / "honorarios" / "data" / "gmail-draft-log.json").read_text(encoding="utf-8"))}
+    assert rt2_log["211/26.0SYNTH"]["status"] == "sent"
+    assert rt2_log["211/26.0SYNTH"]["verification_method"] == "gmail_sent_exact_attachments"
+    assert rt2_log["212/26.0SYNTH"]["status"] == "active"
+    assert rt2_log["214/26.0SYNTH"]["status"] == "active"
+
+    # Reconcile back into isolated Windows storage idempotently
+    win_h = tmp_path / "win_h_gmail"
+    (win_h / "data").mkdir(parents=True)
+    (win_h / "data" / "duplicate-index.json").write_text("[]", encoding="utf-8")
+    (win_h / "data" / "gmail-draft-log.json").write_text("[]", encoding="utf-8")
+    rec_applied = reconcile_return(
+        ops_dir=ops_dir,
+        key_material=key,
+        translate_appdata_dir=tmp_path / "win_t_gmail",
+        honorarios_root=win_h,
+        deliverables_dir=deliverables_dir,
+        deliverables_dest=tmp_path / "win_deliv_gmail",
+        apply=True,
+        honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
+    )
+    assert rec_applied["status"] == "applied"
+    win_log = {row["case_number"]: row for row in json.loads((win_h / "data" / "gmail-draft-log.json").read_text(encoding="utf-8"))}
+    assert win_log["211/26.0SYNTH"]["status"] == "sent"
+    assert win_log["211/26.0SYNTH"]["sent_message_id"] == "sent-exact-211"
+    assert win_log["212/26.0SYNTH"]["status"] == "active"
+    assert win_log["214/26.0SYNTH"]["status"] == "active"
+    repeat_rec = reconcile_return(
+        ops_dir=ops_dir,
+        key_material=key,
+        translate_appdata_dir=tmp_path / "win_t_gmail",
+        honorarios_root=win_h,
+        deliverables_dir=deliverables_dir,
+        deliverables_dest=tmp_path / "win_deliv_gmail",
+        apply=True,
+        honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
+    )
+    assert repeat_rec["pending_ops"] == 0

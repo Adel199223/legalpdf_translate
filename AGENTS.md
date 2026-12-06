@@ -18,7 +18,8 @@ Quick guardrails for coding agents (Antigravity and other coding agents) working
 - Development UI review mode: browser `mode=shadow` with isolated app data
 
 ## Remote Agents / Cloud Operational Auto-Routing
-- When running inside Antigravity Remote Agents / Linux cloud (`/home/antigravity` or `.venv-cloud`), automatically treat natural-language translation, OCR, Honorários fee-request, shared-transport, history/duplicate lookup, and deliverable-retrieval requests as **Operational Mode** via `.agents/skills/legalpdf-cloud-operations/SKILL.md` (`tooling/legalpdf_cloud_ops.py`) — even when the user does not mention a skill name, slash command, or CLI flags.
+- When running inside Antigravity Remote Agents / Linux cloud (`/home/antigravity` or `.venv-cloud`), automatically treat natural-language translation, OCR, Gmail inbox inspection/attachment intake, threaded court translation reply drafts, Honorários fee-request preparation + verified unsent Gmail drafting, sent-email verification/reconciliation, shared-transport, history/duplicate lookup, and deliverable-retrieval requests as **Operational Mode** via `.agents/skills/legalpdf-cloud-operations/SKILL.md` (`tooling/legalpdf_cloud_ops.py`) — even when the user does not mention a skill name, slash command, or CLI flags.
+- Enforce **strict draft-only Gmail boundaries** (`draft_only: true`, `send_allowed: false`, `AGY_UNATTENDED=1`): NEVER send, reply-send, forward, react, trash, or delete emails/drafts, NEVER modify unrelated drafts, and ask before archiving or updating existing drafts.
 - Never modify source code, run software test suites, or create Git commits for routine professional requests unless the user explicitly asks for development/fixes.
 - Ask questions ONLY when genuinely required by Honorários clarification gates or safety blockers.
 

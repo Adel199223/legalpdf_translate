@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+from collections import Counter
 import concurrent.futures
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
+from email.header import decode_header, make_header
+from email.utils import getaddresses, parsedate_to_datetime
 import hashlib
 import io
 import json
@@ -24,6 +27,7 @@ import time
 from typing import Any, Callable, Mapping
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
+from zoneinfo import ZoneInfo
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -58,6 +62,22 @@ _DOCX_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _SYNTHETIC_CASE_RE = re.compile(r"(?:SYNTH|TSTXX|SMOKE)\b", re.IGNORECASE)
 _DRIVE_FOLDER_CACHE_FILENAME = ".drive_folder_cache.json"
 _DRIVE_SYNC_STATE_FILENAME = ".drive_sync_state.json"
+_GMAIL_ALLOWED_READONLY = frozenset(
+    {
+        "search",
+        "read",
+        "get",
+        "threads",
+        "get-thread",
+        "drafts",
+        "get-draft",
+        "download-attachment",
+        "labels",
+    }
+)
+_GMAIL_TRANSLATABLE_SUFFIXES = frozenset({".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"})
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_GMAIL_DRAFTS_URL = "https://mail.google.com/mail/u/0/#drafts"
 
 _FORBIDDEN_KEY_PATH_TOKENS = (
     "legalpdf-recovery-key",
@@ -827,7 +847,10 @@ def cleanup_session(runtime_dir: Path) -> dict[str, Any]:
     removed: list[str] = []
     if root.is_dir():
         for child in sorted(root.iterdir()):
-            if child.is_dir() and (child.name in {"appdata", "honorarios", "out", "meta", "inbox_tmp"} or child.name.startswith("out")):
+            if child.is_dir() and (
+                child.name in {"appdata", "honorarios", "out", "meta", "inbox_tmp", "gmail_intake"}
+                or child.name.startswith("out")
+            ):
                 shutil.rmtree(child)
                 removed.append(child.name)
     state_file = root / "hydration_state.json"
@@ -1139,6 +1162,8 @@ def run_cloud_translate(
     max_pages: int | None = None,
     workers: int | None = None,
     render_preview: bool = False,
+    source_message_id: str = "",
+    source_thread_id: str = "",
     workflow_factory: Callable[..., Any] = TranslationWorkflow,
 ) -> dict[str, Any]:
     """Run the actual LegalPDF Translate pipeline using hydrated settings and record encrypted op state."""
@@ -1271,6 +1296,10 @@ def run_cloud_translate(
             "rtl_verified": ooxml["rtl_verified"],
             "reconciled_job_row": job_row,
         }
+        if str(source_message_id or "").strip():
+            op_payload["source_message_id"] = str(source_message_id).strip()
+        if str(source_thread_id or "").strip():
+            op_payload["source_thread_id"] = str(source_thread_id).strip()
         op_record_path = _write_op_record(ops_dir.expanduser().resolve(), op_payload, key_material=key_material)
 
     return {
@@ -1289,6 +1318,8 @@ def run_cloud_translate(
         "quality_risk_score": job_row["quality_risk_score"],
         "preview_rendered": preview_rendered,
         "preview_paths": preview_paths,
+        "source_message_id": str(source_message_id or "").strip(),
+        "source_thread_id": str(source_thread_id or "").strip(),
         "op_record_path": str(op_record_path) if op_record_path else "",
     }
 
@@ -1499,10 +1530,22 @@ def run_cloud_honorarios(
         if not key_material:
             raise CloudOpsError("key_material is required when recording Honorários status updates.")
         stage = str(result.get("cloud_delivery_stage") or "").strip().lower()
-        if stage == "sent" or stage not in {"prepared", "drafted", "submitted", "manual_sent"}:
+        if stage == "sent" or stage not in {"prepared", "drafted", "submitted", "manual_sent", "verified_sent"}:
             raise CloudOpsError(f"Unsupported or forbidden cloud delivery stage '{stage}' during status update.")
         if stage == "manual_sent" and result.get("user_confirmed_sent") is not True:
             raise CloudOpsError("Cannot persist manual_sent operation without explicit user confirmation.")
+        if stage == "verified_sent":
+            hashes = result.get("sent_attachment_sha256") or []
+            if (
+                result.get("verification_method") != "gmail_sent_exact_attachments"
+                or not str(result.get("sent_message_id") or "").strip()
+                or not str(result.get("sent_thread_id") or "").strip()
+                or not str(result.get("sent_at") or "").strip()
+                or not isinstance(hashes, list)
+                or not hashes
+                or any(not _SHA256_HEX_RE.fullmatch(str(h or "")) for h in hashes)
+            ):
+                raise CloudOpsError("Cannot persist verified_sent operation without complete exact Gmail Sent proof.")
         op_id = f"hon-{_utc_stamp()}-{secrets.token_hex(4)}"
         op_payload = {
             "schema_version": 1,
@@ -1515,6 +1558,12 @@ def run_cloud_honorarios(
             "user_confirmed_sent": bool(result.get("user_confirmed_sent")),
             "draft_id": result["draft_id"],
             "message_id": result["message_id"],
+            "verification_method": str(result.get("verification_method") or ""),
+            "sent_message_id": str(result.get("sent_message_id") or ""),
+            "sent_thread_id": str(result.get("sent_thread_id") or ""),
+            "sent_at": str(result.get("sent_at") or ""),
+            "sent_date": str(result.get("sent_date") or ""),
+            "sent_attachment_sha256": list(result.get("sent_attachment_sha256") or []),
             "duplicate_index_entries": result.get("duplicate_index_entries") or [],
             "draft_log_entries": result.get("draft_log_entries") or [],
             "deliverables": [],
@@ -2059,6 +2108,23 @@ def reconcile_return(
                     f"Operation {op_id} claims cloud_delivery_stage='manual_sent' without explicit user confirmation."
                 )
                 continue
+            if stage == "verified_sent":
+                sent_hashes = payload.get("sent_attachment_sha256")
+                valid_hashes = (
+                    isinstance(sent_hashes, list)
+                    and len(sent_hashes) > 0
+                    and all(_SHA256_HEX_RE.fullmatch(str(h or "")) for h in sent_hashes)
+                )
+                if not (
+                    payload.get("action") == "status_update"
+                    and payload.get("verification_method") == "gmail_sent_exact_attachments"
+                    and str(payload.get("sent_message_id") or "").strip()
+                    and valid_hashes
+                ):
+                    conflicts.append(
+                        f"Operation {op_id} claims cloud_delivery_stage='verified_sent' without exact Gmail attachment proof."
+                    )
+                    continue
             resolved_deliverables = deliverables_dir.expanduser().resolve() if deliverables_dir else None
             for d_entry in payload.get("deliverables") or []:
                 filename = str(d_entry.get("filename") or "").strip()
@@ -2183,6 +2249,1264 @@ def reconcile_return(
     return result
 
 
+def _run_gmail(
+    args: list[str],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a strictly allowlisted draft-only / read-only `gmail` CLI command."""
+    if not args:
+        raise CloudOpsError("Gmail CLI arguments cannot be empty.")
+    ns = str(args[0] or "").strip().lower()
+    subcmd = str(args[1] or "").strip().lower() if len(args) > 1 else ""
+    allowed = (
+        (ns == "readonly" and subcmd in _GMAIL_ALLOWED_READONLY)
+        or (ns == "mutate" and subcmd == "create-draft")
+        or (ns == "auth" and subcmd == "status")
+    )
+    if not allowed:
+        raise CloudOpsError(
+            f"Forbidden Gmail CLI operation under LegalPDF draft-only policy: {' '.join(str(x) for x in args[:2])}."
+        )
+
+    exe = shutil.which("gmail")
+    if not exe:
+        for candidate in (
+            Path("/opt/antigravity/bin/gmail"),
+            Path.home() / ".gemini" / "antigravity" / "bin" / "gmail",
+        ):
+            if candidate.is_file():
+                exe = str(candidate)
+                break
+    if not exe:
+        raise CloudOpsError("Antigravity `gmail` CLI is not installed or not on PATH.")
+
+    cmd = [exe, "--legacy-mode", "banned", *args]
+    child_env = {**os.environ, "AGY_UNATTENDED": "1"}
+    last_proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(3):
+        last_proc = runner(cmd, capture_output=True, text=True, check=False, timeout=60, env=child_env)
+        if last_proc.returncode == 0:
+            return last_proc
+        err_text = f"{last_proc.stderr or ''}\n{last_proc.stdout or ''}".lower()
+        transient = any(tok in err_text for tok in ("ratelimitexceeded", "quota exceeded", " 429", " 500", " 502", " 503", " 504"))
+        if not transient or attempt == 2:
+            return last_proc
+        sleep_fn(float(1 << attempt))
+    assert last_proc is not None
+    return last_proc
+
+
+def _decode_rfc2047(raw: Any) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return str(make_header(decode_header(re.sub(r"\r?\n[ \t]+", " ", text)))).strip()
+    except (ValueError, LookupError):
+        return text
+
+
+def _normalize_email_set(raw: Any) -> tuple[str, ...]:
+    text = str(raw or "").strip()
+    if not text:
+        return ()
+    parsed = [addr.strip().casefold() for _, addr in getaddresses([text]) if "@" in addr]
+    if parsed:
+        return tuple(sorted(set(parsed)))
+    return tuple(sorted({part.strip().casefold() for part in text.split(",") if "@" in part}))
+
+
+def _normalize_subject_text(raw: Any) -> str:
+    return " ".join(_decode_rfc2047(raw).split()).casefold()
+
+
+def _parse_gmail_json(stdout: str) -> Any | None:
+    raw = str(stdout or "").strip()
+    if not raw:
+        return None
+    if raw[0] in {"{", "["}:
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
+def _parse_gmail_headers(payload: Mapping[str, Any]) -> dict[str, str]:
+    headers_obj = payload.get("headers")
+    result: dict[str, str] = {}
+    if isinstance(headers_obj, list):
+        for row in headers_obj:
+            if isinstance(row, Mapping):
+                name = str(row.get("name") or "").strip().casefold()
+                if name and name not in result:
+                    result[name] = _decode_rfc2047(row.get("value"))
+    elif isinstance(headers_obj, Mapping):
+        for key, value in headers_obj.items():
+            name = str(key or "").strip().casefold()
+            if name:
+                result[name] = _decode_rfc2047(value)
+    return result
+
+
+def _extract_gmail_attachments(msg_obj: Mapping[str, Any]) -> list[dict[str, Any]]:
+    collected: list[dict[str, Any]] = []
+    raw_flat = msg_obj.get("attachments")
+    if isinstance(raw_flat, list):
+        for item in raw_flat:
+            if not isinstance(item, Mapping):
+                continue
+            fname = str(item.get("filename") or item.get("name") or "").strip()
+            att_id = str(item.get("attachmentId") or item.get("attachment_id") or item.get("id") or "").strip()
+            mime = str(item.get("mimeType") or item.get("mime_type") or "").strip()
+            size = int(item.get("size") or 0)
+            if fname or att_id:
+                suffix = Path(fname).suffix.lower() if fname else ""
+                collected.append(
+                    {
+                        "filename": fname,
+                        "attachment_id": att_id,
+                        "mime_type": mime,
+                        "size": size,
+                        "is_translatable": suffix in _GMAIL_TRANSLATABLE_SUFFIXES,
+                        "inline_data_b64": str(item.get("data") or ""),
+                    }
+                )
+
+    payload = msg_obj.get("payload")
+    if isinstance(payload, Mapping):
+        stack: list[Mapping[str, Any]] = [payload]
+        seen = 0
+        while stack and seen < 256:
+            part = stack.pop()
+            seen += 1
+            children = part.get("parts") or []
+            if isinstance(children, list) and children:
+                stack.extend(child for child in reversed(children) if isinstance(child, Mapping))
+            filename = str(part.get("filename") or "").strip()
+            p_headers = _parse_gmail_headers(part)
+            disp = p_headers.get("content-disposition", "").casefold()
+            if filename or disp.startswith("attachment"):
+                body = part.get("body") if isinstance(part.get("body"), Mapping) else {}
+                att_id = str(body.get("attachmentId") or part.get("attachmentId") or "").strip()
+                mime = str(part.get("mimeType") or "").strip()
+                size = int(body.get("size") or part.get("size") or 0)
+                inline_data = str(body.get("data") or "")
+                suffix = Path(filename).suffix.lower() if filename else ""
+                collected.append(
+                    {
+                        "filename": filename,
+                        "attachment_id": att_id,
+                        "mime_type": mime,
+                        "size": size,
+                        "is_translatable": suffix in _GMAIL_TRANSLATABLE_SUFFIXES,
+                        "inline_data_b64": inline_data,
+                    }
+                )
+    return collected
+
+
+def _public_attachment_meta(item: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "filename": str(item.get("filename") or ""),
+        "attachment_id": str(item.get("attachment_id") or ""),
+        "mime_type": str(item.get("mime_type") or ""),
+        "size": int(item.get("size") or 0),
+        "is_translatable": bool(item.get("is_translatable")),
+    }
+
+
+def _extract_gmail_message_meta(msg_obj: Mapping[str, Any], *, include_inline_data: bool = False) -> dict[str, Any]:
+    payload = msg_obj.get("payload") if isinstance(msg_obj.get("payload"), Mapping) else {}
+    headers = _parse_gmail_headers(payload)
+    labels_raw = msg_obj.get("labelIds") if isinstance(msg_obj.get("labelIds"), list) else msg_obj.get("labels")
+    labels = [str(label) for label in (labels_raw or []) if str(label or "").strip()]
+    raw_atts = _extract_gmail_attachments(msg_obj)
+    attachments = raw_atts if include_inline_data else [_public_attachment_meta(att) for att in raw_atts]
+    return {
+        "message_id": str(msg_obj.get("id") or msg_obj.get("message_id") or msg_obj.get("messageId") or "").strip(),
+        "thread_id": str(msg_obj.get("threadId") or msg_obj.get("thread_id") or "").strip(),
+        "labels": labels,
+        "internal_date": str(msg_obj.get("internalDate") or msg_obj.get("internal_date") or "").strip(),
+        "from": _decode_rfc2047(headers.get("from") or msg_obj.get("from") or ""),
+        "to": _decode_rfc2047(headers.get("to") or msg_obj.get("to") or ""),
+        "cc": _decode_rfc2047(headers.get("cc") or msg_obj.get("cc") or ""),
+        "bcc": _decode_rfc2047(headers.get("bcc") or msg_obj.get("bcc") or ""),
+        "subject": _decode_rfc2047(headers.get("subject") or msg_obj.get("subject") or ""),
+        "date": _decode_rfc2047(headers.get("date") or msg_obj.get("date") or ""),
+        "attachments": attachments,
+    }
+
+
+def _extract_search_message_ids(stdout: str) -> list[str]:
+    parsed = _parse_gmail_json(stdout)
+    rows: list[Any] = []
+    if isinstance(parsed, dict):
+        for key in ("messages", "results", "items"):
+            if isinstance(parsed.get(key), list):
+                rows = parsed[key]
+                break
+    elif isinstance(parsed, list):
+        rows = parsed
+    ids: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        mid = str(row.get("id") or row.get("message_id") or row.get("messageId") or "").strip() if isinstance(row, Mapping) else str(row or "").strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            ids.append(mid)
+    if ids or parsed is not None:
+        return ids
+    for line in str(stdout or "").splitlines():
+        m = re.search(r"\b(?:ID|id):\s*([A-Za-z0-9_-]{6,})\b", line) or re.match(r"^\s*([A-Za-z0-9_-]{10,})\b", line)
+        if m and m.group(1) not in seen:
+            seen.add(m.group(1))
+            ids.append(m.group(1))
+    return ids
+
+
+def _extract_draft_list_ids(stdout: str) -> list[str]:
+    parsed = _parse_gmail_json(stdout)
+    rows: list[Any] = []
+    if isinstance(parsed, dict):
+        for key in ("drafts", "results", "items"):
+            if isinstance(parsed.get(key), list):
+                rows = parsed[key]
+                break
+    elif isinstance(parsed, list):
+        rows = parsed
+    ids: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        did = str(row.get("id") or row.get("draft_id") or row.get("draftId") or "").strip() if isinstance(row, Mapping) else str(row or "").strip()
+        if did and did not in seen:
+            seen.add(did)
+            ids.append(did)
+    if ids or parsed is not None:
+        return ids
+    for line in str(stdout or "").splitlines():
+        m = re.search(r"\b(r[-A-Za-z0-9_]{3,})\b", line)
+        if m and m.group(1) not in seen:
+            seen.add(m.group(1))
+            ids.append(m.group(1))
+    return ids
+
+
+def _extract_created_draft_ids(stdout: str) -> dict[str, str]:
+    parsed = _parse_gmail_json(stdout)
+    if isinstance(parsed, Mapping):
+        msg = parsed.get("message") if isinstance(parsed.get("message"), Mapping) else {}
+        return {
+            "draft_id": str(parsed.get("draft_id") or parsed.get("draftId") or parsed.get("id") or "").strip(),
+            "message_id": str(parsed.get("message_id") or parsed.get("messageId") or msg.get("id") or "").strip(),
+            "thread_id": str(parsed.get("thread_id") or parsed.get("threadId") or msg.get("threadId") or msg.get("thread_id") or "").strip(),
+        }
+    text = str(stdout or "")
+    draft_match = re.search(r"(?:draft\s*id|draft_id|created draft[^:\n]*|id)\s*[:=]\s*([A-Za-z0-9_:-]+)", text, re.IGNORECASE)
+    msg_match = re.search(r"(?:message\s*id|message_id)\s*[:=]\s*([A-Za-z0-9_:-]+)", text, re.IGNORECASE)
+    thread_match = re.search(r"(?:thread\s*id|thread_id)\s*[:=]\s*([A-Za-z0-9_:-]+)", text, re.IGNORECASE)
+    return {
+        "draft_id": draft_match.group(1).strip() if draft_match else "",
+        "message_id": msg_match.group(1).strip() if msg_match else "",
+        "thread_id": thread_match.group(1).strip() if thread_match else "",
+    }
+
+
+def _extract_gmail_draft_details(draft_obj: Mapping[str, Any]) -> dict[str, Any]:
+    msg = draft_obj.get("message") if isinstance(draft_obj.get("message"), Mapping) else draft_obj
+    meta = _extract_gmail_message_meta(msg)
+    draft_id = str(draft_obj.get("id") or draft_obj.get("draft_id") or draft_obj.get("draftId") or "").strip()
+    if not meta["to"] and draft_obj.get("to"):
+        meta["to"] = _decode_rfc2047(draft_obj.get("to"))
+    if not meta["subject"] and draft_obj.get("subject"):
+        meta["subject"] = _decode_rfc2047(draft_obj.get("subject"))
+    if not meta["thread_id"] and (draft_obj.get("threadId") or draft_obj.get("thread_id")):
+        meta["thread_id"] = str(draft_obj.get("threadId") or draft_obj.get("thread_id") or "").strip()
+    if not meta["attachments"] and isinstance(draft_obj.get("attachments"), list):
+        meta["attachments"] = [_public_attachment_meta(att) for att in _extract_gmail_attachments(draft_obj)]
+    return {"draft_id": draft_id, **meta}
+
+
+def _verify_created_gmail_draft(
+    *,
+    draft_id: str,
+    expected_attachments: list[Path],
+    expected_to: str = "",
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    if not draft_id:
+        raise CloudOpsError("Gmail create-draft succeeded without returning a draft_id.")
+    proc = _run_gmail(["readonly", "get-draft", draft_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+    if proc.returncode != 0:
+        raise CloudOpsError(f"Unable to verify created Gmail draft '{draft_id}': {proc.stderr or proc.stdout}")
+    parsed = _parse_gmail_json(proc.stdout)
+    if not isinstance(parsed, Mapping):
+        raise CloudOpsError(f"Gmail `readonly get-draft {draft_id} --json` returned unexpected non-JSON output.")
+    details = _extract_gmail_draft_details(parsed)
+    labels_upper = {str(lbl).upper() for lbl in details["labels"]}
+    if "SENT" in labels_upper:
+        raise CloudOpsError(f"Gmail draft '{draft_id}' unexpectedly reports SENT label; refusing unverified draft.")
+    if expected_to and details["to"] and _normalize_email_set(expected_to) != _normalize_email_set(details["to"]):
+        raise CloudOpsError(f"Verified Gmail draft '{draft_id}' recipient mismatch.")
+    actual_basenames = {Path(str(att.get("filename") or "")).name.casefold() for att in details["attachments"] if att.get("filename")}
+    expected_basenames = [p.name for p in expected_attachments]
+    missing = [name for name in expected_basenames if name.casefold() not in actual_basenames]
+    if missing:
+        raise CloudOpsError(
+            f"Verified Gmail draft '{draft_id}' is missing expected attachment(s): {', '.join(missing)}."
+        )
+    return details
+
+
+def _find_matching_existing_draft(
+    *,
+    expected_attachments: list[Path],
+    to: str = "",
+    subject: str = "",
+    thread_id: str = "",
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any] | None:
+    proc = _run_gmail(["readonly", "drafts", "--max", "50", "--json"], runner=runner, sleep_fn=sleep_fn)
+    if proc.returncode != 0:
+        raise CloudOpsError(f"`gmail readonly drafts` failed during duplicate check: {proc.stderr or proc.stdout}")
+    draft_ids = _extract_draft_list_ids(proc.stdout)
+    if not draft_ids:
+        return None
+    expected_to_set = _normalize_email_set(to)
+    expected_subj_norm = _normalize_subject_text(subject)
+    expected_basenames = sorted(p.name.casefold() for p in expected_attachments)
+    for did in draft_ids:
+        get_proc = _run_gmail(["readonly", "get-draft", did, "--json"], runner=runner, sleep_fn=sleep_fn)
+        if get_proc.returncode != 0:
+            continue
+        parsed = _parse_gmail_json(get_proc.stdout)
+        if not isinstance(parsed, Mapping):
+            continue
+        details = _extract_gmail_draft_details(parsed)
+        labels_upper = {str(lbl).upper() for lbl in details["labels"]}
+        if "SENT" in labels_upper:
+            continue
+        if labels_upper and "DRAFT" not in labels_upper:
+            continue
+        draft_basenames = sorted(
+            Path(str(att.get("filename") or "")).name.casefold()
+            for att in details["attachments"]
+            if att.get("filename")
+        )
+        if draft_basenames != expected_basenames:
+            continue
+        if thread_id and details["thread_id"] == thread_id:
+            return details
+        if expected_to_set and _normalize_email_set(details["to"]) != expected_to_set:
+            continue
+        if expected_subj_norm and _normalize_subject_text(details["subject"]) != expected_subj_norm:
+            continue
+        if expected_to_set or thread_id:
+            return details
+    return None
+
+
+def _resolve_hydrated_translator_name(runtime_dir: Path) -> str:
+    root = runtime_dir.expanduser().resolve()
+    profile_file = root / "honorarios" / "config" / "profile.json"
+    if profile_file.is_file():
+        prof = _load_json_dict(profile_file)
+        for key in ("translator_name", "name", "full_name"):
+            val = str(prof.get(key) or "").strip()
+            if val:
+                return val
+    profiles_file = root / "honorarios" / "config" / "profiles.local.json"
+    if profiles_file.is_file():
+        data = _load_json_dict(profiles_file)
+        active_id = str(data.get("active_profile_id") or data.get("primary_profile_id") or "").strip()
+        rows = data.get("profiles") if isinstance(data.get("profiles"), list) else []
+        for row in rows:
+            if isinstance(row, Mapping) and (not active_id or str(row.get("id") or "") == active_id):
+                for key in ("translator_name", "name", "full_name"):
+                    val = str(row.get(key) or "").strip()
+                    if val:
+                        return val
+    t_settings = _load_json_dict(root / "appdata" / "LegalPDFTranslate" / "settings.json")
+    primary_id = str(t_settings.get("primary_profile_id") or "").strip()
+    for row in (t_settings.get("profiles") or []) if isinstance(t_settings.get("profiles"), list) else []:
+        if isinstance(row, Mapping) and (not primary_id or str(row.get("id") or "") == primary_id):
+            val = str(row.get("full_name") or row.get("name") or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def _build_translate_reply_body(
+    *,
+    include_honorarios: bool,
+    include_oath: bool,
+    translator_name: str,
+) -> str:
+    second_line = (
+        "Envio em anexo a tradução solicitada e o requerimento de honorários."
+        if include_honorarios
+        else "Envio em anexo a tradução solicitada."
+    )
+    lines = ["Bom dia,", "", second_line]
+    if include_oath:
+        lines.extend(["", "Junto também o termo de compromisso."])
+    lines.extend(
+        [
+            "",
+            "Estou à disposição para quaisquer esclarecimentos adicionais que se façam necessários.",
+            "",
+            "Atenciosamente,",
+        ]
+    )
+    if str(translator_name or "").strip():
+        lines.append(str(translator_name).strip())
+    return "\n".join(lines) + "\n"
+
+
+def _safe_attachment_filename(raw_name: str) -> str:
+    candidate = Path(str(raw_name or "").replace("\\", "/")).name.strip()
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", candidate).strip(". ")
+    if not cleaned:
+        raise CloudOpsError("Attachment filename is empty or invalid.")
+    return cleaned
+
+
+def gmail_intake_list(
+    *,
+    query: str = "has:attachment newer_than:14d",
+    max_results: int = 10,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Search Gmail messages and return safe metadata plus translatable attachment info."""
+    bounded_max = max(1, min(50, int(max_results)))
+    search_args = ["readonly", "search", "--max", str(bounded_max), "--json", "--", str(query or "has:attachment newer_than:14d")]
+    search_proc = _run_gmail(search_args, runner=runner, sleep_fn=sleep_fn)
+    if search_proc.returncode != 0:
+        raise CloudOpsError(f"`gmail readonly search` failed: {search_proc.stderr or search_proc.stdout}")
+    msg_ids = _extract_search_message_ids(search_proc.stdout)
+    messages: list[dict[str, Any]] = []
+    for mid in msg_ids[:bounded_max]:
+        get_proc = _run_gmail(["readonly", "get", mid, "--json"], runner=runner, sleep_fn=sleep_fn)
+        if get_proc.returncode != 0:
+            raise CloudOpsError(f"`gmail readonly get {mid}` failed: {get_proc.stderr or get_proc.stdout}")
+        parsed = _parse_gmail_json(get_proc.stdout)
+        if isinstance(parsed, Mapping):
+            messages.append(_extract_gmail_message_meta(parsed))
+    return {
+        "status": "ok",
+        "query": str(query),
+        "count": len(messages),
+        "messages": messages,
+        "draft_only": True,
+        "send_allowed": False,
+    }
+
+
+def gmail_download_attachment(
+    *,
+    runtime_dir: Path,
+    message_id: str,
+    attachment_id: str = "",
+    filename: str = "",
+    outdir: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Download a PDF or image attachment from a Gmail message into isolated session storage."""
+    mid = str(message_id or "").strip()
+    if not mid:
+        raise CloudOpsError("message_id is required to download a Gmail attachment.")
+    get_proc = _run_gmail(["readonly", "get", mid, "--json"], runner=runner, sleep_fn=sleep_fn)
+    if get_proc.returncode != 0:
+        raise CloudOpsError(f"`gmail readonly get {mid}` failed: {get_proc.stderr or get_proc.stdout}")
+    parsed = _parse_gmail_json(get_proc.stdout)
+    if not isinstance(parsed, Mapping):
+        raise CloudOpsError(f"Gmail message '{mid}' returned non-JSON metadata.")
+    meta = _extract_gmail_message_meta(parsed, include_inline_data=True)
+    attachments = meta["attachments"]
+    if not attachments:
+        raise CloudOpsError(f"Gmail message '{mid}' contains no attachments.")
+
+    req_att_id = str(attachment_id or "").strip()
+    req_filename = str(filename or "").strip()
+    selected: dict[str, Any] | None = None
+    if req_att_id:
+        matches = [a for a in attachments if a["attachment_id"] == req_att_id]
+        if not matches:
+            raise CloudOpsError(f"Attachment ID '{req_att_id}' not found on message '{mid}'.")
+        selected = matches[0]
+    elif req_filename:
+        matches = [a for a in attachments if Path(a["filename"]).name.casefold() == Path(req_filename).name.casefold()]
+        if not matches:
+            raise CloudOpsError(f"Attachment filename '{req_filename}' not found on message '{mid}'.")
+        selected = matches[0]
+    else:
+        translatable = [a for a in attachments if a["is_translatable"]]
+        if len(translatable) == 1:
+            selected = translatable[0]
+        elif len(translatable) > 1:
+            names = ", ".join(a["filename"] or a["attachment_id"] for a in translatable)
+            raise CloudOpsError(f"Multiple translatable attachments found on '{mid}' ({names}). Specify --filename or --attachment-id.")
+        elif len(attachments) == 1:
+            selected = attachments[0]
+        else:
+            names = ", ".join(a["filename"] or a["attachment_id"] for a in attachments)
+            raise CloudOpsError(f"Multiple attachments found on '{mid}' ({names}). Specify --filename or --attachment-id.")
+
+    safe_name = _safe_attachment_filename(selected["filename"] or f"{mid}_{selected['attachment_id'] or 'attachment'}.bin")
+    target_dir = (
+        outdir.expanduser().resolve()
+        if outdir is not None
+        else (runtime_dir.expanduser().resolve() / "gmail_intake" / mid)
+    )
+    target_dir.mkdir(parents=True, exist_ok=True)
+    _chmod_owner_only(target_dir)
+    dest = (target_dir / safe_name).resolve()
+    if not dest.is_relative_to(target_dir):
+        raise CloudOpsError("Attachment output path escaped target directory.")
+
+    if selected["attachment_id"]:
+        dl_proc = _run_gmail(
+            ["readonly", "download-attachment", mid, selected["attachment_id"], str(dest)],
+            runner=runner,
+            sleep_fn=sleep_fn,
+        )
+        if dl_proc.returncode != 0 or not dest.is_file():
+            raise CloudOpsError(f"`gmail readonly download-attachment` failed for '{safe_name}': {dl_proc.stderr or dl_proc.stdout}")
+    elif selected.get("inline_data_b64"):
+        raw_b64 = selected["inline_data_b64"]
+        decoded = base64.b64decode(raw_b64 + "=" * (-len(raw_b64) % 4), altchars=b"-_")
+        _atomic_write_bytes(dest, decoded)
+    else:
+        raise CloudOpsError(f"Selected attachment '{safe_name}' has neither attachment_id nor inline payload.")
+
+    size_bytes = dest.stat().st_size
+    if size_bytes <= 0:
+        raise CloudOpsError(f"Downloaded attachment '{safe_name}' is empty.")
+    _chmod_owner_only(dest)
+    return {
+        "status": "downloaded",
+        "message_id": mid,
+        "thread_id": meta["thread_id"],
+        "from": meta["from"],
+        "to": meta["to"],
+        "subject": meta["subject"],
+        "date": meta["date"],
+        "filename": safe_name,
+        "attachment_id": selected["attachment_id"],
+        "local_path": str(dest),
+        "size_bytes": size_bytes,
+        "sha256": _sha256_file(dest),
+        "draft_only": True,
+        "send_allowed": False,
+    }
+
+
+def gmail_create_translate_reply_draft(
+    *,
+    runtime_dir: Path,
+    docx_path: Path,
+    message_id: str = "",
+    to: str = "",
+    subject: str = "",
+    extra_files: list[Path] | None = None,
+    include_honorarios: bool = False,
+    include_oath: bool = False,
+    translator_name: str = "",
+    body_file: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Create or reuse an unsent Gmail reply draft attaching translated DOCX output."""
+    root = runtime_dir.expanduser().resolve()
+    main_docx = docx_path.expanduser().resolve()
+    if not main_docx.is_file() or main_docx.stat().st_size <= 0:
+        raise CloudOpsError(f"Translated DOCX not found or empty: {main_docx}")
+    attachments: list[Path] = [main_docx]
+    for extra in extra_files or []:
+        resolved_extra = extra.expanduser().resolve()
+        if not resolved_extra.is_file() or resolved_extra.stat().st_size <= 0:
+            raise CloudOpsError(f"Additional attachment not found or empty: {resolved_extra}")
+        if resolved_extra not in attachments:
+            attachments.append(resolved_extra)
+
+    mid = str(message_id or "").strip()
+    resolved_to = str(to or "").strip()
+    resolved_subject = str(subject or "").strip()
+    thread_id = ""
+    if mid:
+        src_proc = _run_gmail(["readonly", "get", mid, "--json"], runner=runner, sleep_fn=sleep_fn)
+        if src_proc.returncode != 0:
+            raise CloudOpsError(f"Unable to inspect reply source message '{mid}': {src_proc.stderr or src_proc.stdout}")
+        src_parsed = _parse_gmail_json(src_proc.stdout)
+        if isinstance(src_parsed, Mapping):
+            src_meta = _extract_gmail_message_meta(src_parsed)
+            thread_id = src_meta["thread_id"]
+            if not resolved_to:
+                resolved_to = src_meta["from"]
+            if not resolved_subject and src_meta["subject"]:
+                resolved_subject = (
+                    src_meta["subject"]
+                    if src_meta["subject"].lower().startswith("re:")
+                    else f"Re: {src_meta['subject']}"
+                )
+    elif not resolved_to or not resolved_subject:
+        raise CloudOpsError("Provide either --message-id or both --to and --subject when creating a translation reply draft.")
+
+    existing = _find_matching_existing_draft(
+        expected_attachments=attachments,
+        to=resolved_to,
+        subject=resolved_subject,
+        thread_id=thread_id,
+        runner=runner,
+        sleep_fn=sleep_fn,
+    )
+    if existing is not None:
+        return {
+            "status": "reused_existing_draft",
+            "reused_existing_draft": True,
+            "draft_id": existing["draft_id"],
+            "message_id": existing["message_id"],
+            "thread_id": existing["thread_id"],
+            "to": existing["to"] or resolved_to,
+            "subject": existing["subject"] or resolved_subject,
+            "verified_attachments": [p.name for p in attachments],
+            "gmail_draft_url": _GMAIL_DRAFTS_URL,
+            "draft_only": True,
+            "send_allowed": False,
+        }
+
+    intake_dir = root / "gmail_intake"
+    intake_dir.mkdir(parents=True, exist_ok=True)
+    _chmod_owner_only(intake_dir)
+    if body_file is not None:
+        resolved_body = body_file.expanduser().resolve()
+        if not resolved_body.is_file():
+            raise CloudOpsError(f"Draft body file not found: {resolved_body}")
+        body_path = resolved_body
+    else:
+        sig_name = str(translator_name or "").strip() or _resolve_hydrated_translator_name(root)
+        body_text = _build_translate_reply_body(
+            include_honorarios=bool(include_honorarios),
+            include_oath=bool(include_oath),
+            translator_name=sig_name,
+        )
+        body_path = intake_dir / f"reply_body_{secrets.token_hex(6)}.txt"
+        _atomic_write_bytes(body_path, body_text.encode("utf-8"))
+        _chmod_owner_only(body_path)
+
+    cmd = ["mutate", "create-draft", "--json", "--body-file", str(body_path)]
+    if mid:
+        cmd.extend(["--message", mid])
+    if resolved_to:
+        cmd.extend(["--to", resolved_to])
+    if resolved_subject:
+        cmd.extend(["--subject", resolved_subject])
+    for att in attachments:
+        cmd.extend(["--file", str(att)])
+
+    created_proc = _run_gmail(cmd, runner=runner, sleep_fn=sleep_fn)
+    if created_proc.returncode != 0:
+        raise CloudOpsError(f"`gmail mutate create-draft` failed: {created_proc.stderr or created_proc.stdout}")
+    ids = _extract_created_draft_ids(created_proc.stdout)
+    verified = _verify_created_gmail_draft(
+        draft_id=ids["draft_id"],
+        expected_attachments=attachments,
+        expected_to=resolved_to,
+        runner=runner,
+        sleep_fn=sleep_fn,
+    )
+    return {
+        "status": "created",
+        "reused_existing_draft": False,
+        "draft_id": verified["draft_id"],
+        "message_id": verified["message_id"] or ids["message_id"],
+        "thread_id": verified["thread_id"] or ids["thread_id"],
+        "to": verified["to"] or resolved_to,
+        "subject": verified["subject"] or resolved_subject,
+        "verified_attachments": [p.name for p in attachments],
+        "gmail_draft_url": _GMAIL_DRAFTS_URL,
+        "draft_only": True,
+        "send_allowed": False,
+    }
+
+
+def gmail_create_honorarios_draft(
+    *,
+    runtime_dir: Path,
+    payload_path: Path,
+    ops_dir: Path | None = None,
+    pending_dir: Path | None = None,
+    deliverables_dir: Path | None = None,
+    pending_operation_id: str = "",
+    key_material: str | None = None,
+    honorarios_repo: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Create or reuse a verified unsent Gmail draft from a prepared Honorários payload."""
+    root = runtime_dir.expanduser().resolve()
+    resolved_payload = payload_path.expanduser().resolve()
+    if not resolved_payload.is_file():
+        raise CloudOpsError(f"Prepared Honorários draft payload not found: {resolved_payload}")
+    payload = _load_json_dict(resolved_payload)
+    if not payload or payload.get("draft_only") is not True or payload.get("send_allowed") is not False:
+        raise CloudOpsError("Prepared draft payload must enforce draft_only=true and send_allowed=false.")
+    create_args = payload.get("gmail_create_draft_args")
+    if not isinstance(create_args, Mapping):
+        raise CloudOpsError("Prepared draft payload is missing gmail_create_draft_args.")
+
+    to = str(create_args.get("to") or payload.get("to") or "").strip()
+    subject = str(create_args.get("subject") or payload.get("subject") or "").strip()
+    body = str(create_args.get("body") or payload.get("body") or "")
+    raw_files = create_args.get("attachment_files") or payload.get("attachment_files") or []
+    recorded_hashes = payload.get("attachment_sha256") if isinstance(payload.get("attachment_sha256"), Mapping) else {}
+    if not to or not subject or not body.strip() or not isinstance(raw_files, list) or not raw_files:
+        raise CloudOpsError("Prepared Honorários payload is incomplete for Gmail draft creation.")
+
+    attachments: list[Path] = []
+    for raw in raw_files:
+        path = Path(str(raw)).expanduser().resolve()
+        if not path.is_file() or path.stat().st_size <= 0:
+            raise CloudOpsError(f"Honorários PDF attachment missing on disk: {path}")
+        expected_sha = str(recorded_hashes.get(str(raw)) or recorded_hashes.get(str(path)) or "").strip()
+        if expected_sha and _sha256_file(path) != expected_sha:
+            raise CloudOpsError(f"Honorários attachment SHA-256 changed since preparation: {path.name}")
+        attachments.append(path)
+
+    existing = _find_matching_existing_draft(
+        expected_attachments=attachments,
+        to=to,
+        subject=subject,
+        runner=runner,
+        sleep_fn=sleep_fn,
+    )
+    if existing is not None:
+        status = "reused_existing_draft"
+        reused = True
+        verified = existing
+        draft_id = verified["draft_id"]
+        message_id = verified["message_id"]
+        thread_id = verified["thread_id"]
+    else:
+        status = "created"
+        reused = False
+        intake_dir = root / "gmail_intake"
+        intake_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_owner_only(intake_dir)
+        body_path = intake_dir / f"honorarios_body_{secrets.token_hex(6)}.txt"
+        _atomic_write_bytes(body_path, body.encode("utf-8"))
+        _chmod_owner_only(body_path)
+
+        cmd = [
+            "mutate",
+            "create-draft",
+            "--json",
+            "--to",
+            to,
+            "--subject",
+            subject,
+            "--body-file",
+            str(body_path),
+        ]
+        for att in attachments:
+            cmd.extend(["--file", str(att)])
+        created_proc = _run_gmail(cmd, runner=runner, sleep_fn=sleep_fn)
+        if created_proc.returncode != 0:
+            raise CloudOpsError(f"`gmail mutate create-draft` failed: {created_proc.stderr or created_proc.stdout}")
+        ids = _extract_created_draft_ids(created_proc.stdout)
+        verified = _verify_created_gmail_draft(
+            draft_id=ids["draft_id"],
+            expected_attachments=attachments,
+            expected_to=to,
+            runner=runner,
+            sleep_fn=sleep_fn,
+        )
+        draft_id = verified["draft_id"]
+        message_id = verified["message_id"] or ids["message_id"]
+        thread_id = verified["thread_id"] or ids["thread_id"]
+
+    recorded_op: dict[str, Any] | None = None
+    already_recorded = False
+    if ops_dir is not None:
+        log_path = root / "honorarios" / "data" / "gmail-draft-log.json"
+        if log_path.is_file():
+            try:
+                existing_log = json.loads(log_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                existing_log = []
+            already_recorded = any(
+                isinstance(row, Mapping) and str(row.get("draft_id") or "").strip() == draft_id
+                for row in (existing_log if isinstance(existing_log, list) else [])
+            )
+        if not already_recorded:
+            cli_args = [
+                "--payload",
+                str(resolved_payload),
+                "--delivery-stage",
+                "drafted",
+                "--draft-id",
+                draft_id,
+            ]
+            if message_id:
+                cli_args.extend(["--message-id", message_id])
+            if thread_id:
+                cli_args.extend(["--thread-id", thread_id])
+            recorded_op = run_cloud_honorarios(
+                subcommand="record-cloud-op",
+                runtime_dir=root,
+                cli_args=cli_args,
+                ops_dir=ops_dir,
+                pending_dir=pending_dir,
+                deliverables_dir=deliverables_dir,
+                pending_operation_id=pending_operation_id,
+                key_material=key_material,
+                honorarios_repo=honorarios_repo,
+            )
+
+    return {
+        "status": status,
+        "reused_existing_draft": reused,
+        "already_recorded": already_recorded,
+        "draft_id": draft_id,
+        "message_id": message_id,
+        "thread_id": thread_id,
+        "to": verified["to"] or to,
+        "subject": verified["subject"] or subject,
+        "verified_attachments": [p.name for p in attachments],
+        "gmail_draft_url": _GMAIL_DRAFTS_URL,
+        "recorded_op": recorded_op,
+        "draft_only": True,
+        "send_allowed": False,
+    }
+
+
+def _sent_message_timestamps(msg_meta: Mapping[str, Any]) -> tuple[str, str]:
+    raw_ms = str(msg_meta.get("internal_date") or "").strip()
+    dt: datetime | None = None
+    if re.fullmatch(r"[0-9]{1,16}", raw_ms):
+        dt = datetime.fromtimestamp(int(raw_ms) / 1000.0, tz=UTC)
+    elif msg_meta.get("date"):
+        try:
+            parsed = parsedate_to_datetime(str(msg_meta["date"]))
+            dt = parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except (TypeError, ValueError, OverflowError):
+            dt = None
+    if dt is None:
+        return "", ""
+    return dt.isoformat(), dt.astimezone(ZoneInfo("Europe/Lisbon")).date().isoformat()
+
+
+def _record_expected_hashes_and_names(row: Mapping[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    cases: list[str] = []
+    hashes: list[str] = []
+    names: list[str] = []
+
+    def _add_case(val: Any) -> None:
+        text = str(val or "").strip()
+        if text and text not in cases:
+            cases.append(text)
+
+    def _add_hash(val: Any) -> None:
+        text = str(val or "").strip().lower()
+        if _SHA256_HEX_RE.fullmatch(text) and text not in hashes:
+            hashes.append(text)
+
+    def _add_pdf_name(val: Any) -> None:
+        raw = str(val or "").strip()
+        if raw:
+            base = Path(raw.replace("\\", "/")).name
+            if base and base not in names:
+                names.append(base)
+
+    _add_case(row.get("case_number"))
+    _add_hash(row.get("pdf_sha256"))
+    _add_pdf_name(row.get("pdf"))
+    att_map = row.get("attachment_sha256")
+    if isinstance(att_map, Mapping):
+        for k, v in att_map.items():
+            _add_pdf_name(k)
+            _add_hash(v)
+    for child in row.get("underlying_requests") or []:
+        if isinstance(child, Mapping):
+            _add_case(child.get("case_number"))
+            _add_hash(child.get("pdf_sha256"))
+            _add_pdf_name(child.get("pdf"))
+    return cases, hashes, names
+
+
+def gmail_verify_sent(
+    *,
+    runtime_dir: Path,
+    case_number: str = "",
+    service_date: str = "",
+    draft_id: str = "",
+    since_date: str = "",
+    include_already_sent: bool = False,
+    apply: bool = False,
+    ops_dir: Path | None = None,
+    key_material: str | None = None,
+    honorarios_repo: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Verify Honorários records against Gmail Sent and Drafts without ever guessing sent."""
+    root = runtime_dir.expanduser().resolve()
+    log_path = root / "honorarios" / "data" / "gmail-draft-log.json"
+    if not log_path.is_file():
+        raise CloudOpsError("Hydrated Honorários gmail-draft-log.json not found.")
+    try:
+        draft_log = json.loads(log_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CloudOpsError(f"Unable to read hydrated gmail-draft-log.json: {exc}") from exc
+    if not isinstance(draft_log, list):
+        raise CloudOpsError("Hydrated gmail-draft-log.json must be a list.")
+
+    case_filter = str(case_number or "").strip().casefold()
+    date_filter = str(service_date or "").strip()
+    draft_filter = str(draft_id or "").strip()
+    since_filter = str(since_date or "").strip()
+    explicit_filter = bool(case_filter or date_filter or draft_filter or since_filter or include_already_sent)
+
+    already_claimed_sent_ids = {
+        str(row.get("sent_message_id") or "").strip()
+        for row in draft_log
+        if isinstance(row, Mapping)
+        and str(row.get("status") or "").strip().lower() == "sent"
+        and str(row.get("sent_message_id") or "").strip()
+    }
+
+    candidates: list[dict[str, Any]] = []
+    for row in draft_log:
+        if not isinstance(row, dict):
+            continue
+        rec_draft_id = str(row.get("draft_id") or "").strip()
+        rec_status = str(row.get("status") or "active").strip().lower()
+        rec_method = str(row.get("verification_method") or "").strip()
+        row_cases, _, _ = _record_expected_hashes_and_names(row)
+        row_dates = {str(row.get("service_date") or "").strip()} | {
+            str(c.get("service_date") or "").strip()
+            for c in (row.get("underlying_requests") or [])
+            if isinstance(c, Mapping) and str(c.get("service_date") or "").strip()
+        }
+        if draft_filter and rec_draft_id != draft_filter:
+            continue
+        if case_filter and not any(case_filter in c.casefold() for c in row_cases):
+            continue
+        if date_filter and date_filter not in row_dates:
+            continue
+        if since_filter:
+            rec_stamps = [
+                str(row.get("drafted_at") or "")[:10],
+                str(row.get("updated_at") or "")[:10],
+                *[d for d in row_dates if d],
+            ]
+            if not any(s and s >= since_filter for s in rec_stamps):
+                continue
+        if rec_status in {"trashed", "superseded", "not_found", "archived"} and not (include_already_sent or draft_filter):
+            continue
+        if rec_status == "sent" and rec_method == "gmail_sent_exact_attachments" and not explicit_filter:
+            continue
+        candidates.append(row)
+
+    sent_search_cache: dict[str, list[str]] = {}
+    sent_msg_cache: dict[str, dict[str, Any]] = {}
+    verify_tmp = root / "gmail_intake" / "verify_tmp"
+    items: list[dict[str, Any]] = []
+    claimed_now: set[str] = set()
+    updated_ops: list[dict[str, Any]] = []
+
+    def _search_sent_ids(query: str) -> list[str]:
+        if query in sent_search_cache:
+            return sent_search_cache[query]
+        proc = _run_gmail(["readonly", "search", "--max", "25", "--json", "--", query], runner=runner, sleep_fn=sleep_fn)
+        if proc.returncode != 0:
+            raise CloudOpsError(f"`gmail readonly search` failed during Sent verification: {proc.stderr or proc.stdout}")
+        mids = _extract_search_message_ids(proc.stdout)
+        sent_search_cache[query] = mids
+        return mids
+
+    def _get_sent_msg(mid: str) -> dict[str, Any]:
+        if mid in sent_msg_cache:
+            return sent_msg_cache[mid]
+        proc = _run_gmail(["readonly", "get", mid, "--json"], runner=runner, sleep_fn=sleep_fn)
+        if proc.returncode != 0:
+            raise CloudOpsError(f"`gmail readonly get {mid}` failed during Sent verification: {proc.stderr or proc.stdout}")
+        parsed = _parse_gmail_json(proc.stdout)
+        if not isinstance(parsed, Mapping):
+            raise CloudOpsError(f"Gmail message '{mid}' returned non-JSON payload.")
+        meta = _extract_gmail_message_meta(parsed, include_inline_data=True)
+        sent_msg_cache[mid] = meta
+        return meta
+
+    try:
+        for rec in candidates:
+            rec_draft_id = str(rec.get("draft_id") or "").strip()
+            rec_status = str(rec.get("status") or "active").strip().lower()
+            rec_method = str(rec.get("verification_method") or "").strip()
+            rec_stage = str(rec.get("cloud_delivery_stage") or "").strip().lower()
+            recipient = str(rec.get("recipient") or rec.get("recipient_email") or "").strip()
+            expected_subj = str(rec.get("subject") or "").strip()
+            row_cases, expected_hashes, expected_names = _record_expected_hashes_and_names(rec)
+            primary_case = row_cases[0] if row_cases else ""
+            primary_date = str(rec.get("service_date") or "").strip()
+
+            base_item: dict[str, Any] = {
+                "draft_id": rec_draft_id,
+                "case_number": primary_case,
+                "cases": row_cases,
+                "service_date": primary_date,
+                "recipient": recipient,
+                "subject": expected_subj,
+            }
+
+            if rec_status == "sent" and rec_method == "gmail_sent_exact_attachments":
+                items.append(
+                    {
+                        **base_item,
+                        "verification_state": "already_verified_sent",
+                        "sent_message_id": str(rec.get("sent_message_id") or ""),
+                        "sent_date": str(rec.get("sent_date") or ""),
+                        "verification_method": rec_method,
+                    }
+                )
+                continue
+
+            recipient_set = _normalize_email_set(recipient)
+            queries: list[str] = []
+            if recipient_set:
+                addr = next(iter(recipient_set))
+                queries.append(f"in:sent to:{addr}")
+            if primary_case and not queries:
+                queries.append(f'in:sent "{primary_case}"')
+
+            candidate_ids: list[str] = []
+            seen_cids: set[str] = set()
+            for q in queries:
+                for mid in _search_sent_ids(q):
+                    if mid not in seen_cids:
+                        seen_cids.add(mid)
+                        candidate_ids.append(mid)
+
+            exact_matches: list[dict[str, Any]] = []
+            metadata_matches: list[dict[str, Any]] = []
+            expected_name_set = {name.casefold() for name in expected_names}
+            expected_subj_norm = _normalize_subject_text(expected_subj)
+
+            for mid in candidate_ids:
+                msg = _get_sent_msg(mid)
+                labels_upper = {lbl.upper() for lbl in msg["labels"]}
+                if "SENT" not in labels_upper or "DRAFT" in labels_upper:
+                    continue
+                if recipient_set and not (recipient_set <= _normalize_email_set(msg["to"])):
+                    continue
+                msg_subj_norm = _normalize_subject_text(msg["subject"])
+                att_names = [str(a.get("filename") or "") for a in msg["attachments"] if a.get("filename")]
+                att_name_set = {Path(name).name.casefold() for name in att_names}
+                case_in_subj = any(c.casefold() in msg["subject"].casefold() for c in row_cases)
+                subj_matches = bool(expected_subj_norm and msg_subj_norm == expected_subj_norm)
+                fname_matches = bool(expected_name_set and (expected_name_set & att_name_set))
+                has_pdf = any(Path(name).suffix.lower() == ".pdf" for name in att_names)
+                if not (case_in_subj or subj_matches or fname_matches or has_pdf):
+                    continue
+
+                if expected_hashes and msg["attachments"]:
+                    downloaded_hashes: list[str] = []
+                    for idx, att in enumerate(msg["attachments"]):
+                        att_id = str(att.get("attachment_id") or "").strip()
+                        inline_b64 = str(att.get("inline_data_b64") or "")
+                        if inline_b64:
+                            raw_bytes = base64.b64decode(inline_b64 + "=" * (-len(inline_b64) % 4), altchars=b"-_")
+                            downloaded_hashes.append(_sha256_bytes(raw_bytes))
+                        elif att_id:
+                            verify_tmp.mkdir(parents=True, exist_ok=True)
+                            dest = verify_tmp / f"{mid}_{idx}.bin"
+                            dl = _run_gmail(
+                                ["readonly", "download-attachment", mid, att_id, str(dest)],
+                                runner=runner,
+                                sleep_fn=sleep_fn,
+                            )
+                            if dl.returncode == 0 and dest.is_file():
+                                downloaded_hashes.append(_sha256_file(dest))
+                                dest.unlink(missing_ok=True)
+                    actual_counts = Counter(downloaded_hashes)
+                    expected_counts = Counter(expected_hashes)
+                    if all(actual_counts[h] >= expected_counts[h] for h in expected_counts):
+                        sent_at, sent_date_pt = _sent_message_timestamps(msg)
+                        if not sent_at:
+                            sent_at = datetime.now(UTC).isoformat()
+                            sent_date_pt = datetime.now(ZoneInfo("Europe/Lisbon")).date().isoformat()
+                        exact_matches.append(
+                            {
+                                "sent_message_id": mid,
+                                "sent_thread_id": msg["thread_id"],
+                                "sent_at": sent_at,
+                                "sent_date": sent_date_pt,
+                                "sent_attachment_sha256": sorted(expected_hashes),
+                                "subject": msg["subject"],
+                                "attachments": att_names,
+                            }
+                        )
+                        continue
+
+                if case_in_subj or subj_matches or fname_matches:
+                    sent_at, sent_date_pt = _sent_message_timestamps(msg)
+                    metadata_matches.append(
+                        {
+                            "sent_message_id": mid,
+                            "sent_thread_id": msg["thread_id"],
+                            "sent_at": sent_at,
+                            "sent_date": sent_date_pt,
+                            "subject": msg["subject"],
+                            "attachments": att_names,
+                        }
+                    )
+
+            unclaimed_exact = [
+                m
+                for m in exact_matches
+                if m["sent_message_id"] not in already_claimed_sent_ids and m["sent_message_id"] not in claimed_now
+            ]
+            if len(exact_matches) == 1 and len(unclaimed_exact) == 1:
+                chosen = unclaimed_exact[0]
+                claimed_now.add(chosen["sent_message_id"])
+                applied_op: dict[str, Any] | None = None
+                if apply:
+                    mark_args = [
+                        "--draft-id",
+                        rec_draft_id,
+                        "--stage",
+                        "verified_sent",
+                        "--sent-message-id",
+                        chosen["sent_message_id"],
+                        "--sent-thread-id",
+                        chosen["sent_thread_id"] or chosen["sent_message_id"],
+                        "--sent-at",
+                        chosen["sent_at"],
+                        "--sent-date",
+                        chosen["sent_date"],
+                        "--verification-method",
+                        "gmail_sent_exact_attachments",
+                    ]
+                    for digest in chosen["sent_attachment_sha256"]:
+                        mark_args.extend(["--sent-attachment-sha256", digest])
+                    applied_op = run_cloud_honorarios(
+                        subcommand="mark-delivery-status",
+                        runtime_dir=root,
+                        cli_args=mark_args,
+                        ops_dir=ops_dir,
+                        key_material=key_material,
+                        honorarios_repo=honorarios_repo,
+                    )
+                    updated_ops.append(applied_op)
+                items.append(
+                    {
+                        **base_item,
+                        "verification_state": "independently_verified_sent",
+                        "verification_method": "gmail_sent_exact_attachments",
+                        "applied": bool(apply),
+                        **chosen,
+                        **({"operation_id": applied_op.get("operation_id", "")} if applied_op else {}),
+                    }
+                )
+                continue
+
+            if len(exact_matches) > 1 or metadata_matches:
+                items.append(
+                    {
+                        **base_item,
+                        "verification_state": "ambiguous_sent_candidate",
+                        "ask_user_confirmation": True,
+                        "candidates": exact_matches or metadata_matches,
+                        "message": "Found Sent email candidate(s) without unique unallocated exact PDF SHA-256 proof; confirm with user before marking sent.",
+                    }
+                )
+                continue
+
+            if rec_status == "sent" and (
+                rec_method == "user_confirmed_manual_gmail_send" or rec_stage == "manual_sent"
+            ):
+                items.append(
+                    {
+                        **base_item,
+                        "verification_state": "user_confirmed_manual_sent",
+                        "sent_date": str(rec.get("sent_date") or ""),
+                        "verification_method": rec_method or "user_confirmed_manual_gmail_send",
+                    }
+                )
+                continue
+
+            if rec_draft_id.startswith("cloud-prepared-"):
+                items.append(
+                    {
+                        **base_item,
+                        "verification_state": "generated_pdf_only",
+                        "message": "Prepared PDF recorded locally; no Gmail draft ID or Sent message verified yet.",
+                    }
+                )
+                continue
+
+            draft_proc = _run_gmail(["readonly", "get-draft", rec_draft_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+            if draft_proc.returncode == 0:
+                parsed_draft = _parse_gmail_json(draft_proc.stdout)
+                if isinstance(parsed_draft, Mapping):
+                    d_details = _extract_gmail_draft_details(parsed_draft)
+                    d_labels = {lbl.upper() for lbl in d_details["labels"]}
+                    if "SENT" not in d_labels and (not d_labels or "DRAFT" in d_labels):
+                        items.append(
+                            {
+                                **base_item,
+                                "verification_state": "existing_gmail_draft",
+                                "gmail_draft_url": _GMAIL_DRAFTS_URL,
+                            }
+                        )
+                        continue
+            err_msg = f"{draft_proc.stderr or ''}\n{draft_proc.stdout or ''}"
+            state = "missing_draft_unverified" if _looks_like_not_found(err_msg) else "unverified_error"
+            items.append(
+                {
+                    **base_item,
+                    "verification_state": state,
+                    "ask_user_confirmation": True,
+                    "message": (
+                        "Draft not found in Gmail and no matching Sent message was confirmed; "
+                        "never infer sent—duplicate protection remains active."
+                        if state == "missing_draft_unverified"
+                        else f"Unable to confirm Gmail draft state: {err_msg.strip()}"
+                    ),
+                }
+            )
+    finally:
+        if verify_tmp.is_dir():
+            shutil.rmtree(verify_tmp, ignore_errors=True)
+
+    counts = Counter(item["verification_state"] for item in items)
+    return {
+        "status": "ok",
+        "checked_count": len(items),
+        "apply": bool(apply),
+        "counts": {
+            "already_verified_sent": counts["already_verified_sent"],
+            "independently_verified_sent": counts["independently_verified_sent"],
+            "user_confirmed_manual_sent": counts["user_confirmed_manual_sent"],
+            "ambiguous_sent_candidate": counts["ambiguous_sent_candidate"],
+            "existing_gmail_draft": counts["existing_gmail_draft"],
+            "generated_pdf_only": counts["generated_pdf_only"],
+            "missing_draft_unverified": counts["missing_draft_unverified"],
+            "unverified_error": counts["unverified_error"],
+        },
+        "updated_operation_ids": [str(op.get("operation_id") or "") for op in updated_ops if op.get("operation_id")],
+        "items": items,
+        "draft_only": True,
+        "send_allowed": False,
+    }
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="LegalPDF Cloud Operations CLI (Translate + Honorários).")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2256,6 +3580,55 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--max-pages", type=int, default=None)
     p_tr.add_argument("--workers", type=int, default=None)
     p_tr.add_argument("--render-preview", action="store_true")
+    p_tr.add_argument("--source-message-id", default="")
+    p_tr.add_argument("--source-thread-id", default="")
+
+    p_gil = sub.add_parser("gmail-intake-list", help="Search Gmail inbox and return metadata + translatable attachment details.")
+    p_gil.add_argument("--query", default="has:attachment newer_than:14d")
+    p_gil.add_argument("--max", type=int, default=10)
+
+    p_gdl = sub.add_parser("gmail-download-attachment", help="Download a PDF/image attachment from a Gmail message into session storage.")
+    p_gdl.add_argument("--runtime-dir", type=Path, required=True)
+    p_gdl.add_argument("--message-id", required=True)
+    p_gdl.add_argument("--attachment-id", default="")
+    p_gdl.add_argument("--filename", default="")
+    p_gdl.add_argument("--outdir", type=Path, default=None)
+
+    p_gtr = sub.add_parser("gmail-create-translate-reply-draft", help="Create or reuse an unsent Gmail reply draft attaching translated DOCX.")
+    p_gtr.add_argument("--runtime-dir", type=Path, required=True)
+    p_gtr.add_argument("--docx", type=Path, required=True)
+    p_gtr.add_argument("--message-id", default="")
+    p_gtr.add_argument("--to", default="")
+    p_gtr.add_argument("--subject", default="")
+    p_gtr.add_argument("--extra-file", type=Path, action="append", default=[])
+    p_gtr.add_argument("--include-honorarios", action="store_true")
+    p_gtr.add_argument("--include-oath", action="store_true")
+    p_gtr.add_argument("--translator-name", default="")
+    p_gtr.add_argument("--body-file", type=Path, default=None)
+
+    p_ghd = sub.add_parser("gmail-create-honorarios-draft", help="Create or reuse a verified unsent Gmail draft for a prepared Honorários payload.")
+    p_ghd.add_argument("--runtime-dir", type=Path, required=True)
+    p_ghd.add_argument("--payload", type=Path, required=True)
+    p_ghd.add_argument("--ops-dir", type=Path, default=None)
+    p_ghd.add_argument("--pending-dir", type=Path, default=None)
+    p_ghd.add_argument("--deliverables-dir", type=Path, default=None)
+    p_ghd.add_argument("--pending-operation-id", default="")
+    p_ghd.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
+    p_ghd.add_argument("--key-file", type=Path, default=None)
+    p_ghd.add_argument("--honorarios-repo", type=Path, default=None)
+
+    p_gvs = sub.add_parser("gmail-verify-sent", help="Verify Honorários drafts against Gmail Sent messages conservatively.")
+    p_gvs.add_argument("--runtime-dir", type=Path, required=True)
+    p_gvs.add_argument("--case-number", default="")
+    p_gvs.add_argument("--service-date", default="")
+    p_gvs.add_argument("--draft-id", default="")
+    p_gvs.add_argument("--since-date", default="")
+    p_gvs.add_argument("--include-already-sent", action="store_true")
+    p_gvs.add_argument("--apply", action="store_true")
+    p_gvs.add_argument("--ops-dir", type=Path, default=None)
+    p_gvs.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
+    p_gvs.add_argument("--key-file", type=Path, default=None)
+    p_gvs.add_argument("--honorarios-repo", type=Path, default=None)
 
     for cmd_name in (
         "honorarios-status",
@@ -2389,6 +3762,65 @@ def main(argv: list[str] | None = None) -> int:
                 max_pages=args.max_pages,
                 workers=args.workers,
                 render_preview=bool(args.render_preview),
+                source_message_id=args.source_message_id,
+                source_thread_id=args.source_thread_id,
+            )
+        elif args.command == "gmail-intake-list":
+            res = gmail_intake_list(query=args.query, max_results=args.max)
+        elif args.command == "gmail-download-attachment":
+            res = gmail_download_attachment(
+                runtime_dir=args.runtime_dir,
+                message_id=args.message_id,
+                attachment_id=args.attachment_id,
+                filename=args.filename,
+                outdir=args.outdir,
+            )
+        elif args.command == "gmail-create-translate-reply-draft":
+            res = gmail_create_translate_reply_draft(
+                runtime_dir=args.runtime_dir,
+                docx_path=args.docx,
+                message_id=args.message_id,
+                to=args.to,
+                subject=args.subject,
+                extra_files=list(args.extra_file or []),
+                include_honorarios=bool(args.include_honorarios),
+                include_oath=bool(args.include_oath),
+                translator_name=args.translator_name,
+                body_file=args.body_file,
+            )
+        elif args.command == "gmail-create-honorarios-draft":
+            key = (
+                resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
+                if (args.ops_dir is not None or args.pending_dir is not None)
+                else None
+            )
+            res = gmail_create_honorarios_draft(
+                runtime_dir=args.runtime_dir,
+                payload_path=args.payload,
+                ops_dir=args.ops_dir,
+                pending_dir=args.pending_dir,
+                deliverables_dir=args.deliverables_dir,
+                pending_operation_id=args.pending_operation_id,
+                key_material=key,
+                honorarios_repo=args.honorarios_repo,
+            )
+        elif args.command == "gmail-verify-sent":
+            key = (
+                resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
+                if (args.apply and args.ops_dir is not None)
+                else None
+            )
+            res = gmail_verify_sent(
+                runtime_dir=args.runtime_dir,
+                case_number=args.case_number,
+                service_date=args.service_date,
+                draft_id=args.draft_id,
+                since_date=args.since_date,
+                include_already_sent=bool(args.include_already_sent),
+                apply=bool(args.apply),
+                ops_dir=args.ops_dir,
+                key_material=key,
+                honorarios_repo=args.honorarios_repo,
             )
         elif args.command.startswith("honorarios-"):
             sub_map = {

@@ -10,26 +10,27 @@ It carries your real allowlisted settings (`gemini-4-neon`, Gemini OCR fallback,
 
 1. **Open Antigravity in Cloud Mode:** Open **[antigravity.google.com](https://antigravity.google.com)** on your phone, verify **Remote Agents (`☁`)** is active (not `Remote Control` / laptop), and select **LegalPDF Cloud Operations**.
 2. **Start or reuse a conversation:** Tap **New Conversation** (~1 min fresh boot + ~7s Drive state sync), or **reuse an already-open conversation** (`~0.7s` cached sync) — Temporary plaintext session files are wiped cleanly after every job.
-3. **Upload source documents (PDF vs. photo):**
-   - **PDFs (important):** Antigravity's chat `+` button currently rejects `.pdf` files in Remote Mode. Save/upload any PDF into **Google Drive app → `LegalPDF-Cloud-Ops` → `inbox`** first (or tap the Drive save icon directly on a court email attachment in Gmail), then ask Antigravity in plain text naming that file.
+3. **Source documents — directly from Gmail (primary) or Drive/upload (fallback):**
+   - **Court emails & attachments (no manual Drive copy needed):** Simply ask Antigravity in plain language to check today's emails, find the latest court notice, or translate/prepare a fee request from an email attachment. It downloads PDF/image attachments straight from Gmail into the isolated cloud session.
+   - **PDFs from phone storage (important):** Antigravity's chat `+` button currently rejects `.pdf` files in Remote Mode. For non-email PDFs, save them into **Google Drive app → `LegalPDF-Cloud-Ops` → `inbox`** first and name the file in chat.
    - **Photographs (`.jpg`/`.png`):** Either upload directly with the chat `+` button OR save into **`LegalPDF-Cloud-Ops/inbox/`** first.
 4. **Use plain natural language (no technical commands required):**
-   - *"Translate this document from Drive inbox into Arabic."*
-   - *"Translate this PDF into French, ignoring the first page."*
-   - *"Prepare the fee request for this document."*
-   - *"Prepare both fee requests with shared transport."*
-   - *"Show me the fee requests I prepared yesterday."*
-   - *"Show or retrieve the Word document / PDF I generated earlier."*
+   - *"Check whether I received any new translation requests today."* / *"Find the latest translation request from the court."*
+   - *"Translate the PDF attached to the latest email into Arabic."* / *"Translate the document from this email into French and prepare a reply."*
+   - *"Translate this document from Drive inbox into Arabic."* / *"Translate this PDF into French, ignoring the first page."*
+   - *"Prepare the fee request for this document."* / *"Prepare both fee requests with shared transport."*
+   - *"Have I already sent the fee request for this case?"* / *"Check which of yesterday's fee requests I actually sent."* / *"Reconcile my manually sent fee requests with my Honorários records."*
+   - *"Show me the fee requests I prepared yesterday."* / *"Show or retrieve the Word document / PDF I generated earlier."*
 5. **Answer Honorários clarification questions concisely:** If asked numbered questions (for example, actual completed date or physical venue), reply by number (`1. ...`, `2. ...`). Never guess missing details.
 6. **Download deliverables & never delete before return reconciliation:**
    - Open **Google Drive app → `LegalPDF-Cloud-Ops` → `deliverables`** (or ask Antigravity to list/retrieve them) to view and download `.docx` translations and `.pdf` fee requests.
    - **Do NOT delete any `.docx` / `.pdf` from `deliverables/` (or files from `ops/`) while away** if they have not yet been reconciled back into Windows — `reconcile-return` verifies SHA-256 checksums of every deliverable during import. *(You may clean old `inbox/` source PDFs once finished.)*
-7. **Manual Gmail handoff & explicit delivery status updates (`prepared` / `drafted` / `manual_sent`):**
-   - Antigravity prepares copy-ready `To`, `Subject`, and `Body` text plus the PDF in `deliverables/`. Attach that PDF manually in your Android Gmail app (`send_allowed: false` permanently).
-   - Newly created fee requests stay strictly **unsent** (`generated` / `prepared`, or `drafted` once saved in Gmail) — LegalPDF **never assumes an email was sent**.
-   - After you save an unsent draft or **actually send the email yourself in Gmail**, you can say naturally:
-     - *"Mark the fee request for case `<case_number>` as saved in Gmail drafts (not sent yet)."*
-     - *"I manually sent the fee request for case `<case_number>` through Gmail today — mark it as sent."*
+7. **Verified Unsent Gmail Drafts, Multi-Layer Send Protection & Sent Reconciliation:**
+   - **Draft-only Gmail execution:** For both translation reply drafts (attaching your validated `.docx`) and Honorários fee requests (attaching canonical `.pdf`), Antigravity creates an **actual unsent Gmail draft** (reusing an existing matching draft on retry to avoid duplicates) and records the real Gmail draft ID as **`drafted`**, never `sent`.
+   - **Four-layer send/delete block:** Even in **Always Proceed (Turbo)** mode, sending and deleting remain blocked by: (1) Antigravity Remote permission rules (`Deny` send/delete), (2) `AGY_UNATTENDED=1` in the `gmail` CLI, (3) workspace `PreToolUse` command hooks, and (4) LegalPDF's `draft_only: true` / `send_allowed: false` code guards.
+   - **Review & send in Android Gmail:** Open **Drafts** in the Gmail app on your Samsung Galaxy S25 Ultra, verify recipient, subject, text, and attachment(s), and tap **Send** yourself.
+   - **Manual handoff fallback:** If the native Gmail plugin is ever disconnected, LegalPDF automatically falls back to copy-ready `To` / `Subject` / `Body` text plus the PDF in `deliverables/`.
+   - **Sent verification (`verified_sent` vs. `manual_sent`):** LegalPDF never assumes an email was sent when a draft is created or disappears. Ask Antigravity to check Gmail Sent (matching exact PDF SHA-256 hashes cleanly) or explicitly confirm a manual send yourself (`manual_sent` / `verified_sent`); ambiguous matches always ask you first.
 8. **Android screen-lock tip:** If your phone screen locks while a long job runs, Google's cloud container keeps working in the background — unlock and refresh/reopen the chat to see the finished output.
 
 ---
