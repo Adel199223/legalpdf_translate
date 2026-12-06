@@ -23,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from typing import Any, Callable, Mapping
 import xml.etree.ElementTree as ET
@@ -62,6 +63,22 @@ _DOCX_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _SYNTHETIC_CASE_RE = re.compile(r"(?:SYNTH|TSTXX|SMOKE)\b", re.IGNORECASE)
 _DRIVE_FOLDER_CACHE_FILENAME = ".drive_folder_cache.json"
 _DRIVE_SYNC_STATE_FILENAME = ".drive_sync_state.json"
+_SESSION_LOCK_STATE_FILENAME = "session_lock.json"
+_CLOUD_DRAFT_INDEX_FILENAME = "cloud_draft_index.json"
+_TRUSTED_INSTITUTIONAL_DOMAINS = frozenset(
+    {"tribunais.org.pt", "gnr.pt", "psp.pt", "pj.pt", "mp.pt", "justica.gov.pt", "mj.gov.pt"}
+)
+_NOREPLY_EMAIL_PREFIXES = ("noreply@", "no-reply@", "donotreply@", "do-not-reply@", "nao-responder@", "nao_responder@")
+_FORWARDED_SUBJECT_RE = re.compile(r"^\s*(?:fwd|fw|enc|reenc)\s*:", re.IGNORECASE)
+_MIME_TO_SUFFIX: dict[str, str] = {
+    "application/pdf": ".pdf",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/tiff": ".tif",
+    "image/webp": ".webp",
+    "image/bmp": ".bmp",
+}
 _GMAIL_ALLOWED_READONLY = frozenset(
     {
         "search",
@@ -220,6 +237,45 @@ def _chmod_owner_only(path: Path) -> None:
         pass
 
 
+@contextmanager
+def _reconcile_file_lock(lock_path: Path):
+    """Cross-process OS file lock protecting return reconciliation on local state."""
+    resolved = lock_path.expanduser().resolve()
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    with resolved.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            handle.write(b"0")
+            handle.flush()
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise CloudOpsError(
+                            f"Timed out waiting for local return reconciliation lock ({resolved.name})."
+                        )
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def validate_key_file_path(key_file: Path) -> Path:
     """Reject disaster-recovery key locations so cloud ops keys remain strictly separated."""
     resolved = key_file.expanduser().resolve(strict=False)
@@ -351,7 +407,7 @@ def _synthetic_snapshot_files() -> tuple[dict[str, bytes], dict[str, Any]]:
         "translation_provider": DEFAULT_TRANSLATION_PROVIDER,
         "translation_model": GEMINI_MODEL,
         "helper_thinking_level": "high",
-        "gemini_decisions_advisory_enabled": True,
+        "gemini_decisions_advisory_enabled": False,
         "default_lang": "AR",
         "last_lang": "AR",
         "default_effort": "high",
@@ -588,6 +644,17 @@ def _canonical_op_digest(payload: Mapping[str, Any]) -> str:
     return _sha256_bytes(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
 
+def _op_created_at_utc(payload: Mapping[str, Any]) -> datetime:
+    raw = str(payload.get("created_at") or "").strip()
+    if raw:
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+        except ValueError:
+            pass
+    return datetime.min.replace(tzinfo=UTC)
+
+
 def _load_op_records(ops_dir: Path, *, key_material: str) -> list[tuple[Path, dict[str, Any]]]:
     if not ops_dir.is_dir():
         return []
@@ -609,6 +676,7 @@ def _load_op_records(ops_dir: Path, *, key_material: str) -> list[tuple[Path, di
             raise CloudOpsError(f"Conflicting duplicate cloud operation ID '{op_id}' in {path.name}")
         seen_digests[op_id] = digest
         records.append((path, payload))
+    records.sort(key=lambda item: (_op_created_at_utc(item[1]), item[0].name))
     return records
 
 
@@ -663,6 +731,8 @@ def inspect_active_locks(
         if expires_raw:
             try:
                 expires_dt = datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+                if expires_dt.tzinfo is None:
+                    expires_dt = expires_dt.replace(tzinfo=UTC)
                 if now_dt > expires_dt:
                     continue
             except ValueError as exc:
@@ -673,6 +743,50 @@ def inspect_active_locks(
     return active
 
 
+def _session_lock_state_path(runtime_dir: Path) -> Path:
+    return runtime_dir.expanduser().resolve() / _SESSION_LOCK_STATE_FILENAME
+
+
+def _load_session_lock_state(runtime_dir: Path | None) -> dict[str, Any]:
+    if runtime_dir is None:
+        return {}
+    path = _session_lock_state_path(runtime_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_session_lock_state(runtime_dir: Path | None, payload: Mapping[str, Any]) -> None:
+    if runtime_dir is None:
+        return
+    path = _session_lock_state_path(runtime_dir)
+    _atomic_write_json(path, dict(payload))
+    _chmod_owner_only(path)
+
+
+def _clear_session_lock_state(runtime_dir: Path | None) -> None:
+    if runtime_dir is None:
+        return
+    _session_lock_state_path(runtime_dir).unlink(missing_ok=True)
+
+
+def _resolve_session_identity(
+    session_id: str | None = None,
+    *,
+    runtime_dir: Path | None = None,
+) -> tuple[str, dict[str, Any]]:
+    state = _load_session_lock_state(runtime_dir)
+    explicit = str(session_id or "").strip()
+    if explicit:
+        return explicit, state
+    saved = str(state.get("session_id") or "").strip()
+    return saved, state
+
+
 def acquire_session_lock(
     locks_dir: Path,
     *,
@@ -680,10 +794,12 @@ def acquire_session_lock(
     session_id: str | None = None,
     ttl_seconds: int = DEFAULT_SESSION_LOCK_TTL_SECONDS,
     force_break_stale_lock: bool = False,
+    runtime_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Acquire an append-only encrypted single-active-session lock."""
+    """Acquire a best-effort append-only encrypted single-active-session lock."""
     resolved = locks_dir.expanduser().resolve()
-    sid = str(session_id or "").strip() or f"sess-{_utc_stamp()}-{secrets.token_hex(3)}"
+    recovered_sid, prev_state = _resolve_session_identity(session_id, runtime_dir=runtime_dir)
+    sid = recovered_sid or f"sess-{_utc_stamp()}-{secrets.token_hex(3)}"
     active = inspect_active_locks(resolved, key_material=key_material, current_session_id=sid)
     if active and not force_break_stale_lock:
         owners = ", ".join(str(item.get("session_id") or "unknown") for item in active)
@@ -694,36 +810,171 @@ def acquire_session_lock(
     now_dt = datetime.now(UTC)
     expires_dt = datetime.fromtimestamp(now_dt.timestamp() + max(60, int(ttl_seconds)), tz=UTC)
     lock_id = f"lock-{now_dt.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(4)}"
+    owner_token = (
+        str(prev_state.get("owner_token") or "").strip()
+        if prev_state.get("session_id") == sid and str(prev_state.get("owner_token") or "").strip()
+        else secrets.token_hex(16)
+    )
     payload = {
-        "schema_version": 1,
+        "schema_version": 2,
         "lock_id": lock_id,
         "session_id": sid,
-        "acquired_at": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "expires_at": expires_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "owner_token": owner_token,
+        "guarantee_level": "best_effort_cooperative_drive_lock",
+        "acquired_at": now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "expires_at": expires_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         "forced_override_of": [str(item.get("lock_id") or "") for item in active] if active else [],
     }
     lock_path = _write_encrypted_json_record(
         resolved,
-        f"lock_{now_dt.strftime('%Y%m%dT%H%M%SZ')}_{sid}.lpdflock",
+        f"lock_{now_dt.strftime('%Y%m%dT%H%M%S_%fZ')}_{sid}.lpdflock",
         payload,
         magic=LOCK_MAGIC,
         key_material=key_material,
     )
+    _save_session_lock_state(runtime_dir, payload)
     return {"status": "locked", **payload, "lock_path": str(lock_path)}
+
+
+def renew_session_lock(
+    locks_dir: Path,
+    *,
+    key_material: str,
+    session_id: str | None = None,
+    lock_id: str | None = None,
+    ttl_seconds: int = DEFAULT_SESSION_LOCK_TTL_SECONDS,
+    runtime_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Extend a held best-effort cooperative session lock, refusing if an external lock took over."""
+    resolved = locks_dir.expanduser().resolve()
+    sid, state = _resolve_session_identity(session_id, runtime_dir=runtime_dir)
+    if not sid:
+        raise CloudOpsError("session_id (or --runtime-dir with saved session_lock.json) is required to renew a lock.")
+    external = inspect_active_locks(resolved, key_material=key_material, current_session_id=sid)
+    if external:
+        owners = ", ".join(str(item.get("session_id") or "unknown") for item in external)
+        raise CloudOpsError(
+            f"Cannot renew session lock for '{sid}': active external lock exists ({owners})."
+        )
+    all_active = inspect_active_locks(resolved, key_material=key_material, current_session_id=None)
+    saved_token = str(state.get("owner_token") or "").strip()
+    requested_lock_id = str(lock_id or "").strip()
+    own_locks = [
+        item
+        for item in all_active
+        if item.get("session_id") == sid
+        and (not requested_lock_id or str(item.get("lock_id") or "") == requested_lock_id)
+        and (not saved_token or not str(item.get("owner_token") or "").strip() or str(item.get("owner_token") or "").strip() == saved_token)
+    ]
+    if not own_locks:
+        raise CloudOpsError(
+            f"Cannot renew session lock for '{sid}': no active matching lock is currently held (expired, unlocked, or owner_token mismatch)."
+        )
+    prev_lock_id = requested_lock_id or str(own_locks[-1].get("lock_id") or "")
+    owner_token = str(own_locks[-1].get("owner_token") or "") or saved_token or secrets.token_hex(16)
+    now_dt = datetime.now(UTC)
+    expires_dt = datetime.fromtimestamp(now_dt.timestamp() + max(60, int(ttl_seconds)), tz=UTC)
+    new_lock_id = f"lock-{now_dt.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(4)}"
+    payload = {
+        "schema_version": 2,
+        "lock_id": new_lock_id,
+        "session_id": sid,
+        "owner_token": owner_token,
+        "renewed_from_lock_id": prev_lock_id,
+        "guarantee_level": "best_effort_cooperative_drive_lock",
+        "acquired_at": now_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "expires_at": expires_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "forced_override_of": [],
+    }
+    lock_path = _write_encrypted_json_record(
+        resolved,
+        f"lock_{now_dt.strftime('%Y%m%dT%H%M%S_%fZ')}_{sid}.lpdflock",
+        payload,
+        magic=LOCK_MAGIC,
+        key_material=key_material,
+    )
+    _save_session_lock_state(runtime_dir, payload)
+    return {"status": "renewed", **payload, "lock_path": str(lock_path)}
+
+
+def verify_session_lock_ownership(
+    locks_dir: Path,
+    *,
+    key_material: str,
+    session_id: str | None = None,
+    lock_id: str | None = None,
+    runtime_dir: Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Verify whether this session holds uncontested cooperative lock ownership after pull/push."""
+    resolved = locks_dir.expanduser().resolve()
+    sid, state = _resolve_session_identity(session_id, runtime_dir=runtime_dir)
+    if not sid:
+        raise CloudOpsError("session_id (or --runtime-dir with saved session_lock.json) is required to verify lock ownership.")
+    all_active = inspect_active_locks(resolved, key_material=key_material, current_session_id=None, now=now)
+    saved_token = str(state.get("owner_token") or "").strip()
+    own_locks = [
+        item
+        for item in all_active
+        if item.get("session_id") == sid
+        and (not lock_id or item.get("lock_id") == lock_id)
+        and (
+            not saved_token
+            or not str(item.get("owner_token") or "").strip()
+            or str(item.get("owner_token") or "").strip() == saved_token
+        )
+    ]
+    own_ids = {str(item.get("lock_id") or "") for item in own_locks}
+    competing = [item for item in all_active if str(item.get("lock_id") or "") not in own_ids]
+    def _lock_sort_key(item: Mapping[str, Any]) -> tuple[datetime, str]:
+        raw = str(item.get("acquired_at") or "").strip()
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00")) if raw else datetime.max.replace(tzinfo=UTC)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+        except ValueError:
+            dt = datetime.max.replace(tzinfo=UTC)
+        return (dt, str(item.get("lock_id") or ""))
+
+    ordered = sorted(all_active, key=_lock_sort_key)
+    winner = ordered[0] if ordered else None
+    holds_active = bool(own_locks)
+    has_exclusive = holds_active and not competing
+    return {
+        "status": "ok" if has_exclusive else ("contested" if competing else "expired_or_missing"),
+        "session_id": sid,
+        "holds_active_lock": holds_active,
+        "has_exclusive_ownership": has_exclusive,
+        "guarantee_level": "best_effort_cooperative_drive_lock",
+        "own_lock_ids": [str(item.get("lock_id") or "") for item in own_locks],
+        "competing_locks": [
+            {
+                "session_id": str(item.get("session_id") or ""),
+                "lock_id": str(item.get("lock_id") or ""),
+                "acquired_at": str(item.get("acquired_at") or ""),
+                "expires_at": str(item.get("expires_at") or ""),
+            }
+            for item in competing
+        ],
+        "deterministic_winner_session_id": str(winner.get("session_id") or "") if winner else "",
+        "deterministic_winner_lock_id": str(winner.get("lock_id") or "") if winner else "",
+        "saved_owner_token_present": bool(state.get("owner_token")),
+    }
 
 
 def release_session_lock(
     locks_dir: Path,
     *,
     key_material: str,
-    session_id: str,
+    session_id: str | None = None,
     lock_id: str | None = None,
+    runtime_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Write an immutable encrypted unlock marker for locks held by `session_id`."""
     resolved = locks_dir.expanduser().resolve()
-    sid = str(session_id or "").strip()
+    sid, _ = _resolve_session_identity(session_id, runtime_dir=runtime_dir)
     if not sid:
-        raise CloudOpsError("session_id is required when releasing a session lock.")
+        raise CloudOpsError("session_id (or --runtime-dir with saved session_lock.json) is required when releasing a session lock.")
     all_active = inspect_active_locks(resolved, key_material=key_material, current_session_id=None)
     matching = [
         item
@@ -748,6 +999,7 @@ def release_session_lock(
             key_material=key_material,
         )
         unlock_paths.append(str(up))
+    _clear_session_lock_state(runtime_dir)
     return {"status": "unlocked", "session_id": sid, "released_count": len(unlock_paths), "unlock_paths": unlock_paths}
 
 
@@ -853,10 +1105,11 @@ def cleanup_session(runtime_dir: Path) -> dict[str, Any]:
             ):
                 shutil.rmtree(child)
                 removed.append(child.name)
-    state_file = root / "hydration_state.json"
-    if state_file.is_file():
-        state_file.unlink()
-        removed.append("hydration_state.json")
+    for filename in ("hydration_state.json", _SESSION_LOCK_STATE_FILENAME):
+        state_file = root / filename
+        if state_file.is_file():
+            state_file.unlink()
+            removed.append(filename)
     return {"status": "cleaned", "runtime_dir": str(root), "removed": removed}
 
 
@@ -898,14 +1151,60 @@ def _merge_honorarios_ledger_files(
     if not ok:
         raise CloudOpsError(f"Honorários repository is unavailable for history merge ({reason}).")
     from honorarios_app.backup import merge_history, validate_history_coverage
+    from honorarios_app.gmail_attempts import load_attempts, pending_attempt
+    from scripts.request_identity import request_identity_key, request_identity_keys_overlap
 
     dup_path = honorarios_root / "data" / "duplicate-index.json"
     log_path = honorarios_root / "data" / "gmail-draft-log.json"
     local_dup = json.loads(dup_path.read_text(encoding="utf-8")) if dup_path.is_file() else []
     local_log = json.loads(log_path.read_text(encoding="utf-8")) if log_path.is_file() else []
+    local_attempts = load_attempts(log_path)
+
+    incoming_request_rows: list[dict[str, Any]] = []
+    for row in [*incoming_dup, *incoming_log]:
+        if not isinstance(row, Mapping):
+            continue
+        subs = row.get("underlying_requests")
+        if isinstance(subs, list) and subs:
+            incoming_request_rows.extend(dict(item) for item in subs if isinstance(item, Mapping))
+        elif row.get("case_number") and row.get("service_date"):
+            incoming_request_rows.append(dict(row))
+    if incoming_request_rows and local_attempts:
+        unresolved_local = pending_attempt(local_attempts, incoming_request_rows)
+        if unresolved_local is not None:
+            raise CloudOpsError(
+                f"Unresolved local Gmail draft attempt '{unresolved_local.get('attempt_id')}' "
+                f"(state={unresolved_local.get('state')}) overlaps incoming cloud request; resolve local Gmail attempts before merging."
+            )
+
     merged_dup = merge_history(local_dup, incoming_dup, duplicate=True)
     merged_log = merge_history(local_log, incoming_log, duplicate=False)
-    validate_history_coverage({"duplicate_index": merged_dup, "gmail_draft_log": merged_log, "gmail_attempts": []})
+
+    # Detect conflicting active/sent fee requests claiming the same assignment across distinct draft_ids
+    active_assignments: list[tuple[tuple[str, str, str], str]] = []
+    for entry in merged_log:
+        if not isinstance(entry, Mapping):
+            continue
+        if str(entry.get("status") or "").strip().lower() not in {"active", "sent"}:
+            continue
+        did = str(entry.get("draft_id") or "").strip()
+        if not did:
+            continue
+        reqs = entry.get("underlying_requests")
+        req_list = [r for r in reqs if isinstance(r, Mapping)] if isinstance(reqs, list) and reqs else [entry]
+        for req in req_list:
+            key = request_identity_key(dict(req))
+            if not (key[0] and key[1]):
+                continue
+            for prev_key, prev_did in active_assignments:
+                if prev_did != did and request_identity_keys_overlap(key, prev_key):
+                    raise CloudOpsError(
+                        f"Cross-draft duplicate fee assignment detected for {key[0]} on {key[1]} "
+                        f"across distinct draft IDs ({prev_did} vs {did})."
+                    )
+            active_assignments.append((key, did))
+
+    validate_history_coverage({"duplicate_index": merged_dup, "gmail_draft_log": merged_log, "gmail_attempts": local_attempts})
     return merged_dup, merged_log
 
 
@@ -975,6 +1274,8 @@ def hydrate_session(
     translate_rows_replayed = 0
     incoming_dup: list[dict[str, Any]] = []
     incoming_log: list[dict[str, Any]] = []
+    replayed_draft_index: dict[str, dict[str, Any]] = _load_cloud_draft_index(root)
+    draft_index_replayed = False
     if ops_dir is not None:
         loaded_ops = _load_op_records(ops_dir.expanduser().resolve(), key_material=key_material)
         if snapshot_loaded and not snapshot_synthetic:
@@ -986,6 +1287,10 @@ def hydrate_session(
                     )
         for _, payload in loaded_ops:
             replayed_ops.append(str(payload["operation_id"]))
+            d_entry = payload.get("draft_index_entry")
+            if isinstance(d_entry, Mapping) and str(d_entry.get("draft_id") or "").strip():
+                replayed_draft_index[str(d_entry["draft_id"]).strip()] = dict(d_entry)
+                draft_index_replayed = True
             if payload["module"] == "translate":
                 row = payload.get("reconciled_job_row")
                 if isinstance(row, dict):
@@ -995,6 +1300,12 @@ def hydrate_session(
             elif payload["module"] == "honorarios":
                 incoming_dup.extend(payload.get("duplicate_index_entries") or [])
                 incoming_log.extend(payload.get("draft_log_entries") or [])
+
+    if draft_index_replayed:
+        idx_path = _cloud_draft_index_path(root)
+        if idx_path is not None:
+            _atomic_write_json(idx_path, {"schema_version": 1, "drafts": replayed_draft_index})
+            _chmod_owner_only(idx_path)
 
     if incoming_dup or incoming_log:
         merged_dup, merged_log = _merge_honorarios_ledger_files(
@@ -1006,6 +1317,7 @@ def hydrate_session(
         _atomic_write_json(honorarios_dir / "data" / "duplicate-index.json", merged_dup)
         _atomic_write_json(honorarios_dir / "data" / "gmail-draft-log.json", merged_log)
 
+    resolved_sid, _ = _resolve_session_identity(session_id, runtime_dir=root)
     unresolved_pending = inspect_pending_ops(
         pending_dir.expanduser().resolve() if pending_dir is not None else None,
         ops_dir=ops_dir,
@@ -1014,7 +1326,7 @@ def hydrate_session(
     active_locks = inspect_active_locks(
         locks_dir.expanduser().resolve() if locks_dir is not None else None,
         key_material=key_material,
-        current_session_id=session_id,
+        current_session_id=resolved_sid or None,
     )
 
     dup_list = json.loads((honorarios_dir / "data" / "duplicate-index.json").read_text(encoding="utf-8"))
@@ -1024,7 +1336,7 @@ def hydrate_session(
     state = {
         "schema_version": 2,
         "hydrated_at": _utc_now_iso(),
-        "session_id": str(session_id or ""),
+        "session_id": resolved_sid,
         "runtime_dir": str(root),
         "translate_appdata_dir": str(translate_appdata),
         "honorarios_runtime_dir": str(honorarios_dir),
@@ -1129,7 +1441,7 @@ def _build_run_config_from_settings(
         translation_provider=provider,
         translation_model=model,
         helper_thinking_level=str(settings.get("helper_thinking_level", "high") or "high").strip().lower(),
-        gemini_decisions_advisory_enabled=bool(settings.get("gemini_decisions_advisory_enabled", True)),
+        gemini_decisions_advisory_enabled=bool(settings.get("gemini_decisions_advisory_enabled", False)),
         image_mode=parse_image_mode(images_raw),
         start_page=int(start_page),
         end_page=end_page,
@@ -1228,9 +1540,11 @@ def run_cloud_translate(
                 except json.JSONDecodeError:
                     preview_rendered = False
 
+    op_id = f"tr-{_utc_stamp()}-{secrets.token_hex(4)}"
+    deliverable_relpath = f"translate/{op_id}/{docx_path.name}"
     deliverable_path = docx_path
     if deliverables_dir is not None:
-        dest_dir = deliverables_dir.expanduser().resolve() / "translate"
+        dest_dir = deliverables_dir.expanduser().resolve() / "translate" / op_id
         dest_dir.mkdir(parents=True, exist_ok=True)
         deliverable_path = dest_dir / docx_path.name
         if deliverable_path.resolve() != docx_path:
@@ -1273,7 +1587,6 @@ def run_cloud_translate(
     with closing(open_job_log(translate_appdata / "job_log.sqlite3")) as conn:
         _insert_job_row_dedup(conn, job_row)
 
-    op_id = f"tr-{_utc_stamp()}-{secrets.token_hex(4)}"
     op_record_path: Path | None = None
     if ops_dir is not None:
         if not key_material:
@@ -1292,6 +1605,7 @@ def run_cloud_translate(
             "source_filename": input_path.name,
             "source_sha256": _sha256_file(input_path.expanduser().resolve()),
             "output_docx_filename": docx_path.name,
+            "output_docx_relpath": deliverable_relpath,
             "output_docx_sha256": docx_sha,
             "rtl_verified": ooxml["rtl_verified"],
             "reconciled_job_row": job_row,
@@ -1406,15 +1720,16 @@ def run_cloud_honorarios(
     root = runtime_dir.expanduser().resolve()
     honorarios_root = root / "honorarios"
     honorarios_root.mkdir(parents=True, exist_ok=True)
-    if locks_dir is not None and subcommand == "prepare":
+    effective_sid, _ = _resolve_session_identity(session_id, runtime_dir=root)
+    if locks_dir is not None and subcommand in {"prepare", "record-cloud-op", "mark-delivery-status"}:
         active_ext = inspect_active_locks(
             locks_dir.expanduser().resolve(),
             key_material=key_material or "",
-            current_session_id=session_id,
+            current_session_id=effective_sid or None,
         )
         if active_ext and not force_break_stale_lock:
             owners = ", ".join(str(item.get("session_id") or "") for item in active_ext)
-            raise CloudOpsError(f"Blocked prepare: active external session lock exists ({owners}).")
+            raise CloudOpsError(f"Blocked {subcommand}: active external session lock exists ({owners}).")
 
     reserved_pending_id = str(pending_operation_id or "").strip()
     if subcommand == "prepare":
@@ -1432,7 +1747,7 @@ def run_cloud_honorarios(
                 key_material=key_material,
                 module="honorarios",
                 summary_meta={"cli_args": cli_args[:6]},
-                session_id=str(session_id or ""),
+                session_id=effective_sid,
             )
             reserved_pending_id = str(resv["pending_operation_id"])
 
@@ -1466,7 +1781,8 @@ def run_cloud_honorarios(
             result["pending_operation_id"] = reserved_pending_id
 
     if subcommand == "prepare" and result.get("status") == "prepared" and deliverables_dir is not None:
-        dest_dir = deliverables_dir.expanduser().resolve() / "honorarios"
+        prep_scope = reserved_pending_id or f"prep-{_utc_stamp()}"
+        dest_dir = deliverables_dir.expanduser().resolve() / "honorarios" / prep_scope
         dest_dir.mkdir(parents=True, exist_ok=True)
         copied: list[str] = []
         for item in result.get("items") or []:
@@ -1499,13 +1815,23 @@ def run_cloud_honorarios(
                 return
             seen_deliv_names.add(pdf_path.name)
             pdf_sha = str(sha_hint or "").strip() or _sha256_file(pdf_path)
-            deliverables.append({"filename": pdf_path.name, "sha256": pdf_sha})
+            relpath = f"honorarios/{op_id}/{pdf_path.name}"
+            deliverables.append({"filename": pdf_path.name, "relpath": relpath, "sha256": pdf_sha})
             if deliverables_dir is not None:
-                dest_dir = deliverables_dir.expanduser().resolve() / "honorarios"
+                hon_base = deliverables_dir.expanduser().resolve() / "honorarios"
+                dest_dir = hon_base / op_id
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 dest = dest_dir / pdf_path.name
                 if dest.resolve() != pdf_path.resolve():
                     shutil.copy2(pdf_path, dest)
+                # Remove temporary prepare staging copy under reserved_pending_id to avoid duplicate Drive uploads
+                if reserved_pending_id:
+                    staged_dir = hon_base / reserved_pending_id
+                    staged_file = staged_dir / pdf_path.name
+                    if staged_file.is_file() and staged_file.resolve() != dest.resolve():
+                        staged_file.unlink(missing_ok=True)
+                    if staged_dir.is_dir() and not any(staged_dir.iterdir()):
+                        staged_dir.rmdir()
 
         for entry in log_entries:
             if not isinstance(entry, Mapping):
@@ -1532,6 +1858,9 @@ def run_cloud_honorarios(
         }
         if reserved_pending_id:
             op_payload["pending_operation_id"] = reserved_pending_id
+        draft_idx_rec = _load_cloud_draft_index(root).get(str(result["draft_id"]))
+        if isinstance(draft_idx_rec, Mapping):
+            op_payload["draft_index_entry"] = dict(draft_idx_rec)
         op_path = _write_op_record(ops_dir.expanduser().resolve(), op_payload, key_material=key_material)
         if reserved_pending_id and pending_dir is not None:
             resolve_pending_op(
@@ -1616,9 +1945,18 @@ def _run_gdrive(
         exe = "/opt/antigravity/bin/gdrive"
     if not exe:
         raise CloudOpsError("Antigravity `gdrive` CLI is not installed or not on PATH.")
+    is_mutate = bool(args and str(args[0] or "").strip().lower() == "mutate")
     last_proc: subprocess.CompletedProcess[str] | None = None
     for attempt in range(3):
-        last_proc = runner([exe, *args], capture_output=True, text=True, check=False, timeout=60)
+        try:
+            last_proc = runner([exe, *args], capture_output=True, text=True, check=False, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            if is_mutate or attempt == 2:
+                raise CloudOpsError(
+                    f"`gdrive` command timed out after {attempt + 1} attempt(s): {' '.join(str(x) for x in args[:2])}"
+                ) from exc
+            sleep_fn(float(1 << attempt))
+            continue
         if last_proc.returncode == 0:
             return last_proc
         err_text = f"{last_proc.stderr or ''}\n{last_proc.stdout or ''}".lower()
@@ -1723,10 +2061,14 @@ def _normalize_drive_subfolders(subfolders: list[str] | tuple[str, ...] | None) 
     return cleaned or None
 
 
+def _gdrive_is_folder(item: Mapping[str, Any]) -> bool:
+    return str(item.get("mimeType") or "").strip() == "application/vnd.google-apps.folder"
+
+
 def _can_skip_cached_pull(
     *,
     sub: str,
-    name: str,
+    rel_key: str,
     file_id: str,
     target: Path,
     item_meta: Mapping[str, Any],
@@ -1734,10 +2076,22 @@ def _can_skip_cached_pull(
 ) -> bool:
     if not target.is_file():
         return False
+    try:
+        local_size = target.stat().st_size
+    except OSError:
+        return False
+    if local_size <= 0:
+        return False
+    size_now = str(item_meta.get("size") or "").strip()
+    if size_now and str(local_size) != size_now:
+        return False
     if sub in {"ops", "pending", "locks"}:
         return True
-    prev = cached_files.get(f"{sub}/{name}")
+    prev = cached_files.get(rel_key)
     if not isinstance(prev, Mapping) or str(prev.get("id") or "") != file_id:
+        return False
+    size_prev = str(prev.get("size") or "").strip()
+    if size_prev and str(local_size) != size_prev:
         return False
     md5_now = str(item_meta.get("md5Checksum") or "").strip()
     md5_prev = str(prev.get("md5Checksum") or "").strip()
@@ -1745,11 +2099,45 @@ def _can_skip_cached_pull(
         return True
     mod_now = str(item_meta.get("modifiedTime") or "").strip()
     mod_prev = str(prev.get("modifiedTime") or "").strip()
-    size_now = str(item_meta.get("size") or "").strip()
-    size_prev = str(prev.get("size") or "").strip()
     if mod_now and mod_prev and mod_now == mod_prev and size_now and size_now == size_prev:
         return True
     return False
+
+
+def _deliverable_remote_matches_local(
+    *,
+    rel_key: str,
+    existing_id: str,
+    file_path: Path,
+    local_sha: str,
+    local_size: str,
+    remote_meta: Mapping[str, Any],
+    cached_files: Mapping[str, Any],
+) -> bool:
+    """Return True only when positive hash/state proof shows Drive bytes match local bytes."""
+    rsize = str(remote_meta.get("size") or "").strip()
+    rmd5 = str(remote_meta.get("md5Checksum") or "").strip().lower()
+    rmod = str(remote_meta.get("modifiedTime") or "").strip()
+    if rsize and rsize != local_size:
+        return False
+    if rmd5:
+        local_md5 = hashlib.md5(file_path.read_bytes()).hexdigest().lower()
+        return rmd5 == local_md5
+    cached_entry = cached_files.get(rel_key)
+    if not isinstance(cached_entry, Mapping):
+        return False
+    if str(cached_entry.get("id") or "") != existing_id:
+        return False
+    if str(cached_entry.get("sha256") or "") != local_sha:
+        return False
+    if str(cached_entry.get("size") or "") != local_size:
+        return False
+    cmod = str(cached_entry.get("modifiedTime") or "").strip()
+    if rmod and cmod and cmod != rmod:
+        return False
+    if rmod and not cmod:
+        return False
+    return True
 
 
 def drive_sync(
@@ -1795,6 +2183,11 @@ def drive_sync(
     cached_sub_map: dict[str, str] = (
         {str(k): str(v) for k, v in (folder_cache.get("subfolders") or {}).items() if str(k) and str(v)}
         if isinstance(folder_cache.get("subfolders"), dict)
+        else {}
+    )
+    cached_nested_map: dict[str, str] = (
+        {str(k): str(v) for k, v in (folder_cache.get("nested_folders") or {}).items() if str(k) and str(v)}
+        if isinstance(folder_cache.get("nested_folders"), dict)
         else {}
     )
     used_folder_cache = False
@@ -1889,6 +2282,7 @@ def drive_sync(
         if used_folder_cache and _looks_like_not_found(str(exc)):
             folder_cache_path.unlink(missing_ok=True)
             cached_sub_map.clear()
+            cached_nested_map.clear()
             used_folder_cache = False
             root_id = _find_or_create_drive_folder(
                 folder,
@@ -1906,46 +2300,119 @@ def drive_sync(
 
     transferred: list[str] = []
     verified_uploads: list[dict[str, str]] = []
+    duplicate_remote_names: list[dict[str, Any]] = []
     skipped_cached_count = 0
     sync_state = _load_json_dict(sync_state_path) if not dry_run else {}
     cached_files: dict[str, Any] = dict(sync_state.get("files") or {}) if isinstance(sync_state.get("files"), dict) else {}
 
+    def _ls_folder_items(folder_id: str, label: str) -> list[dict[str, Any]]:
+        ls_proc = _run_gdrive(["readonly", "ls", folder_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+        if ls_proc.returncode != 0:
+            raise CloudOpsError(f"`gdrive readonly ls` failed for {label}: {ls_proc.stderr or ls_proc.stdout}")
+        raw_items = json.loads(ls_proc.stdout or "[]")
+        return [item for item in raw_items if isinstance(item, dict)] if isinstance(raw_items, list) else []
+
     if direction == "pull":
-        downloads: list[tuple[str, str, str, Path, dict[str, Any]]] = []
+        downloads: list[tuple[str, str, str, str, Path, dict[str, Any]]] = []
         for sub in target_subfolders:
             if sub not in sub_ids:
                 continue
             sub_local = local / sub
-            remote_by_name: dict[str, dict[str, Any]] = {}
-            for item in listed_by_sub.get(sub) or []:
-                name = str(item.get("name") or "")
-                file_id = str(item.get("id") or "")
-                if name and file_id:
-                    remote_by_name[name] = item
-            for name in sorted(remote_by_name):
-                item = remote_by_name[name]
-                file_id = str(item["id"])
-                target = sub_local / name
-                if _can_skip_cached_pull(
-                    sub=sub,
-                    name=name,
-                    file_id=file_id,
-                    target=target,
-                    item_meta=item,
-                    cached_files=cached_files,
-                ):
-                    skipped_cached_count += 1
-                    continue
-                downloads.append((sub, name, file_id, target, item))
 
-        transferred = [f"{sub}/{name}" for sub, name, _, _, _ in downloads]
+            # Collect remote files (recursively traversing nested folders for `deliverables/`)
+            collected_entries: list[tuple[str, dict[str, Any]]] = []
+            if sub == "deliverables":
+                queue: list[tuple[str, str, list[dict[str, Any]]]] = [("", sub_ids[sub], listed_by_sub.get(sub) or [])]
+                visited_folder_ids: set[str] = {sub_ids[sub]}
+                while queue:
+                    rel_prefix, _cur_fid, raw_children = queue.pop(0)
+                    for item in raw_children:
+                        name = str(item.get("name") or "")
+                        fid = str(item.get("id") or "")
+                        if not name or not fid:
+                            continue
+                        rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+                        if _gdrive_is_folder(item):
+                            cached_nested_map[f"{sub}/{rel_path}"] = fid
+                            if fid not in visited_folder_ids and not (dry_run and fid.startswith("dry-run-folder-")):
+                                visited_folder_ids.add(fid)
+                                queue.append((rel_path, fid, _ls_folder_items(fid, f"{sub}/{rel_path}")))
+                        else:
+                            collected_entries.append((rel_path, item))
+            else:
+                for item in listed_by_sub.get(sub) or []:
+                    name = str(item.get("name") or "")
+                    fid = str(item.get("id") or "")
+                    if name and fid and not _gdrive_is_folder(item):
+                        collected_entries.append((name, item))
+
+            grouped_by_rel: dict[str, list[dict[str, Any]]] = {}
+            for rel_path, item in collected_entries:
+                grouped_by_rel.setdefault(rel_path, []).append(item)
+
+            for rel_path in sorted(grouped_by_rel):
+                group = grouped_by_rel[rel_path]
+                if len(group) > 1:
+                    duplicate_remote_names.append(
+                        {"subfolder": sub, "path": rel_path, "ids": [str(it.get("id") or "") for it in group]}
+                    )
+                    if sub == "snapshot":
+                        raise CloudOpsError(
+                            f"Ambiguous duplicate remote snapshot file '{rel_path}' in Google Drive."
+                        )
+                # Prefer newest modifiedTime as primary path, and materialize any extra distinct copies safely
+                sorted_group = sorted(
+                    group,
+                    key=lambda it: (str(it.get("modifiedTime") or ""), str(it.get("id") or "")),
+                    reverse=True,
+                )
+                for idx, item in enumerate(sorted_group):
+                    file_id = str(item["id"])
+                    if idx == 0:
+                        rel_target_path = rel_path
+                    else:
+                        p_obj = Path(rel_path)
+                        dup_name = f"{p_obj.stem}__dup_{file_id[:8]}{p_obj.suffix}"
+                        rel_target_path = str(p_obj.with_name(dup_name).as_posix())
+                    target = (sub_local / rel_target_path).resolve()
+                    if not target.is_relative_to(sub_local.resolve()):
+                        raise CloudOpsError(f"Drive path escapes local subfolder: {rel_target_path}")
+                    rel_key = f"{sub}/{rel_target_path}"
+                    if _can_skip_cached_pull(
+                        sub=sub,
+                        rel_key=rel_key,
+                        file_id=file_id,
+                        target=target,
+                        item_meta=item,
+                        cached_files=cached_files,
+                    ):
+                        skipped_cached_count += 1
+                        continue
+                    downloads.append((sub, rel_target_path, rel_key, file_id, target, item))
+
+        transferred = [rel_key for _, _, rel_key, _, _, _ in downloads]
         if downloads and not dry_run:
-            def _dl_one(entry: tuple[str, str, str, Path, dict[str, Any]]) -> tuple[str, dict[str, Any]]:
-                sub_name, fname, fid, tgt, meta = entry
-                dl = _run_gdrive(["readonly", "download", fid, "--out", str(tgt)], runner=runner, sleep_fn=sleep_fn)
-                if dl.returncode != 0 or not tgt.is_file():
-                    raise CloudOpsError(f"`gdrive readonly download` failed for {fname}: {dl.stderr or dl.stdout}")
-                return f"{sub_name}/{fname}", {
+            def _dl_one(entry: tuple[str, str, str, str, Path, dict[str, Any]]) -> tuple[str, dict[str, Any]]:
+                _sub_name, rel_tpath, rel_key, fid, tgt, meta = entry
+                tgt.parent.mkdir(parents=True, exist_ok=True)
+                tmp_tgt = tgt.with_name(f".{tgt.name}.{secrets.token_hex(4)}.tmp")
+                try:
+                    dl = _run_gdrive(["readonly", "download", fid, "--out", str(tmp_tgt)], runner=runner, sleep_fn=sleep_fn)
+                    if dl.returncode != 0 or not tmp_tgt.is_file():
+                        raise CloudOpsError(f"`gdrive readonly download` failed for {rel_tpath}: {dl.stderr or dl.stdout}")
+                    actual_size = tmp_tgt.stat().st_size
+                    if actual_size <= 0:
+                        raise CloudOpsError(f"`gdrive readonly download` wrote empty file for {rel_tpath}.")
+                    expected_size_raw = str(meta.get("size") or "").strip()
+                    if expected_size_raw.isdigit() and int(expected_size_raw) > 0 and actual_size != int(expected_size_raw):
+                        raise CloudOpsError(
+                            f"Downloaded size mismatch for {rel_tpath} (expected {expected_size_raw}, got {actual_size})."
+                        )
+                    os.replace(tmp_tgt, tgt)
+                finally:
+                    if tmp_tgt.exists():
+                        tmp_tgt.unlink(missing_ok=True)
+                return rel_key, {
                     "id": fid,
                     "size": str(meta.get("size") or tgt.stat().st_size),
                     "modifiedTime": str(meta.get("modifiedTime") or ""),
@@ -1965,22 +2432,99 @@ def drive_sync(
             _atomic_write_json(sync_state_path, {"schema_version": 1, "files": cached_files})
 
     elif direction == "push":
+        nested_items_cache: dict[str, dict[str, list[dict[str, Any]]]] = {}
+
+        def _remote_items_map_for_folder(folder_id: str, cache_key: str) -> dict[str, list[dict[str, Any]]]:
+            if cache_key in nested_items_cache:
+                return nested_items_cache[cache_key]
+            items = _ls_folder_items(folder_id, cache_key)
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for item in items:
+                iname = str(item.get("name") or "")
+                iid = str(item.get("id") or "")
+                if iname and iid and not _gdrive_is_folder(item):
+                    grouped.setdefault(iname, []).append(item)
+            nested_items_cache[cache_key] = grouped
+            return grouped
+
+        def _ensure_remote_parent_folder(sub: str, sub_id: str, rel_parent_parts: tuple[str, ...]) -> tuple[str, str]:
+            parent_id = sub_id
+            key_prefix = sub
+            for part in rel_parent_parts:
+                key_prefix = f"{key_prefix}/{part}"
+                fid = cached_nested_map.get(key_prefix, "")
+                if not fid:
+                    fid = (
+                        _find_or_create_drive_folder(
+                            part,
+                            parent_id=parent_id,
+                            create_if_missing=True,
+                            dry_run=dry_run,
+                            runner=runner,
+                            sleep_fn=sleep_fn,
+                        )
+                        or ""
+                    )
+                    if fid:
+                        cached_nested_map[key_prefix] = fid
+                parent_id = fid
+            return parent_id, key_prefix
+
         for sub in target_subfolders:
             sub_id = sub_ids.get(sub)
             if not sub_id:
                 continue
             sub_local = local / sub
-            remote_meta_by_name = {
-                str(item.get("name") or ""): item
-                for item in (listed_by_sub.get(sub) or [])
-                if str(item.get("name") or "") and str(item.get("id") or "")
-            }
-            remote_by_name = {name: str(meta.get("id") or "") for name, meta in remote_meta_by_name.items()}
+            root_grouped: dict[str, list[dict[str, Any]]] = {}
+            for item in listed_by_sub.get(sub) or []:
+                iname = str(item.get("name") or "")
+                iid = str(item.get("id") or "")
+                if iname and iid:
+                    if _gdrive_is_folder(item):
+                        cached_nested_map[f"{sub}/{iname}"] = iid
+                    else:
+                        root_grouped.setdefault(iname, []).append(item)
+            nested_items_cache[sub] = root_grouped
+
             for file_path in sorted(sub_local.rglob("*")):
                 if not file_path.is_file():
                     continue
-                rel_name = file_path.name
-                existing_id = remote_by_name.get(rel_name, "")
+                rel_obj = file_path.relative_to(sub_local)
+                rel_posix = rel_obj.as_posix()
+                rel_key = f"{sub}/{rel_posix}"
+                parent_parts = rel_obj.parts[:-1] if sub == "deliverables" else ()
+                leaf_name = rel_obj.name
+                if parent_parts:
+                    target_parent_id, folder_cache_key = _ensure_remote_parent_folder(sub, sub_id, parent_parts)
+                    if dry_run and target_parent_id.startswith("dry-run-folder-"):
+                        folder_grouped: dict[str, list[dict[str, Any]]] = {}
+                    else:
+                        try:
+                            folder_grouped = _remote_items_map_for_folder(target_parent_id, folder_cache_key)
+                        except CloudOpsError as exc:
+                            if _looks_like_not_found(str(exc)):
+                                for stale_key in [k for k in cached_nested_map if k == sub or k.startswith(f"{sub}/")]:
+                                    cached_nested_map.pop(stale_key, None)
+                                nested_items_cache.pop(folder_cache_key, None)
+                                folder_cache_path.unlink(missing_ok=True)
+                                target_parent_id, folder_cache_key = _ensure_remote_parent_folder(sub, sub_id, parent_parts)
+                                if dry_run and target_parent_id.startswith("dry-run-folder-"):
+                                    folder_grouped = {}
+                                else:
+                                    folder_grouped = _remote_items_map_for_folder(target_parent_id, folder_cache_key)
+                            else:
+                                raise
+                else:
+                    target_parent_id = sub_id
+                    folder_grouped = root_grouped
+
+                matches = folder_grouped.get(leaf_name) or []
+                if len(matches) > 1:
+                    raise CloudOpsError(
+                        f"Ambiguous duplicate remote filenames '{rel_key}' ({len(matches)} entries) in Drive folder."
+                    )
+                rmeta = matches[0] if matches else {}
+                existing_id = str(rmeta.get("id") or "")
                 local_sha = _sha256_file(file_path)
                 local_size = str(file_path.stat().st_size)
                 should_update_existing = False
@@ -1988,52 +2532,68 @@ def drive_sync(
                     if sub == "snapshot":
                         should_update_existing = True
                     elif sub == "deliverables":
-                        rmeta = remote_meta_by_name.get(rel_name) or {}
-                        rsize = str(rmeta.get("size") or "")
-                        rmd5 = str(rmeta.get("md5Checksum") or "").strip().lower()
-                        cached_entry = cached_files.get(f"{sub}/{rel_name}")
-                        csha = str(cached_entry.get("sha256") or "") if isinstance(cached_entry, Mapping) else ""
+                        should_update_existing = not _deliverable_remote_matches_local(
+                            rel_key=rel_key,
+                            existing_id=existing_id,
+                            file_path=file_path,
+                            local_sha=local_sha,
+                            local_size=local_size,
+                            remote_meta=rmeta,
+                            cached_files=cached_files,
+                        )
+                    else:
+                        rsize = str(rmeta.get("size") or "").strip()
                         if rsize and rsize != local_size:
-                            should_update_existing = True
-                        elif rmd5:
-                            local_md5 = hashlib.md5(file_path.read_bytes()).hexdigest().lower()
-                            if rmd5 != local_md5:
-                                should_update_existing = True
-                        elif csha and csha != local_sha:
-                            should_update_existing = True
+                            raise CloudOpsError(
+                                f"Remote immutable record '{rel_key}' size mismatch (remote={rsize}, local={local_size})."
+                            )
                     if not should_update_existing:
                         skipped_cached_count += 1
                         continue
-                transferred.append(f"{sub}/{rel_name}")
+                transferred.append(rel_key)
                 if not dry_run:
                     if existing_id and should_update_existing:
                         up = _run_gdrive(["mutate", "update", existing_id, str(file_path)], runner=runner, sleep_fn=sleep_fn)
                         if up.returncode != 0:
-                            raise CloudOpsError(f"`gdrive mutate update` failed for {rel_name}: {up.stderr or up.stdout}")
+                            raise CloudOpsError(f"`gdrive mutate update` failed for {rel_posix}: {up.stderr or up.stdout}")
                         uploaded_id = _extract_gdrive_created_id(up.stdout) or existing_id
                     else:
-                        up = _run_gdrive(["mutate", "upload", str(file_path), "--parent", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+                        up = _run_gdrive(
+                            ["mutate", "upload", str(file_path), "--parent", target_parent_id, "--json"],
+                            runner=runner,
+                            sleep_fn=sleep_fn,
+                        )
                         if up.returncode != 0:
-                            raise CloudOpsError(f"`gdrive mutate upload` failed for {rel_name}: {up.stderr or up.stdout}")
+                            raise CloudOpsError(f"`gdrive mutate upload` failed for {rel_posix}: {up.stderr or up.stdout}")
                         uploaded_id = _extract_gdrive_created_id(up.stdout)
                         if not uploaded_id:
-                            verify_ls = _run_gdrive(["readonly", "ls", sub_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+                            verify_ls = _run_gdrive(["readonly", "ls", target_parent_id, "--json"], runner=runner, sleep_fn=sleep_fn)
                             if verify_ls.returncode == 0:
                                 for vitem in json.loads(verify_ls.stdout or "[]"):
-                                    if isinstance(vitem, dict) and vitem.get("name") == rel_name:
+                                    if isinstance(vitem, dict) and vitem.get("name") == leaf_name:
                                         uploaded_id = str(vitem.get("id") or "")
                                         break
                         if not uploaded_id:
-                            raise CloudOpsError(f"`gdrive mutate upload` completed without verifying remote file ID for {sub}/{rel_name}.")
-                    remote_by_name[rel_name] = uploaded_id
-                    cached_files[f"{sub}/{rel_name}"] = {
+                            raise CloudOpsError(
+                                f"`gdrive mutate upload` completed without verifying remote file ID for {rel_key}."
+                            )
+                    folder_grouped[leaf_name] = [
+                        {
+                            "id": uploaded_id,
+                            "name": leaf_name,
+                            "size": local_size,
+                            "modifiedTime": "",
+                            "md5Checksum": "",
+                        }
+                    ]
+                    cached_files[rel_key] = {
                         "id": uploaded_id,
                         "size": local_size,
                         "modifiedTime": "",
                         "md5Checksum": "",
                         "sha256": local_sha,
                     }
-                    verified_uploads.append({"path": f"{sub}/{rel_name}", "file_id": uploaded_id})
+                    verified_uploads.append({"path": rel_key, "file_id": uploaded_id})
         if not dry_run:
             _atomic_write_json(sync_state_path, {"schema_version": 1, "files": cached_files})
 
@@ -2053,7 +2613,13 @@ def drive_sync(
         merged_sub_cache = {**cached_sub_map, **{k: v for k, v in sub_ids.items() if v}}
         _atomic_write_json(
             folder_cache_path,
-            {"schema_version": 1, "drive_folder": folder, "root_id": root_id, "subfolders": merged_sub_cache},
+            {
+                "schema_version": 2,
+                "drive_folder": folder,
+                "root_id": root_id,
+                "subfolders": merged_sub_cache,
+                "nested_folders": cached_nested_map,
+            },
         )
 
     return {
@@ -2067,35 +2633,80 @@ def drive_sync(
         "skipped_cached_count": skipped_cached_count,
         "transferred_files": transferred,
         "verified_uploads": verified_uploads,
+        "duplicate_remote_names": duplicate_remote_names,
         "elapsed_seconds": round(time.monotonic() - started, 3),
     }
 
 
-def _find_deliverable(deliverables_dir: Path | None, filename: str) -> Path | None:
+def _find_deliverable(
+    deliverables_dir: Path | None,
+    filename: str,
+    *,
+    relpath: str = "",
+    expected_sha: str = "",
+) -> Path | None:
     if deliverables_dir is None or not deliverables_dir.is_dir():
         return None
-    for candidate in deliverables_dir.rglob(filename):
-        if candidate.is_file() and candidate.name == filename:
-            return candidate.resolve()
-    return None
+    root = deliverables_dir.expanduser().resolve()
+    if relpath:
+        direct = (root / relpath).resolve()
+        if direct.is_relative_to(root) and direct.is_file():
+            return direct
+    matches = sorted(
+        candidate.resolve()
+        for candidate in root.rglob(filename)
+        if candidate.is_file() and candidate.name == filename
+    )
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    if expected_sha:
+        for candidate in matches:
+            if _sha256_file(candidate) == expected_sha:
+                return candidate
+    return matches[0]
 
 
-def reconcile_return(
+def _resolve_reconcile_dest_path(
+    dest_base: Path,
     *,
-    ops_dir: Path,
-    key_material: str,
-    translate_appdata_dir: Path,
-    honorarios_root: Path,
-    deliverables_dir: Path | None = None,
-    deliverables_dest: Path | None = None,
-    apply: bool = False,
-    honorarios_repo: Path | None = None,
-    allow_synthetic: bool = False,
+    module_sub: str,
+    op_id: str,
+    filename: str,
+    relpath: str,
+    actual_sha: str,
+    planned_dest_hashes: dict[Path, str],
+) -> tuple[Path, str]:
+    default_dst = (dest_base / module_sub / filename).resolve()
+    existing_conflict = (default_dst.exists() and _sha256_file(default_dst) != actual_sha) or (
+        default_dst in planned_dest_hashes and planned_dest_hashes[default_dst] != actual_sha
+    )
+    if not existing_conflict:
+        planned_dest_hashes[default_dst] = actual_sha
+        return default_dst, ""
+    if not relpath:
+        return default_dst, f"Destination deliverable already exists with different bytes: {default_dst}"
+    scoped_dst = (dest_base / module_sub / op_id / filename).resolve()
+    if (scoped_dst.exists() and _sha256_file(scoped_dst) != actual_sha) or (
+        scoped_dst in planned_dest_hashes and planned_dest_hashes[scoped_dst] != actual_sha
+    ):
+        return scoped_dst, f"Operation-scoped deliverable destination already exists with different bytes: {scoped_dst}"
+    planned_dest_hashes[scoped_dst] = actual_sha
+    return scoped_dst, ""
+
+
+def _plan_reconcile(
+    *,
+    ops: list[tuple[Path, dict[str, Any]]],
+    t_appdata: Path,
+    h_root: Path,
+    deliverables_dir: Path | None,
+    dest_base: Path,
+    apply: bool,
+    honorarios_repo: Path | None,
+    allow_synthetic: bool,
 ) -> dict[str, Any]:
-    """Safely and idempotently reconcile cloud operations back into canonical Windows storage."""
-    ops = _load_op_records(ops_dir.expanduser().resolve(), key_material=key_material)
-    t_appdata = translate_appdata_dir.expanduser().resolve()
-    h_root = honorarios_root.expanduser().resolve()
     state_file = t_appdata / "cloud_ops_reconciled.json"
     prior_state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {}
     reconciled_ids = set(prior_state.get("reconciled_operation_ids") or [])
@@ -2107,10 +2718,9 @@ def reconcile_return(
     pending_log: list[dict[str, Any]] = []
     pending_op_ids: list[str] = []
     deliverable_copies: list[tuple[Path, Path]] = []
+    planned_dest_hashes: dict[Path, str] = {}
 
-    dest_base = (deliverables_dest or (t_appdata / "cloud_deliverables")).expanduser().resolve()
-
-    for op_path, payload in ops:
+    for _op_path, payload in ops:
         op_id = str(payload["operation_id"])
         if op_id in reconciled_ids:
             already_reconciled.append(op_id)
@@ -2126,9 +2736,15 @@ def reconcile_return(
         if payload["module"] == "translate":
             row = dict(payload.get("reconciled_job_row") or {})
             filename = str(payload.get("output_docx_filename") or "").strip()
+            relpath = str(payload.get("output_docx_relpath") or "").strip()
             expected_sha = str(payload.get("output_docx_sha256") or "").strip()
             resolved_deliverables = deliverables_dir.expanduser().resolve() if deliverables_dir else None
-            src_file = _find_deliverable(resolved_deliverables, filename)
+            src_file = _find_deliverable(
+                resolved_deliverables,
+                filename,
+                relpath=relpath,
+                expected_sha=expected_sha,
+            )
             if resolved_deliverables is not None and filename and src_file is None:
                 conflicts.append(f"Missing Translate deliverable '{filename}' expected by {op_id} in {resolved_deliverables}.")
                 continue
@@ -2137,9 +2753,17 @@ def reconcile_return(
                 if expected_sha and actual_sha != expected_sha:
                     conflicts.append(f"Translate deliverable SHA-256 mismatch for {filename} ({op_id}).")
                     continue
-                dst_file = dest_base / "translate" / filename
-                if dst_file.exists() and _sha256_file(dst_file) != actual_sha:
-                    conflicts.append(f"Destination deliverable already exists with different bytes: {dst_file}")
+                dst_file, dest_err = _resolve_reconcile_dest_path(
+                    dest_base,
+                    module_sub="translate",
+                    op_id=op_id,
+                    filename=filename,
+                    relpath=relpath,
+                    actual_sha=actual_sha,
+                    planned_dest_hashes=planned_dest_hashes,
+                )
+                if dest_err:
+                    conflicts.append(dest_err)
                     continue
                 deliverable_copies.append((src_file, dst_file))
                 row["output_docx_path"] = str(dst_file)
@@ -2175,40 +2799,89 @@ def reconcile_return(
                     )
                     continue
             resolved_deliverables = deliverables_dir.expanduser().resolve() if deliverables_dir else None
+            hon_dest_by_name: dict[str, str] = {}
+            hon_dest_by_sha: dict[str, str] = {}
+            hon_deliv_error = False
             for d_entry in payload.get("deliverables") or []:
                 filename = str(d_entry.get("filename") or "").strip()
+                relpath = str(d_entry.get("relpath") or "").strip()
                 expected_sha = str(d_entry.get("sha256") or "").strip()
-                src_file = _find_deliverable(resolved_deliverables, filename)
+                src_file = _find_deliverable(
+                    resolved_deliverables,
+                    filename,
+                    relpath=relpath,
+                    expected_sha=expected_sha,
+                )
                 if resolved_deliverables is not None and filename and src_file is None:
                     conflicts.append(f"Missing Honorários deliverable '{filename}' expected by {op_id} in {resolved_deliverables}.")
+                    hon_deliv_error = True
                     continue
                 if src_file is not None:
                     actual_sha = _sha256_file(src_file)
                     if expected_sha and actual_sha != expected_sha:
                         conflicts.append(f"Honorários deliverable SHA-256 mismatch for {filename} ({op_id}).")
+                        hon_deliv_error = True
                         continue
-                    dst_file = dest_base / "honorarios" / filename
-                    if dst_file.exists() and _sha256_file(dst_file) != actual_sha:
-                        conflicts.append(f"Destination deliverable already exists with different bytes: {dst_file}")
+                    dst_file, dest_err = _resolve_reconcile_dest_path(
+                        dest_base,
+                        module_sub="honorarios",
+                        op_id=op_id,
+                        filename=filename,
+                        relpath=relpath,
+                        actual_sha=actual_sha,
+                        planned_dest_hashes=planned_dest_hashes,
+                    )
+                    if dest_err:
+                        conflicts.append(dest_err)
+                        hon_deliv_error = True
                         continue
                     deliverable_copies.append((src_file, dst_file))
+                    hon_dest_by_name[filename] = str(dst_file)
+                    hon_dest_by_sha[actual_sha] = str(dst_file)
+            if hon_deliv_error:
+                continue
+
+            is_status_only = (payload.get("action") == "status_update") or not (payload.get("deliverables") or [])
+
+            def _rewritten_hon_pdf(raw_pdf: Any, *, pdf_sha: Any = "") -> str:
+                bname = Path(str(raw_pdf)).name
+                sha_norm = str(pdf_sha or "").strip().lower()
+                if bname in hon_dest_by_name:
+                    return hon_dest_by_name[bname]
+                if sha_norm and sha_norm in hon_dest_by_sha:
+                    return hon_dest_by_sha[sha_norm]
+                if is_status_only:
+                    return ""
+                return str(dest_base / "honorarios" / bname)
 
             for entry in payload.get("duplicate_index_entries") or []:
                 e = dict(entry)
                 if e.get("pdf"):
-                    e["pdf"] = str(dest_base / "honorarios" / Path(str(e["pdf"])).name)
+                    rewritten = _rewritten_hon_pdf(e["pdf"], pdf_sha=e.get("pdf_sha256"))
+                    if rewritten:
+                        e["pdf"] = rewritten
+                    else:
+                        e.pop("pdf", None)
                 pending_dup.append(e)
             for entry in payload.get("draft_log_entries") or []:
                 e = dict(entry)
                 if e.get("pdf"):
-                    e["pdf"] = str(dest_base / "honorarios" / Path(str(e["pdf"])).name)
+                    rewritten = _rewritten_hon_pdf(e["pdf"], pdf_sha=e.get("pdf_sha256"))
+                    if rewritten:
+                        e["pdf"] = rewritten
+                    else:
+                        e.pop("pdf", None)
                 if isinstance(e.get("underlying_requests"), list):
                     rewritten_subs: list[Any] = []
                     for sub_req in e["underlying_requests"]:
                         if isinstance(sub_req, Mapping):
                             sr = dict(sub_req)
                             if sr.get("pdf"):
-                                sr["pdf"] = str(dest_base / "honorarios" / Path(str(sr["pdf"])).name)
+                                rewritten_sub = _rewritten_hon_pdf(sr["pdf"], pdf_sha=sr.get("pdf_sha256") or e.get("pdf_sha256"))
+                                if rewritten_sub:
+                                    sr["pdf"] = rewritten_sub
+                                else:
+                                    sr.pop("pdf", None)
                             rewritten_subs.append(sr)
                         else:
                             rewritten_subs.append(sub_req)
@@ -2269,67 +2942,132 @@ def reconcile_return(
         "deliverables_to_copy": [str(dst) for _, dst in deliverable_copies],
         "conflicts": conflicts,
     }
-    if not apply or conflicts:
+    return {
+        "result": result,
+        "state_file": state_file,
+        "reconciled_ids": reconciled_ids,
+        "pending_op_ids": pending_op_ids,
+        "pending_translate_rows": pending_translate_rows,
+        "pending_dup": pending_dup,
+        "pending_log": pending_log,
+        "merged_dup": merged_dup,
+        "merged_log": merged_log,
+        "deliverable_copies": deliverable_copies,
+        "db_path": db_path,
+    }
+
+
+def reconcile_return(
+    *,
+    ops_dir: Path,
+    key_material: str,
+    translate_appdata_dir: Path,
+    honorarios_root: Path,
+    deliverables_dir: Path | None = None,
+    deliverables_dest: Path | None = None,
+    apply: bool = False,
+    honorarios_repo: Path | None = None,
+    allow_synthetic: bool = False,
+) -> dict[str, Any]:
+    """Safely and idempotently reconcile cloud operations back into canonical Windows storage."""
+    ops = _load_op_records(ops_dir.expanduser().resolve(), key_material=key_material)
+    t_appdata = translate_appdata_dir.expanduser().resolve()
+    h_root = honorarios_root.expanduser().resolve()
+    dest_base = (deliverables_dest or (t_appdata / "cloud_deliverables")).expanduser().resolve()
+
+    if not apply:
+        return _plan_reconcile(
+            ops=ops,
+            t_appdata=t_appdata,
+            h_root=h_root,
+            deliverables_dir=deliverables_dir,
+            dest_base=dest_base,
+            apply=False,
+            honorarios_repo=honorarios_repo,
+            allow_synthetic=allow_synthetic,
+        )["result"]
+
+    with _reconcile_file_lock(t_appdata / ".cloud_ops_reconcile.lock"):
+        plan = _plan_reconcile(
+            ops=ops,
+            t_appdata=t_appdata,
+            h_root=h_root,
+            deliverables_dir=deliverables_dir,
+            dest_base=dest_base,
+            apply=True,
+            honorarios_repo=honorarios_repo,
+            allow_synthetic=allow_synthetic,
+        )
+        result = plan["result"]
+        if plan["result"]["conflicts"]:
+            return result
+
+        db_path: Path = plan["db_path"]
+        safety_dir = t_appdata / "pre_reconcile_backups" / _utc_stamp()
+        safety_dir.mkdir(parents=True, exist_ok=True)
+        if db_path.is_file():
+            shutil.copy2(db_path, safety_dir / "job_log.sqlite3")
+        for name in ("duplicate-index.json", "gmail-draft-log.json"):
+            src_ledger = h_root / "data" / name
+            if src_ledger.is_file():
+                shutil.copy2(src_ledger, safety_dir / name)
+
+        for src_file, dst_file in plan["deliverable_copies"]:
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            if not dst_file.exists():
+                tmp_dst = dst_file.with_name(f".{dst_file.name}.{secrets.token_hex(4)}.tmp")
+                try:
+                    shutil.copy2(src_file, tmp_dst)
+                    os.replace(tmp_dst, dst_file)
+                finally:
+                    if tmp_dst.exists():
+                        tmp_dst.unlink(missing_ok=True)
+
+        inserted_rows = 0
+        pending_translate_rows = plan["pending_translate_rows"]
+        if pending_translate_rows:
+            with closing(open_job_log(db_path)) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for row in pending_translate_rows:
+                        if _insert_job_row_dedup(conn, row):
+                            inserted_rows += 1
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+
+        if plan["merged_dup"] is not None and plan["merged_log"] is not None:
+            ok, _, reason = _ensure_honorarios_importable(honorarios_repo)
+            if not ok:
+                raise CloudOpsError(f"Honorários repository unavailable during apply ({reason}).")
+            from honorarios_app.backup import runtime_lock
+            from scripts.state_store import atomic_write_json as h_atomic_write_json
+
+            dup_target = h_root / "data" / "duplicate-index.json"
+            log_target = h_root / "data" / "gmail-draft-log.json"
+            with runtime_lock(log_target):
+                merged_dup_locked, merged_log_locked = _merge_honorarios_ledger_files(
+                    honorarios_root=h_root,
+                    incoming_dup=plan["pending_dup"],
+                    incoming_log=plan["pending_log"],
+                    honorarios_repo=honorarios_repo,
+                )
+                h_atomic_write_json(dup_target, merged_dup_locked)
+                h_atomic_write_json(log_target, merged_log_locked)
+
+        new_reconciled = sorted(plan["reconciled_ids"] | set(plan["pending_op_ids"]))
+        _atomic_write_json(
+            plan["state_file"],
+            {
+                "schema_version": 1,
+                "updated_at": _utc_now_iso(),
+                "reconciled_operation_ids": new_reconciled,
+            },
+        )
+        result["translate_rows_inserted"] = inserted_rows
+        result["safety_backup_dir"] = str(safety_dir)
         return result
-
-    safety_dir = t_appdata / "pre_reconcile_backups" / _utc_stamp()
-    safety_dir.mkdir(parents=True, exist_ok=True)
-    if db_path.is_file():
-        shutil.copy2(db_path, safety_dir / "job_log.sqlite3")
-    for name in ("duplicate-index.json", "gmail-draft-log.json"):
-        src_ledger = h_root / "data" / name
-        if src_ledger.is_file():
-            shutil.copy2(src_ledger, safety_dir / name)
-
-    for src_file, dst_file in deliverable_copies:
-        dst_file.parent.mkdir(parents=True, exist_ok=True)
-        if not dst_file.exists():
-            tmp_dst = dst_file.with_name(f".{dst_file.name}.{secrets.token_hex(4)}.tmp")
-            try:
-                shutil.copy2(src_file, tmp_dst)
-                os.replace(tmp_dst, dst_file)
-            finally:
-                if tmp_dst.exists():
-                    tmp_dst.unlink(missing_ok=True)
-
-    inserted_rows = 0
-    if pending_translate_rows:
-        with closing(open_job_log(db_path)) as conn:
-            for row in pending_translate_rows:
-                if _insert_job_row_dedup(conn, row):
-                    inserted_rows += 1
-
-    if merged_dup is not None and merged_log is not None:
-        ok, _, reason = _ensure_honorarios_importable(honorarios_repo)
-        if not ok:
-            raise CloudOpsError(f"Honorários repository unavailable during apply ({reason}).")
-        from honorarios_app.backup import runtime_lock
-        from scripts.state_store import atomic_write_json as h_atomic_write_json
-
-        dup_target = h_root / "data" / "duplicate-index.json"
-        log_target = h_root / "data" / "gmail-draft-log.json"
-        with runtime_lock(log_target):
-            merged_dup_locked, merged_log_locked = _merge_honorarios_ledger_files(
-                honorarios_root=h_root,
-                incoming_dup=pending_dup,
-                incoming_log=pending_log,
-                honorarios_repo=honorarios_repo,
-            )
-            h_atomic_write_json(dup_target, merged_dup_locked)
-            h_atomic_write_json(log_target, merged_log_locked)
-
-    new_reconciled = sorted(reconciled_ids | set(pending_op_ids))
-    _atomic_write_json(
-        state_file,
-        {
-            "schema_version": 1,
-            "updated_at": _utc_now_iso(),
-            "reconciled_operation_ids": new_reconciled,
-        },
-    )
-    result["translate_rows_inserted"] = inserted_rows
-    result["safety_backup_dir"] = str(safety_dir)
-    return result
 
 
 def _run_gmail(
@@ -2370,7 +3108,16 @@ def _run_gmail(
     max_attempts = 1 if ns == "mutate" else 3
     last_proc: subprocess.CompletedProcess[str] | None = None
     for attempt in range(max_attempts):
-        last_proc = runner(cmd, capture_output=True, text=True, check=False, timeout=60, env=child_env)
+        try:
+            last_proc = runner(cmd, capture_output=True, text=True, check=False, timeout=60, env=child_env)
+        except subprocess.TimeoutExpired as exc:
+            if ns == "mutate" or attempt == max_attempts - 1:
+                raise CloudOpsError(
+                    f"Gmail CLI command timed out after {attempt + 1} attempt(s) "
+                    f"(no retry for mutating commands): {' '.join(str(x) for x in args[:2])}"
+                ) from exc
+            sleep_fn(float(1 << attempt))
+            continue
         if last_proc.returncode == 0:
             return last_proc
         err_text = f"{last_proc.stderr or ''}\n{last_proc.stdout or ''}".lower()
@@ -2437,28 +3184,6 @@ def _parse_gmail_headers(payload: Mapping[str, Any]) -> dict[str, str]:
 
 def _extract_gmail_attachments(msg_obj: Mapping[str, Any]) -> list[dict[str, Any]]:
     collected: list[dict[str, Any]] = []
-    raw_flat = msg_obj.get("attachments")
-    if isinstance(raw_flat, list):
-        for item in raw_flat:
-            if not isinstance(item, Mapping):
-                continue
-            fname = str(item.get("filename") or item.get("name") or "").strip()
-            att_id = str(item.get("attachmentId") or item.get("attachment_id") or item.get("id") or "").strip()
-            mime = str(item.get("mimeType") or item.get("mime_type") or "").strip()
-            size = int(item.get("size") or 0)
-            if fname or att_id:
-                suffix = Path(fname).suffix.lower() if fname else ""
-                collected.append(
-                    {
-                        "filename": fname,
-                        "attachment_id": att_id,
-                        "mime_type": mime,
-                        "size": size,
-                        "is_translatable": suffix in _GMAIL_TRANSLATABLE_SUFFIXES,
-                        "inline_data_b64": str(item.get("data") or ""),
-                    }
-                )
-
     payload = msg_obj.get("payload")
     if isinstance(payload, Mapping):
         stack: list[Mapping[str, Any]] = [payload]
@@ -2475,6 +3200,7 @@ def _extract_gmail_attachments(msg_obj: Mapping[str, Any]) -> list[dict[str, Any
             if filename or disp.startswith("attachment"):
                 body = part.get("body") if isinstance(part.get("body"), Mapping) else {}
                 att_id = str(body.get("attachmentId") or part.get("attachmentId") or "").strip()
+                part_id = str(part.get("partId") or part.get("part_id") or "").strip()
                 mime = str(part.get("mimeType") or "").strip()
                 size = int(body.get("size") or part.get("size") or 0)
                 inline_data = str(body.get("data") or "")
@@ -2483,10 +3209,37 @@ def _extract_gmail_attachments(msg_obj: Mapping[str, Any]) -> list[dict[str, Any
                     {
                         "filename": filename,
                         "attachment_id": att_id,
+                        "part_id": part_id,
+                        "attachment_index": len(collected),
                         "mime_type": mime,
                         "size": size,
                         "is_translatable": suffix in _GMAIL_TRANSLATABLE_SUFFIXES,
                         "inline_data_b64": inline_data,
+                    }
+                )
+
+    raw_flat = msg_obj.get("attachments")
+    if isinstance(raw_flat, list) and not collected:
+        for item in raw_flat:
+            if not isinstance(item, Mapping):
+                continue
+            fname = str(item.get("filename") or item.get("name") or "").strip()
+            att_id = str(item.get("attachmentId") or item.get("attachment_id") or item.get("id") or "").strip()
+            part_id = str(item.get("partId") or item.get("part_id") or "").strip()
+            mime = str(item.get("mimeType") or item.get("mime_type") or "").strip()
+            size = int(item.get("size") or 0)
+            if fname or att_id:
+                suffix = Path(fname).suffix.lower() if fname else ""
+                collected.append(
+                    {
+                        "filename": fname,
+                        "attachment_id": att_id,
+                        "part_id": part_id,
+                        "attachment_index": len(collected),
+                        "mime_type": mime,
+                        "size": size,
+                        "is_translatable": suffix in _GMAIL_TRANSLATABLE_SUFFIXES,
+                        "inline_data_b64": str(item.get("data") or ""),
                     }
                 )
     return collected
@@ -2496,10 +3249,42 @@ def _public_attachment_meta(item: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "filename": str(item.get("filename") or ""),
         "attachment_id": str(item.get("attachment_id") or ""),
+        "part_id": str(item.get("part_id") or ""),
+        "attachment_index": int(item.get("attachment_index") or 0),
         "mime_type": str(item.get("mime_type") or ""),
         "size": int(item.get("size") or 0),
         "is_translatable": bool(item.get("is_translatable")),
     }
+
+
+def _extract_gmail_message_body_text(msg_obj: Mapping[str, Any]) -> str:
+    payload = msg_obj.get("payload")
+    if isinstance(payload, Mapping):
+        stack: list[Mapping[str, Any]] = [payload]
+        seen = 0
+        plain_chunks: list[str] = []
+        while stack and seen < 256:
+            part = stack.pop()
+            seen += 1
+            children = part.get("parts") or []
+            if isinstance(children, list) and children:
+                stack.extend(child for child in reversed(children) if isinstance(child, Mapping))
+            mime = str(part.get("mimeType") or "").strip().casefold()
+            fname = str(part.get("filename") or "").strip()
+            if not fname and mime in {"text/plain", ""}:
+                body = part.get("body") if isinstance(part.get("body"), Mapping) else {}
+                raw_b64 = str(body.get("data") or "").strip()
+                if raw_b64:
+                    try:
+                        decoded = base64.b64decode(raw_b64 + "=" * (-len(raw_b64) % 4), altchars=b"-_")
+                        plain_chunks.append(decoded.decode("utf-8", errors="replace"))
+                    except (ValueError, binascii.Error):
+                        pass
+        if plain_chunks:
+            return "\n".join(plain_chunks)
+    if msg_obj.get("body_text"):
+        return str(msg_obj.get("body_text") or "")
+    return ""
 
 
 def _extract_gmail_message_meta(msg_obj: Mapping[str, Any], *, include_inline_data: bool = False) -> dict[str, Any]:
@@ -2509,12 +3294,13 @@ def _extract_gmail_message_meta(msg_obj: Mapping[str, Any], *, include_inline_da
     labels = [str(label) for label in (labels_raw or []) if str(label or "").strip()]
     raw_atts = _extract_gmail_attachments(msg_obj)
     attachments = raw_atts if include_inline_data else [_public_attachment_meta(att) for att in raw_atts]
-    return {
+    meta: dict[str, Any] = {
         "message_id": str(msg_obj.get("id") or msg_obj.get("message_id") or msg_obj.get("messageId") or "").strip(),
         "thread_id": str(msg_obj.get("threadId") or msg_obj.get("thread_id") or "").strip(),
         "labels": labels,
         "internal_date": str(msg_obj.get("internalDate") or msg_obj.get("internal_date") or "").strip(),
         "from": _decode_rfc2047(headers.get("from") or msg_obj.get("from") or ""),
+        "reply_to": _decode_rfc2047(headers.get("reply-to") or msg_obj.get("reply_to") or msg_obj.get("replyTo") or ""),
         "to": _decode_rfc2047(headers.get("to") or msg_obj.get("to") or ""),
         "cc": _decode_rfc2047(headers.get("cc") or msg_obj.get("cc") or ""),
         "bcc": _decode_rfc2047(headers.get("bcc") or msg_obj.get("bcc") or ""),
@@ -2522,6 +3308,9 @@ def _extract_gmail_message_meta(msg_obj: Mapping[str, Any], *, include_inline_da
         "date": _decode_rfc2047(headers.get("date") or msg_obj.get("date") or ""),
         "attachments": attachments,
     }
+    if include_inline_data:
+        meta["body_text"] = _extract_gmail_message_body_text(msg_obj)
+    return meta
 
 
 def _extract_search_message_ids(stdout: str) -> list[str]:
@@ -2598,9 +3387,9 @@ def _extract_created_draft_ids(stdout: str) -> dict[str, str]:
     }
 
 
-def _extract_gmail_draft_details(draft_obj: Mapping[str, Any]) -> dict[str, Any]:
+def _extract_gmail_draft_details(draft_obj: Mapping[str, Any], *, include_inline_data: bool = False) -> dict[str, Any]:
     msg = draft_obj.get("message") if isinstance(draft_obj.get("message"), Mapping) else draft_obj
-    meta = _extract_gmail_message_meta(msg)
+    meta = _extract_gmail_message_meta(msg, include_inline_data=include_inline_data)
     draft_id = str(draft_obj.get("id") or draft_obj.get("draft_id") or draft_obj.get("draftId") or "").strip()
     if not meta["to"] and draft_obj.get("to"):
         meta["to"] = _decode_rfc2047(draft_obj.get("to"))
@@ -2609,8 +3398,180 @@ def _extract_gmail_draft_details(draft_obj: Mapping[str, Any]) -> dict[str, Any]
     if not meta["thread_id"] and (draft_obj.get("threadId") or draft_obj.get("thread_id")):
         meta["thread_id"] = str(draft_obj.get("threadId") or draft_obj.get("thread_id") or "").strip()
     if not meta["attachments"] and isinstance(draft_obj.get("attachments"), list):
-        meta["attachments"] = [_public_attachment_meta(att) for att in _extract_gmail_attachments(draft_obj)]
+        raw_atts = _extract_gmail_attachments(draft_obj)
+        meta["attachments"] = raw_atts if include_inline_data else [_public_attachment_meta(att) for att in raw_atts]
     return {"draft_id": draft_id, **meta}
+
+
+def _cloud_draft_index_path(runtime_dir: Path | None) -> Path | None:
+    if runtime_dir is None:
+        return None
+    return runtime_dir.expanduser().resolve() / "meta" / _CLOUD_DRAFT_INDEX_FILENAME
+
+
+def _load_cloud_draft_index(runtime_dir: Path | None) -> dict[str, dict[str, Any]]:
+    path = _cloud_draft_index_path(runtime_dir)
+    if path is None or not path.is_file():
+        return {}
+    data = _load_json_dict(path)
+    entries = data.get("drafts") if isinstance(data.get("drafts"), dict) else data
+    if not isinstance(entries, dict):
+        return {}
+    return {str(k): dict(v) for k, v in entries.items() if str(k) and isinstance(v, Mapping)}
+
+
+def _record_cloud_draft_index(
+    runtime_dir: Path | None,
+    *,
+    kind: str,
+    draft_id: str,
+    message_id: str,
+    thread_id: str,
+    source_message_id: str = "",
+    to: str,
+    subject: str,
+    body_text: str,
+    attachments: list[Path],
+    operation_id: str = "",
+    ops_dir: Path | None = None,
+    key_material: str | None = None,
+) -> None:
+    path = _cloud_draft_index_path(runtime_dir)
+    if not draft_id:
+        return
+    entry = {
+        "kind": kind,
+        "draft_id": draft_id,
+        "message_id": message_id,
+        "thread_id": thread_id,
+        "source_message_id": source_message_id,
+        "to": to,
+        "subject": subject,
+        "body_sha256": _sha256_bytes(body_text.encode("utf-8")) if body_text else "",
+        "attachments": [
+            {"filename": p.name, "size": p.stat().st_size, "sha256": _sha256_file(p)}
+            for p in attachments
+        ],
+        "operation_id": operation_id,
+        "created_at": _utc_now_iso(),
+    }
+    if path is not None:
+        index = _load_cloud_draft_index(runtime_dir)
+        index[draft_id] = entry
+        _atomic_write_json(path, {"schema_version": 1, "drafts": index})
+        _chmod_owner_only(path)
+    if ops_dir is not None and key_material:
+        op_id = f"didx-{_utc_stamp()}-{secrets.token_hex(4)}"
+        _write_op_record(
+            ops_dir.expanduser().resolve(),
+            {
+                "schema_version": 1,
+                "operation_id": op_id,
+                "created_at": _utc_now_iso(),
+                "module": "draft_index",
+                "synthetic_test": _runtime_is_synthetic(runtime_dir) if runtime_dir is not None else False,
+                "draft_index_entry": entry,
+            },
+            key_material=key_material,
+        )
+
+
+def _known_recorded_hashes_for_draft(runtime_dir: Path | None, draft_id: str) -> tuple[Counter[str], str]:
+    """Return recorded (attachment_sha256 Counter, body_sha256) from cloud index + Honorários log."""
+    att_hashes: Counter[str] = Counter()
+    body_sha = ""
+    index = _load_cloud_draft_index(runtime_dir)
+    rec = index.get(draft_id)
+    if isinstance(rec, Mapping):
+        body_sha = str(rec.get("body_sha256") or "")
+        for item in rec.get("attachments") or []:
+            if isinstance(item, Mapping):
+                h = str(item.get("sha256") or "").strip().lower()
+                if _SHA256_HEX_RE.fullmatch(h):
+                    att_hashes[h] += 1
+        if att_hashes:
+            return att_hashes, body_sha
+    if runtime_dir is not None:
+        log_path = runtime_dir.expanduser().resolve() / "honorarios" / "data" / "gmail-draft-log.json"
+        if log_path.is_file():
+            try:
+                rows = json.loads(log_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                rows = []
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, Mapping) and str(row.get("draft_id") or "").strip() == draft_id:
+                    _, h_list, _ = _record_expected_hashes_and_names(row)
+                    for h in h_list:
+                        att_hashes[h] += 1
+                    break
+    return att_hashes, body_sha
+
+
+def _known_candidate_draft_ids(
+    runtime_dir: Path | None,
+    *,
+    expected_attachments: list[Path],
+    to: str = "",
+    subject: str = "",
+    thread_id: str = "",
+    source_message_id: str = "",
+    operation_id: str = "",
+) -> list[str]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    expected_to_set = _normalize_email_set(to)
+    expected_subj_norm = _normalize_subject_text(subject)
+    expected_basenames = sorted(p.name.casefold() for p in expected_attachments)
+
+    def _add(did: Any) -> None:
+        d = str(did or "").strip()
+        if d and not d.startswith("cloud-prepared-") and d not in seen:
+            seen.add(d)
+            ordered.append(d)
+
+    for did, entry in _load_cloud_draft_index(runtime_dir).items():
+        e_thread = str(entry.get("thread_id") or "").strip()
+        e_src = str(entry.get("source_message_id") or "").strip()
+        e_op = str(entry.get("operation_id") or "").strip()
+        e_to = _normalize_email_set(entry.get("to") or "")
+        e_subj = _normalize_subject_text(entry.get("subject") or "")
+        e_basenames = sorted(
+            str(att.get("filename") or "").strip().casefold()
+            for att in (entry.get("attachments") or [])
+            if isinstance(att, Mapping) and str(att.get("filename") or "").strip()
+        )
+        if (
+            (operation_id and e_op == operation_id)
+            or (thread_id and e_thread == thread_id and (e_basenames == expected_basenames or e_subj == expected_subj_norm))
+            or (source_message_id and e_src == source_message_id and (e_basenames == expected_basenames or e_subj == expected_subj_norm))
+            or (expected_to_set and expected_subj_norm and e_to == expected_to_set and e_subj == expected_subj_norm and e_basenames == expected_basenames)
+        ):
+            _add(did)
+
+    if runtime_dir is not None:
+        log_path = runtime_dir.expanduser().resolve() / "honorarios" / "data" / "gmail-draft-log.json"
+        if log_path.is_file():
+            try:
+                rows = json.loads(log_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                rows = []
+            for row in rows if isinstance(rows, list) else []:
+                if not isinstance(row, Mapping):
+                    continue
+                if str(row.get("status") or "active").strip().lower() != "active":
+                    continue
+                r_to = _normalize_email_set(row.get("recipient") or row.get("recipient_email") or "")
+                r_subj = _normalize_subject_text(row.get("subject") or "")
+                _, _, r_names = _record_expected_hashes_and_names(row)
+                r_basenames = sorted(name.casefold() for name in r_names)
+                if (
+                    expected_to_set
+                    and r_to == expected_to_set
+                    and r_basenames == expected_basenames
+                    and (not r_subj or not expected_subj_norm or r_subj == expected_subj_norm)
+                ):
+                    _add(row.get("draft_id"))
+    return ordered
 
 
 def _verify_created_gmail_draft(
@@ -2618,6 +3579,7 @@ def _verify_created_gmail_draft(
     draft_id: str,
     expected_attachments: list[Path],
     expected_to: str = "",
+    expected_thread_id: str = "",
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -2629,12 +3591,16 @@ def _verify_created_gmail_draft(
     parsed = _parse_gmail_json(proc.stdout)
     if not isinstance(parsed, Mapping):
         raise CloudOpsError(f"Gmail `readonly get-draft {draft_id} --json` returned unexpected non-JSON output.")
-    details = _extract_gmail_draft_details(parsed)
+    details = _extract_gmail_draft_details(parsed, include_inline_data=True)
     labels_upper = {str(lbl).upper() for lbl in details["labels"]}
     if "SENT" in labels_upper:
         raise CloudOpsError(f"Gmail draft '{draft_id}' unexpectedly reports SENT label; refusing unverified draft.")
     if expected_to and (not details["to"] or _normalize_email_set(expected_to) != _normalize_email_set(details["to"])):
         raise CloudOpsError(f"Verified Gmail draft '{draft_id}' recipient mismatch.")
+    if expected_thread_id and details["thread_id"] != expected_thread_id:
+        raise CloudOpsError(
+            f"Verified Gmail draft '{draft_id}' thread_id mismatch (expected {expected_thread_id}, got {details['thread_id']})."
+        )
     actual_basenames = {Path(str(att.get("filename") or "")).name.casefold() for att in details["attachments"] if att.get("filename")}
     expected_basenames = [p.name for p in expected_attachments]
     missing = [name for name in expected_basenames if name.casefold() not in actual_basenames]
@@ -2642,7 +3608,178 @@ def _verify_created_gmail_draft(
         raise CloudOpsError(
             f"Verified Gmail draft '{draft_id}' is missing expected attachment(s): {', '.join(missing)}."
         )
-    return details
+    return {
+        **details,
+        "attachments": [_public_attachment_meta(att) for att in details["attachments"]],
+    }
+
+
+def _download_draft_attachment_hashes(
+    draft_details: Mapping[str, Any],
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+    sleep_fn: Callable[[float], None],
+) -> Counter[str] | None:
+    """Compute attachment SHA-256s when draft exposes inline payload or attachment_id; return None if unavailable."""
+    raw_atts = draft_details.get("attachments") or []
+    if not raw_atts:
+        return Counter()
+    hashes: Counter[str] = Counter()
+    msg_id = str(draft_details.get("message_id") or "").strip()
+    have_any_source = False
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        for idx, att in enumerate(raw_atts):
+            inline_b64 = str(att.get("inline_data_b64") or "").strip()
+            att_id = str(att.get("attachment_id") or "").strip()
+            if inline_b64:
+                have_any_source = True
+                raw_bytes = base64.b64decode(inline_b64 + "=" * (-len(inline_b64) % 4), altchars=b"-_")
+                hashes[_sha256_bytes(raw_bytes)] += 1
+            elif att_id and msg_id:
+                dest = tdp / f"att_{idx}.bin"
+                dl = _run_gmail(
+                    ["readonly", "download-attachment", msg_id, att_id, str(dest)],
+                    runner=runner,
+                    sleep_fn=sleep_fn,
+                )
+                if dl.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+                    have_any_source = True
+                    hashes[_sha256_file(dest)] += 1
+                else:
+                    return None
+            else:
+                return None
+    return hashes if have_any_source else None
+
+
+def _inspect_existing_drafts(
+    *,
+    runtime_dir: Path | None = None,
+    expected_attachments: list[Path],
+    to: str = "",
+    subject: str = "",
+    thread_id: str = "",
+    expected_body: str = "",
+    source_message_id: str = "",
+    operation_id: str = "",
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[str, dict[str, Any] | None, list[str]]:
+    """Inspect existing active Gmail drafts via durable IDs first, then newest 50, verifying SHA-256 & material fields."""
+    known_ids = _known_candidate_draft_ids(
+        runtime_dir,
+        expected_attachments=expected_attachments,
+        to=to,
+        subject=subject,
+        thread_id=thread_id,
+        source_message_id=source_message_id,
+        operation_id=operation_id,
+    )
+    proc = _run_gmail(["readonly", "drafts", "--max", "50", "--json"], runner=runner, sleep_fn=sleep_fn)
+    if proc.returncode != 0:
+        raise CloudOpsError(f"`gmail readonly drafts` failed during duplicate check: {proc.stderr or proc.stdout}")
+    listed_ids = _extract_draft_list_ids(proc.stdout)
+    known_set = set(known_ids)
+    draft_ids = list(dict.fromkeys([*known_ids, *listed_ids]))
+    if not draft_ids:
+        return "none", None, []
+
+    expected_to_set = _normalize_email_set(to)
+    expected_subj_norm = _normalize_subject_text(subject)
+    expected_basenames = sorted(p.name.casefold() for p in expected_attachments)
+    expected_hashes = Counter(_sha256_file(p) for p in expected_attachments)
+    expected_sizes = sorted(p.stat().st_size for p in expected_attachments)
+    expected_body_sha = _sha256_bytes(expected_body.encode("utf-8")) if expected_body else ""
+
+    first_conflict: tuple[dict[str, Any], list[str]] | None = None
+    for did in draft_ids:
+        get_proc = _run_gmail(["readonly", "get-draft", did, "--json"], runner=runner, sleep_fn=sleep_fn)
+        if get_proc.returncode != 0:
+            continue
+        parsed = _parse_gmail_json(get_proc.stdout)
+        if not isinstance(parsed, Mapping):
+            continue
+        details = _extract_gmail_draft_details(parsed, include_inline_data=True)
+        labels_upper = {str(lbl).upper() for lbl in details["labels"]}
+        if "SENT" in labels_upper:
+            continue
+        if labels_upper and "DRAFT" not in labels_upper:
+            continue
+
+        draft_basenames = sorted(
+            Path(str(att.get("filename") or "")).name.casefold()
+            for att in details["attachments"]
+            if att.get("filename")
+        )
+        same_thread = bool(thread_id and details["thread_id"] == thread_id)
+        same_to = bool(expected_to_set and _normalize_email_set(details["to"]) == expected_to_set)
+        same_subj = bool(expected_subj_norm and _normalize_subject_text(details["subject"]) == expected_subj_norm)
+        same_basenames = draft_basenames == expected_basenames
+        in_known = did in known_set
+
+        # Determine if this draft is associated with the target correspondence/operation at all.
+        # Unthreaded drafts sharing a generic court email/subject but completely different attachments
+        # belong to different cases/dates and must not block one another.
+        if thread_id:
+            if not (same_thread or in_known or (same_to and same_subj and same_basenames)):
+                continue
+            if same_thread and not in_known and not same_basenames and not same_subj:
+                continue
+        else:
+            if not (in_known or (same_to and same_subj and same_basenames) or (same_subj and same_basenames and not expected_to_set)):
+                continue
+
+        discrepancies: list[str] = []
+        if expected_to_set and not same_to:
+            discrepancies.append("recipient_mismatch")
+        if thread_id and details["thread_id"] != thread_id:
+            discrepancies.append("thread_mismatch")
+        if expected_subj_norm and not same_subj:
+            discrepancies.append("subject_mismatch")
+        if not same_basenames:
+            discrepancies.append("attachment_names_or_count_mismatch")
+
+        # Size check when reported
+        reported_sizes = [int(att.get("size") or 0) for att in details["attachments"]]
+        if same_basenames and all(s > 0 for s in reported_sizes) and sorted(reported_sizes) != expected_sizes:
+            discrepancies.append("attachment_size_mismatch")
+
+        # Content SHA-256 check (downloaded/inline bytes first, then durable runtime index / draft log)
+        downloaded_hashes = _download_draft_attachment_hashes(details, runner=runner, sleep_fn=sleep_fn)
+        rec_att_hashes, rec_body_sha = _known_recorded_hashes_for_draft(runtime_dir, did)
+        if downloaded_hashes is not None:
+            if downloaded_hashes != expected_hashes:
+                discrepancies.append("attachment_sha256_mismatch")
+        elif rec_att_hashes:
+            if rec_att_hashes != expected_hashes:
+                discrepancies.append("attachment_sha256_mismatch")
+        elif "attachment_names_or_count_mismatch" not in discrepancies:
+            discrepancies.append("attachment_content_unverifiable")
+
+        # Body comparison when either draft body or recorded body hash is available
+        draft_body = str(details.get("body_text") or "")
+        if expected_body:
+            if draft_body:
+                if draft_body.strip() != expected_body.strip():
+                    discrepancies.append("body_mismatch")
+            elif rec_body_sha and rec_body_sha != expected_body_sha:
+                discrepancies.append("body_mismatch")
+
+        clean_details = {
+            **details,
+            "attachments": [_public_attachment_meta(att) for att in details["attachments"]],
+        }
+        clean_details.pop("body_text", None)
+
+        if not discrepancies:
+            return "exact_match", clean_details, []
+        if first_conflict is None:
+            first_conflict = (clean_details, discrepancies)
+
+    if first_conflict is not None:
+        return "conflict", first_conflict[0], first_conflict[1]
+    return "none", None, []
 
 
 def _find_matching_existing_draft(
@@ -2651,49 +3788,24 @@ def _find_matching_existing_draft(
     to: str = "",
     subject: str = "",
     thread_id: str = "",
+    runtime_dir: Path | None = None,
+    expected_body: str = "",
+    source_message_id: str = "",
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any] | None:
-    proc = _run_gmail(["readonly", "drafts", "--max", "50", "--json"], runner=runner, sleep_fn=sleep_fn)
-    if proc.returncode != 0:
-        raise CloudOpsError(f"`gmail readonly drafts` failed during duplicate check: {proc.stderr or proc.stdout}")
-    draft_ids = _extract_draft_list_ids(proc.stdout)
-    if not draft_ids:
-        return None
-    expected_to_set = _normalize_email_set(to)
-    expected_subj_norm = _normalize_subject_text(subject)
-    expected_basenames = sorted(p.name.casefold() for p in expected_attachments)
-    for did in draft_ids:
-        get_proc = _run_gmail(["readonly", "get-draft", did, "--json"], runner=runner, sleep_fn=sleep_fn)
-        if get_proc.returncode != 0:
-            continue
-        parsed = _parse_gmail_json(get_proc.stdout)
-        if not isinstance(parsed, Mapping):
-            continue
-        details = _extract_gmail_draft_details(parsed)
-        labels_upper = {str(lbl).upper() for lbl in details["labels"]}
-        if "SENT" in labels_upper:
-            continue
-        if labels_upper and "DRAFT" not in labels_upper:
-            continue
-        draft_basenames = sorted(
-            Path(str(att.get("filename") or "")).name.casefold()
-            for att in details["attachments"]
-            if att.get("filename")
-        )
-        if draft_basenames != expected_basenames:
-            continue
-        if thread_id:
-            if details["thread_id"] != thread_id:
-                continue
-            return details
-        if expected_to_set and _normalize_email_set(details["to"]) != expected_to_set:
-            continue
-        if expected_subj_norm and _normalize_subject_text(details["subject"]) != expected_subj_norm:
-            continue
-        if expected_to_set:
-            return details
-    return None
+    status, details, _discrepancies = _inspect_existing_drafts(
+        runtime_dir=runtime_dir,
+        expected_attachments=expected_attachments,
+        to=to,
+        subject=subject,
+        thread_id=thread_id,
+        expected_body=expected_body,
+        source_message_id=source_message_id,
+        runner=runner,
+        sleep_fn=sleep_fn,
+    )
+    return details if status == "exact_match" else None
 
 
 def _resolve_hydrated_translator_name(runtime_dir: Path) -> str:
@@ -2793,12 +3905,23 @@ def gmail_intake_list(
     }
 
 
+def _format_attachment_choices(attachments: list[Mapping[str, Any]]) -> str:
+    return "; ".join(
+        f"index={att.get('attachment_index', i)} name={att.get('filename') or '<unnamed>'} "
+        f"part_id={att.get('part_id') or '-'} size={att.get('size', 0)} id={att.get('attachment_id') or '-'}"
+        for i, att in enumerate(attachments)
+    )
+
+
 def gmail_download_attachment(
     *,
     runtime_dir: Path,
     message_id: str,
     attachment_id: str = "",
     filename: str = "",
+    part_id: str = "",
+    attachment_index: int | None = None,
+    expected_size: int | None = None,
     outdir: Path | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -2820,45 +3943,161 @@ def gmail_download_attachment(
 
     req_att_id = str(attachment_id or "").strip()
     req_filename = str(filename or "").strip()
+    req_part_id = str(part_id or "").strip()
+    req_base = Path(req_filename.replace("\\", "/")).name.casefold() if req_filename else ""
+
+    def _matches_optional_selectors(att: Mapping[str, Any], *, require_exact: bool = True) -> None:
+        if req_base and Path(str(att.get("filename") or "").replace("\\", "/")).name.casefold() != req_base:
+            if require_exact:
+                raise CloudOpsError(
+                    f"Clarification required: selected attachment '{att.get('filename')}' does not match requested filename '{req_filename}' on message '{mid}'."
+                )
+        if req_part_id and str(att.get("part_id") or "").strip() != req_part_id:
+            if require_exact:
+                raise CloudOpsError(
+                    f"Clarification required: selected attachment part_id '{att.get('part_id')}' does not match requested part_id '{req_part_id}'."
+                )
+        if attachment_index is not None and int(att.get("attachment_index") or 0) != int(attachment_index):
+            if require_exact:
+                raise CloudOpsError(
+                    f"Clarification required: selected attachment index {att.get('attachment_index')} does not match requested index {attachment_index}."
+                )
+        if expected_size is not None and int(att.get("size") or 0) > 0 and int(att.get("size") or 0) != int(expected_size):
+            raise CloudOpsError(
+                f"Clarification required: attachment size {att.get('size')} does not match expected_size {expected_size} on message '{mid}'."
+            )
+
     selected: dict[str, Any] | None = None
-    if req_filename:
-        matches = [a for a in attachments if Path(a["filename"]).name.casefold() == Path(req_filename).name.casefold()]
-        if not matches:
+    rotated_recovered = False
+
+    # 1) Exact attachmentId takes highest precedence
+    if req_att_id:
+        id_matches = [a for a in attachments if a["attachment_id"] == req_att_id]
+        if id_matches:
+            if len(id_matches) > 1:
+                narrowed = id_matches
+                if req_part_id:
+                    narrowed = [a for a in narrowed if str(a.get("part_id") or "") == req_part_id]
+                if attachment_index is not None:
+                    narrowed = [a for a in narrowed if int(a.get("attachment_index") or 0) == int(attachment_index)]
+                if req_base:
+                    narrowed = [a for a in narrowed if Path(a["filename"]).name.casefold() == req_base]
+                if len(narrowed) != 1:
+                    raise CloudOpsError(
+                        f"Clarification required: multiple attachments share attachment_id '{req_att_id}' on '{mid}': "
+                        f"{_format_attachment_choices(id_matches)}."
+                    )
+                selected = narrowed[0]
+            else:
+                selected = id_matches[0]
+            _matches_optional_selectors(selected, require_exact=True)
+
+    # 2) Exact MIME part_id
+    if selected is None and req_part_id:
+        part_matches = [a for a in attachments if str(a.get("part_id") or "").strip() == req_part_id]
+        if not part_matches:
+            raise CloudOpsError(
+                f"Attachment part_id '{req_part_id}' not found on message '{mid}'. Available: {_format_attachment_choices(attachments)}."
+            )
+        if len(part_matches) > 1:
+            raise CloudOpsError(
+                f"Clarification required: multiple attachments share part_id '{req_part_id}' on '{mid}': {_format_attachment_choices(part_matches)}."
+            )
+        selected = part_matches[0]
+        _matches_optional_selectors(selected, require_exact=True)
+        if req_att_id:
+            rotated_recovered = True
+
+    # 3) Exact 0-based attachment_index
+    if selected is None and attachment_index is not None:
+        idx_matches = [a for a in attachments if int(a.get("attachment_index") or 0) == int(attachment_index)]
+        if not idx_matches:
+            raise CloudOpsError(
+                f"Attachment index {attachment_index} out of range on message '{mid}'. Available: {_format_attachment_choices(attachments)}."
+            )
+        selected = idx_matches[0]
+        _matches_optional_selectors(selected, require_exact=True)
+        if req_att_id:
+            rotated_recovered = True
+
+    # 4) Filename resolution (refuse duplicate filenames instead of picking matches[0])
+    if selected is None and req_base:
+        name_matches = [
+            a for a in attachments if a["filename"] and Path(a["filename"].replace("\\", "/")).name.casefold() == req_base
+        ]
+        if not name_matches:
             raise CloudOpsError(f"Attachment filename '{req_filename}' not found on message '{mid}'.")
-        selected = matches[0]
-    elif req_att_id:
-        matches = [a for a in attachments if a["attachment_id"] == req_att_id]
-        if matches:
-            selected = matches[0]
-        else:
+        if len(name_matches) > 1 and expected_size is not None:
+            size_matches = [a for a in name_matches if int(a.get("size") or 0) == int(expected_size)]
+            if len(size_matches) == 1:
+                name_matches = size_matches
+        if len(name_matches) > 1:
+            raise CloudOpsError(
+                f"Clarification required: multiple attachments on '{mid}' share filename '{req_filename}' "
+                f"({_format_attachment_choices(name_matches)}). Specify --attachment-id, --part-id, or --attachment-index."
+            )
+        selected = name_matches[0]
+        if expected_size is not None and int(selected.get("size") or 0) > 0 and int(selected.get("size") or 0) != int(expected_size):
+            raise CloudOpsError(
+                f"Clarification required: attachment '{req_filename}' size {selected.get('size')} differs from expected_size {expected_size}."
+            )
+        if req_att_id:
+            rotated_recovered = True
+
+    # 5) Safe rotated/stale attachment_id OR automatic single-translatable selection
+    if selected is None:
+        if expected_size is not None:
+            sized = [a for a in attachments if int(a.get("size") or 0) == int(expected_size)]
+            if len(sized) == 1:
+                selected = sized[0]
+            elif len(sized) == 0:
+                raise CloudOpsError(
+                    f"Clarification required: no attachment on '{mid}' matches expected_size {expected_size} "
+                    f"({_format_attachment_choices(attachments)})."
+                )
+            else:
+                sized_translatable = [a for a in sized if a["is_translatable"]]
+                if len(sized_translatable) == 1:
+                    selected = sized_translatable[0]
+        if selected is None and expected_size is None:
             translatable = [a for a in attachments if a["is_translatable"]]
             if len(translatable) == 1:
                 selected = translatable[0]
             elif len(attachments) == 1:
                 selected = attachments[0]
-            else:
-                selected = {
-                    "filename": f"{mid}_attachment.bin",
-                    "attachment_id": req_att_id,
-                    "mime_type": "",
-                    "size": 0,
-                    "is_translatable": False,
-                    "inline_data_b64": "",
-                }
-    else:
-        translatable = [a for a in attachments if a["is_translatable"]]
-        if len(translatable) == 1:
-            selected = translatable[0]
-        elif len(translatable) > 1:
-            names = ", ".join(a["filename"] or a["attachment_id"] for a in translatable)
-            raise CloudOpsError(f"Multiple translatable attachments found on '{mid}' ({names}). Specify --filename or --attachment-id.")
-        elif len(attachments) == 1:
-            selected = attachments[0]
-        else:
-            names = ", ".join(a["filename"] or a["attachment_id"] for a in attachments)
-            raise CloudOpsError(f"Multiple attachments found on '{mid}' ({names}). Specify --filename or --attachment-id.")
+        if selected is None:
+            translatable = [a for a in attachments if a["is_translatable"]]
+            if req_att_id:
+                raise CloudOpsError(
+                    f"Clarification required: attachment_id '{req_att_id}' did not match any attachment on '{mid}' (likely rotated/stale) "
+                    f"and multiple candidates exist ({_format_attachment_choices(attachments)}). Specify --attachment-id, --part-id, --attachment-index, or unique --filename."
+                )
+            if len(translatable) > 1:
+                raise CloudOpsError(
+                    f"Clarification required: multiple translatable attachments found on '{mid}' "
+                    f"({_format_attachment_choices(translatable)}). Specify --filename, --part-id, --attachment-index, or --attachment-id."
+                )
+            raise CloudOpsError(
+                f"Clarification required: multiple attachments found on '{mid}' "
+                f"({_format_attachment_choices(attachments)}). Specify --filename, --part-id, --attachment-index, or --attachment-id."
+            )
+        if req_att_id:
+            rotated_recovered = True
 
-    safe_name = _safe_attachment_filename(selected["filename"] or f"{mid}_{selected['attachment_id'] or 'attachment'}.bin")
+    default_ext = _MIME_TO_SUFFIX.get(str(selected.get("mime_type") or "").strip().casefold(), ".bin")
+    fallback_stem = f"{mid}_part{selected.get('part_id') or selected.get('attachment_index', 0)}{default_ext}"
+    safe_name = _safe_attachment_filename(selected["filename"] or fallback_stem)
+    if outdir is None and selected["filename"]:
+        dup_name_count = sum(
+            1
+            for a in attachments
+            if a.get("filename") and _safe_attachment_filename(str(a["filename"])).casefold() == safe_name.casefold()
+        )
+        if dup_name_count > 1:
+            suffix = Path(safe_name).suffix
+            stem = Path(safe_name).stem
+            part_tok = re.sub(r"[^A-Za-z0-9_-]", "", str(selected.get("part_id") or "")) or f"idx{selected.get('attachment_index', 0)}"
+            safe_name = f"{stem}__part{part_tok}{suffix}"
     target_dir = (
         outdir.expanduser().resolve()
         if outdir is not None
@@ -2894,17 +4133,116 @@ def gmail_download_attachment(
         "message_id": mid,
         "thread_id": meta["thread_id"],
         "from": meta["from"],
+        "reply_to": meta["reply_to"],
         "to": meta["to"],
         "subject": meta["subject"],
         "date": meta["date"],
         "filename": safe_name,
         "attachment_id": selected["attachment_id"],
+        "part_id": str(selected.get("part_id") or ""),
+        "attachment_index": int(selected.get("attachment_index") or 0),
+        "mime_type": str(selected.get("mime_type") or ""),
+        "rotated_attachment_id_recovered": rotated_recovered,
         "local_path": str(dest),
         "size_bytes": size_bytes,
         "sha256": _sha256_file(dest),
         "draft_only": True,
         "send_allowed": False,
     }
+
+
+def _load_known_court_emails(runtime_dir: Path) -> set[str]:
+    known: set[str] = set()
+    root = runtime_dir.expanduser().resolve()
+    ce_path = root / "honorarios" / "data" / "court-emails.json"
+    if ce_path.is_file():
+        try:
+            rows = json.loads(ce_path.read_text(encoding="utf-8"))
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, Mapping):
+                    for em in _normalize_email_set(row.get("email") or row.get("recipient_email") or ""):
+                        known.add(em)
+        except (OSError, json.JSONDecodeError):
+            pass
+    t_settings = _load_json_dict(root / "appdata" / "LegalPDFTranslate" / "settings.json")
+    for em in t_settings.get("vocab_court_emails") or []:
+        for norm in _normalize_email_set(em):
+            known.add(norm)
+    ce_by_city = t_settings.get("court_emails_by_city")
+    if isinstance(ce_by_city, Mapping):
+        for val in ce_by_city.values():
+            for norm in _normalize_email_set(val):
+                known.add(norm)
+    return known
+
+
+def _is_trusted_institutional_email(addr: str) -> bool:
+    domain = addr.split("@", 1)[-1].casefold().strip()
+    return any(domain == d or domain.endswith(f".{d}") for d in _TRUSTED_INSTITUTIONAL_DOMAINS)
+
+
+def _resolve_translate_reply_recipient(
+    src_meta: Mapping[str, Any],
+    *,
+    explicit_to: str = "",
+    known_court_emails: set[str] | None = None,
+) -> tuple[str, str]:
+    explicit = str(explicit_to or "").strip()
+    if explicit:
+        explicit_set = _normalize_email_set(explicit)
+        if not explicit_set:
+            raise CloudOpsError(f"Invalid explicit recipient address '--to': {explicit}")
+        return explicit, "explicit_override"
+
+    subject = str(src_meta.get("subject") or "")
+    labels_upper = {str(lbl).upper() for lbl in (src_meta.get("labels") or [])}
+    if _FORWARDED_SUBJECT_RE.match(subject) or "SENT" in labels_upper:
+        raise CloudOpsError(
+            "Clarification required: source message appears forwarded or self-sent; "
+            "confirm the intended court recipient and pass --to explicitly instead of auto-replying."
+        )
+
+    to_set = _normalize_email_set(src_meta.get("to") or "")
+    cc_set = _normalize_email_set(src_meta.get("cc") or "")
+    if len(to_set) > 1 or cc_set:
+        raise CloudOpsError(
+            "Clarification required: source email has multiple recipients or Cc entries; "
+            "confirm whether to reply only to the sender or to a specific address via --to."
+        )
+
+    from_raw = str(src_meta.get("from") or "").strip()
+    from_set = _normalize_email_set(from_raw)
+    if len(from_set) != 1:
+        raise CloudOpsError(
+            "Clarification required: source message does not have a single verifiable From address; specify --to explicitly."
+        )
+    from_addr = from_set[0]
+    if any(from_addr.startswith(prefix) for prefix in _NOREPLY_EMAIL_PREFIXES):
+        raise CloudOpsError(
+            f"Clarification required: source From address '{from_addr}' is a no-reply address; specify the court recipient via --to."
+        )
+
+    reply_to_raw = str(src_meta.get("reply_to") or "").strip()
+    reply_to_set = _normalize_email_set(reply_to_raw)
+    if reply_to_set and reply_to_set != from_set:
+        if len(reply_to_set) != 1:
+            raise CloudOpsError(
+                "Clarification required: Reply-To header contains multiple addresses; specify the intended recipient via --to."
+            )
+        rt_addr = reply_to_set[0]
+        known = known_court_emails or set()
+        same_domain = from_addr.split("@", 1)[-1] == rt_addr.split("@", 1)[-1]
+        rt_trusted = rt_addr in known or (
+            same_domain and _is_trusted_institutional_email(rt_addr)
+        )
+        if not rt_trusted:
+            raise CloudOpsError(
+                f"Clarification required: source Reply-To ('{rt_addr}') differs from From ('{from_addr}') "
+                "and is not a verified court address or matching institutional domain. Confirm the intended recipient via --to."
+            )
+        return reply_to_raw, "verified_reply_to"
+
+    return from_raw, "from"
 
 
 def gmail_create_translate_reply_draft(
@@ -2919,6 +4257,8 @@ def gmail_create_translate_reply_draft(
     include_oath: bool = False,
     translator_name: str = "",
     body_file: Path | None = None,
+    ops_dir: Path | None = None,
+    key_material: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -2938,48 +4278,36 @@ def gmail_create_translate_reply_draft(
     mid = str(message_id or "").strip()
     resolved_to = str(to or "").strip()
     resolved_subject = str(subject or "").strip()
+    recipient_source = "explicit_override" if resolved_to else ""
     thread_id = ""
     if mid:
         src_proc = _run_gmail(["readonly", "get", mid, "--json"], runner=runner, sleep_fn=sleep_fn)
         if src_proc.returncode != 0:
             raise CloudOpsError(f"Unable to inspect reply source message '{mid}': {src_proc.stderr or src_proc.stdout}")
         src_parsed = _parse_gmail_json(src_proc.stdout)
-        if isinstance(src_parsed, Mapping):
-            src_meta = _extract_gmail_message_meta(src_parsed)
-            thread_id = src_meta["thread_id"]
-            if not resolved_to:
-                resolved_to = src_meta["from"]
-            if not resolved_subject and src_meta["subject"]:
-                resolved_subject = (
-                    src_meta["subject"]
-                    if src_meta["subject"].lower().startswith("re:")
-                    else f"Re: {src_meta['subject']}"
-                )
+        if not isinstance(src_parsed, Mapping):
+            raise CloudOpsError(f"Reply source message '{mid}' returned non-JSON metadata.")
+        src_meta = _extract_gmail_message_meta(src_parsed)
+        thread_id = src_meta["thread_id"]
+        if not thread_id:
+            raise CloudOpsError(
+                f"Clarification required: source message '{mid}' is missing thread_id; "
+                "cannot reliably attach reply to original correspondence thread without verification."
+            )
+        known_courts = _load_known_court_emails(root)
+        resolved_to, recipient_source = _resolve_translate_reply_recipient(
+            src_meta,
+            explicit_to=resolved_to,
+            known_court_emails=known_courts,
+        )
+        if not resolved_subject and src_meta["subject"]:
+            resolved_subject = (
+                src_meta["subject"]
+                if src_meta["subject"].lower().startswith("re:")
+                else f"Re: {src_meta['subject']}"
+            )
     elif not resolved_to or not resolved_subject:
         raise CloudOpsError("Provide either --message-id or both --to and --subject when creating a translation reply draft.")
-
-    existing = _find_matching_existing_draft(
-        expected_attachments=attachments,
-        to=resolved_to,
-        subject=resolved_subject,
-        thread_id=thread_id,
-        runner=runner,
-        sleep_fn=sleep_fn,
-    )
-    if existing is not None:
-        return {
-            "status": "reused_existing_draft",
-            "reused_existing_draft": True,
-            "draft_id": existing["draft_id"],
-            "message_id": existing["message_id"],
-            "thread_id": existing["thread_id"],
-            "to": existing["to"] or resolved_to,
-            "subject": existing["subject"] or resolved_subject,
-            "verified_attachments": [p.name for p in attachments],
-            "gmail_draft_url": _GMAIL_DRAFTS_URL,
-            "draft_only": True,
-            "send_allowed": False,
-        }
 
     intake_dir = root / "gmail_intake"
     intake_dir.mkdir(parents=True, exist_ok=True)
@@ -2988,7 +4316,9 @@ def gmail_create_translate_reply_draft(
         resolved_body = body_file.expanduser().resolve()
         if not resolved_body.is_file():
             raise CloudOpsError(f"Draft body file not found: {resolved_body}")
+        body_text = resolved_body.read_text(encoding="utf-8")
         body_path = resolved_body
+        write_temp_body = False
     else:
         sig_name = str(translator_name or "").strip() or _resolve_hydrated_translator_name(root)
         body_text = _build_translate_reply_body(
@@ -2997,6 +4327,59 @@ def gmail_create_translate_reply_draft(
             translator_name=sig_name,
         )
         body_path = intake_dir / f"reply_body_{secrets.token_hex(6)}.txt"
+        write_temp_body = True
+
+    match_state, matched_draft, discrepancies = _inspect_existing_drafts(
+        runtime_dir=root,
+        expected_attachments=attachments,
+        to=resolved_to,
+        subject=resolved_subject,
+        thread_id=thread_id,
+        expected_body=body_text,
+        source_message_id=mid,
+        runner=runner,
+        sleep_fn=sleep_fn,
+    )
+    if match_state == "exact_match" and matched_draft is not None:
+        return {
+            "status": "reused_existing_draft",
+            "reused_existing_draft": True,
+            "draft_id": matched_draft["draft_id"],
+            "message_id": matched_draft["message_id"],
+            "thread_id": matched_draft["thread_id"],
+            "to": matched_draft["to"] or resolved_to,
+            "recipient_source": recipient_source,
+            "subject": matched_draft["subject"] or resolved_subject,
+            "verified_attachments": [p.name for p in attachments],
+            "gmail_draft_url": _GMAIL_DRAFTS_URL,
+            "draft_only": True,
+            "send_allowed": False,
+        }
+    if match_state == "conflict" and matched_draft is not None:
+        return {
+            "status": "existing_draft_conflict",
+            "reused_existing_draft": False,
+            "existing_draft_preserved": True,
+            "requires_user_approval": True,
+            "existing_draft_id": matched_draft["draft_id"],
+            "existing_thread_id": matched_draft["thread_id"],
+            "discrepancies": discrepancies,
+            "to": resolved_to,
+            "recipient_source": recipient_source,
+            "subject": resolved_subject,
+            "expected_attachments": [p.name for p in attachments],
+            "expected_attachment_sha256": {p.name: _sha256_file(p) for p in attachments},
+            "gmail_draft_url": _GMAIL_DRAFTS_URL,
+            "draft_only": True,
+            "send_allowed": False,
+            "message": (
+                "An existing Gmail draft for this correspondence differs from the current document/payload "
+                f"({', '.join(discrepancies)}). Preserved the existing draft without creating a duplicate; "
+                "request user approval before modifying or replacing it."
+            ),
+        }
+
+    if write_temp_body:
         _atomic_write_bytes(body_path, body_text.encode("utf-8"))
         _chmod_owner_only(body_path)
 
@@ -3018,16 +4401,34 @@ def gmail_create_translate_reply_draft(
         draft_id=ids["draft_id"],
         expected_attachments=attachments,
         expected_to=resolved_to,
+        expected_thread_id=thread_id,
         runner=runner,
         sleep_fn=sleep_fn,
+    )
+    final_msg_id = verified["message_id"] or ids["message_id"]
+    final_thread_id = verified["thread_id"] or ids["thread_id"]
+    _record_cloud_draft_index(
+        root,
+        kind="translate_reply",
+        draft_id=verified["draft_id"],
+        message_id=final_msg_id,
+        thread_id=final_thread_id,
+        source_message_id=mid,
+        to=verified["to"] or resolved_to,
+        subject=verified["subject"] or resolved_subject,
+        body_text=body_text,
+        attachments=attachments,
+        ops_dir=ops_dir,
+        key_material=key_material,
     )
     return {
         "status": "created",
         "reused_existing_draft": False,
         "draft_id": verified["draft_id"],
-        "message_id": verified["message_id"] or ids["message_id"],
-        "thread_id": verified["thread_id"] or ids["thread_id"],
+        "message_id": final_msg_id,
+        "thread_id": final_thread_id,
         "to": verified["to"] or resolved_to,
+        "recipient_source": recipient_source,
         "subject": verified["subject"] or resolved_subject,
         "verified_attachments": [p.name for p in attachments],
         "gmail_draft_url": _GMAIL_DRAFTS_URL,
@@ -3079,22 +4480,51 @@ def gmail_create_honorarios_draft(
             or recorded_hashes.get(str(path))
             or recorded_hashes.get(path.name)
             or ""
-        ).strip()
-        if expected_sha and _sha256_file(path) != expected_sha:
+        ).strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(expected_sha):
+            raise CloudOpsError(f"Honorários attachment SHA-256 missing or invalid in prepared payload: {path.name}")
+        if _sha256_file(path) != expected_sha:
             raise CloudOpsError(f"Honorários attachment SHA-256 changed since preparation: {path.name}")
         attachments.append(path)
 
-    existing = _find_matching_existing_draft(
+    match_state, matched_draft, discrepancies = _inspect_existing_drafts(
+        runtime_dir=root,
         expected_attachments=attachments,
         to=to,
         subject=subject,
+        expected_body=body,
+        operation_id=pending_operation_id,
         runner=runner,
         sleep_fn=sleep_fn,
     )
-    if existing is not None:
+    if match_state == "conflict" and matched_draft is not None:
+        return {
+            "status": "existing_draft_conflict",
+            "reused_existing_draft": False,
+            "existing_draft_preserved": True,
+            "requires_user_approval": True,
+            "existing_draft_id": matched_draft["draft_id"],
+            "existing_thread_id": matched_draft["thread_id"],
+            "discrepancies": discrepancies,
+            "to": to,
+            "subject": subject,
+            "expected_attachments": [p.name for p in attachments],
+            "expected_attachment_sha256": {p.name: _sha256_file(p) for p in attachments},
+            "gmail_draft_url": _GMAIL_DRAFTS_URL,
+            "recorded_op": None,
+            "draft_only": True,
+            "send_allowed": False,
+            "message": (
+                "An existing Gmail draft for this fee request differs from the prepared document/payload "
+                f"({', '.join(discrepancies)}). Preserved the existing draft without creating a duplicate; "
+                "request user approval before modifying or replacing it."
+            ),
+        }
+
+    if match_state == "exact_match" and matched_draft is not None:
         status = "reused_existing_draft"
         reused = True
-        verified = existing
+        verified = matched_draft
         draft_id = verified["draft_id"]
         message_id = verified["message_id"]
         thread_id = verified["thread_id"]
@@ -3135,6 +4565,18 @@ def gmail_create_honorarios_draft(
         draft_id = verified["draft_id"]
         message_id = verified["message_id"] or ids["message_id"]
         thread_id = verified["thread_id"] or ids["thread_id"]
+        _record_cloud_draft_index(
+            root,
+            kind="honorarios",
+            draft_id=draft_id,
+            message_id=message_id,
+            thread_id=thread_id,
+            to=verified["to"] or to,
+            subject=verified["subject"] or subject,
+            body_text=body,
+            attachments=attachments,
+            operation_id=pending_operation_id,
+        )
 
     recorded_op: dict[str, Any] | None = None
     already_recorded = False
@@ -3419,7 +4861,7 @@ def gmail_verify_sent(
                 labels_upper = {lbl.upper() for lbl in msg["labels"]}
                 if "SENT" not in labels_upper or "DRAFT" in labels_upper:
                     continue
-                if recipient_set and not (recipient_set <= _normalize_email_set(msg["to"])):
+                if recipient_set and not (set(recipient_set) <= set(_normalize_email_set(msg["to"]))):
                     continue
                 msg_subj_norm = _normalize_subject_text(msg["subject"])
                 att_names = [str(a.get("filename") or "") for a in msg["attachments"] if a.get("filename")]
@@ -3472,7 +4914,7 @@ def gmail_verify_sent(
                             )
                             continue
 
-                if case_in_subj or subj_matches or fname_matches:
+                if case_in_subj or fname_matches or (subj_matches and not row_cases):
                     sent_at, sent_date_pt = _sent_message_timestamps(msg)
                     metadata_matches.append(
                         {
@@ -3559,6 +5001,27 @@ def gmail_verify_sent(
                 )
                 continue
 
+            if rec_draft_id and not rec_draft_id.startswith("cloud-prepared-"):
+                draft_proc = _run_gmail(["readonly", "get-draft", rec_draft_id, "--json"], runner=runner, sleep_fn=sleep_fn)
+                if draft_proc.returncode == 0:
+                    parsed_draft = _parse_gmail_json(draft_proc.stdout)
+                    if isinstance(parsed_draft, Mapping):
+                        d_details = _extract_gmail_draft_details(parsed_draft)
+                        d_labels = {lbl.upper() for lbl in d_details["labels"]}
+                        if "SENT" not in d_labels and (not d_labels or "DRAFT" in d_labels):
+                            items.append(
+                                {
+                                    **base_item,
+                                    "verification_state": "existing_gmail_draft",
+                                    "gmail_draft_url": _GMAIL_DRAFTS_URL,
+                                }
+                            )
+                            continue
+                err_msg = f"{draft_proc.stderr or ''}\n{draft_proc.stdout or ''}"
+            else:
+                draft_proc = None
+                err_msg = ""
+
             if metadata_matches:
                 items.append(
                     {
@@ -3581,22 +5044,6 @@ def gmail_verify_sent(
                 )
                 continue
 
-            draft_proc = _run_gmail(["readonly", "get-draft", rec_draft_id, "--json"], runner=runner, sleep_fn=sleep_fn)
-            if draft_proc.returncode == 0:
-                parsed_draft = _parse_gmail_json(draft_proc.stdout)
-                if isinstance(parsed_draft, Mapping):
-                    d_details = _extract_gmail_draft_details(parsed_draft)
-                    d_labels = {lbl.upper() for lbl in d_details["labels"]}
-                    if "SENT" not in d_labels and (not d_labels or "DRAFT" in d_labels):
-                        items.append(
-                            {
-                                **base_item,
-                                "verification_state": "existing_gmail_draft",
-                                "gmail_draft_url": _GMAIL_DRAFTS_URL,
-                            }
-                        )
-                        continue
-            err_msg = f"{draft_proc.stderr or ''}\n{draft_proc.stdout or ''}"
             state = "missing_draft_unverified" if _looks_like_not_found(err_msg) else "unverified_error"
             items.append(
                 {
@@ -3665,15 +5112,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_lock = sub.add_parser("acquire-lock", help="Acquire encrypted single-active-session lock.")
     p_lock.add_argument("--locks-dir", type=Path, required=True)
+    p_lock.add_argument("--runtime-dir", type=Path, default=None)
     p_lock.add_argument("--session-id", default="")
     p_lock.add_argument("--ttl-seconds", type=int, default=DEFAULT_SESSION_LOCK_TTL_SECONDS)
     p_lock.add_argument("--force-break-stale-lock", action="store_true")
     p_lock.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
     p_lock.add_argument("--key-file", type=Path, default=None)
 
+    p_rlock = sub.add_parser("renew-lock", help="Renew encrypted single-active-session lock TTL.")
+    p_rlock.add_argument("--locks-dir", type=Path, required=True)
+    p_rlock.add_argument("--runtime-dir", type=Path, default=None)
+    p_rlock.add_argument("--session-id", default="")
+    p_rlock.add_argument("--lock-id", default="")
+    p_rlock.add_argument("--ttl-seconds", type=int, default=DEFAULT_SESSION_LOCK_TTL_SECONDS)
+    p_rlock.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
+    p_rlock.add_argument("--key-file", type=Path, default=None)
+
+    p_vlock = sub.add_parser("verify-lock", help="Verify best-effort cooperative session lock ownership.")
+    p_vlock.add_argument("--locks-dir", type=Path, required=True)
+    p_vlock.add_argument("--runtime-dir", type=Path, default=None)
+    p_vlock.add_argument("--session-id", default="")
+    p_vlock.add_argument("--lock-id", default="")
+    p_vlock.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
+    p_vlock.add_argument("--key-file", type=Path, default=None)
+
     p_ulock = sub.add_parser("release-lock", help="Release encrypted single-active-session lock.")
     p_ulock.add_argument("--locks-dir", type=Path, required=True)
-    p_ulock.add_argument("--session-id", required=True)
+    p_ulock.add_argument("--runtime-dir", type=Path, default=None)
+    p_ulock.add_argument("--session-id", default="")
     p_ulock.add_argument("--lock-id", default="")
     p_ulock.add_argument("--key-env", default="LEGALPDF_CLOUD_OPS_KEY")
     p_ulock.add_argument("--key-file", type=Path, default=None)
@@ -3722,6 +5188,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_gdl.add_argument("--message-id", required=True)
     p_gdl.add_argument("--attachment-id", default="")
     p_gdl.add_argument("--filename", default="")
+    p_gdl.add_argument("--part-id", default="")
+    p_gdl.add_argument("--attachment-index", type=int, default=None)
+    p_gdl.add_argument("--expected-size", type=int, default=None)
     p_gdl.add_argument("--outdir", type=Path, default=None)
 
     p_gtr = sub.add_parser("gmail-create-translate-reply-draft", help="Create or reuse an unsent Gmail reply draft attaching translated DOCX.")
@@ -3845,14 +5314,35 @@ def main(argv: list[str] | None = None) -> int:
                 session_id=args.session_id or None,
                 ttl_seconds=args.ttl_seconds,
                 force_break_stale_lock=bool(args.force_break_stale_lock),
+                runtime_dir=args.runtime_dir,
+            )
+        elif args.command == "renew-lock":
+            key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
+            res = renew_session_lock(
+                args.locks_dir,
+                key_material=key,
+                session_id=args.session_id or None,
+                lock_id=args.lock_id or None,
+                ttl_seconds=args.ttl_seconds,
+                runtime_dir=args.runtime_dir,
+            )
+        elif args.command == "verify-lock":
+            key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
+            res = verify_session_lock_ownership(
+                args.locks_dir,
+                key_material=key,
+                session_id=args.session_id or None,
+                lock_id=args.lock_id or None,
+                runtime_dir=args.runtime_dir,
             )
         elif args.command == "release-lock":
             key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
             res = release_session_lock(
                 args.locks_dir,
                 key_material=key,
-                session_id=args.session_id,
+                session_id=args.session_id or None,
                 lock_id=args.lock_id or None,
+                runtime_dir=args.runtime_dir,
             )
         elif args.command == "reserve-pending":
             key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file)
@@ -3903,6 +5393,9 @@ def main(argv: list[str] | None = None) -> int:
                 message_id=args.message_id,
                 attachment_id=args.attachment_id,
                 filename=args.filename,
+                part_id=args.part_id,
+                attachment_index=args.attachment_index,
+                expected_size=args.expected_size,
                 outdir=args.outdir,
             )
         elif args.command == "gmail-create-translate-reply-draft":

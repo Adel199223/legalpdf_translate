@@ -1967,11 +1967,15 @@ def test_gmail_hardening_no_mutate_retry_claimed_ambiguous_and_deliverable_updat
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": "file-1"}), stderr="")
         raise AssertionError(f"Unexpected gdrive cmd: {cmd}")
 
+    # Fresh session lacking md5Checksum and .drive_sync_state.json must NOT blindly skip on filename+size alone;
+    # warm session with matching .drive_sync_state.json skips unchanged files; modified file (even same length!) triggers update.
     cloud_ops.drive_sync(local_root=drive_local, direction="push", subfolders=["deliverables"], runner=_drive_runner, sleep_fn=lambda _s: None)
-    assert updates == []  # unchanged bytes skipped safely
+    assert updates == ["file-1"]  # fresh session updates rather than trusting filename+size alone
+    cloud_ops.drive_sync(local_root=drive_local, direction="push", subfolders=["deliverables"], runner=_drive_runner, sleep_fn=lambda _s: None)
+    assert updates == ["file-1"]  # warm session with sync state skips unchanged bytes safely
     deliv_file.write_bytes(b"v2-regenerated-longer-docx-content")
     cloud_ops.drive_sync(local_root=drive_local, direction="push", subfolders=["deliverables"], runner=_drive_runner, sleep_fn=lambda _s: None)
-    assert updates == ["file-1"]  # modified deliverable updated on Drive
+    assert updates == ["file-1", "file-1"]  # modified deliverable updated on Drive
 
     # 5. reconcile_return requires --deliverables-dir when applying ops that reference deliverables
     ops_dir = tmp_path / "ops_req"
