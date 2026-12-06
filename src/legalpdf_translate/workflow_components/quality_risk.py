@@ -66,7 +66,11 @@ def _recommended_action(*, status: str, reasons: list[str]) -> str:
         return "manual_review"
     if "extraction_integrity_suspect" in reason_set:
         return "manual_review"
-    if "peripheral_content_omitted" in reason_set:
+    if "peripheral_content_omitted" in reason_set or "peripheral_audit_unavailable" in reason_set:
+        return "manual_review"
+    if "ocr_partial_coverage_suspect" in reason_set:
+        return "manual_review"
+    if any(r.startswith("completeness:") or r.startswith("possible_") for r in reason_set):
         return "manual_review"
     if "ocr_required_not_used" in reason_set:
         return "rerun_with_ocr"
@@ -121,6 +125,14 @@ def build_quality_risk_summary(
         visual_recovery_used = _to_bool(page.get("visual_recovery_used", False))
         visual_recovery_failed = _to_bool(page.get("visual_recovery_failed", False))
         peripheral_omission_count = max(0, _to_int(page.get("peripheral_omission_count", 0)))
+        peripheral_audit_failed = _to_bool(page.get("peripheral_audit_failed", False))
+        ocr_partial_coverage_suspect = _to_bool(page.get("ocr_partial_coverage_suspect", False))
+        raw_comp_signals = page.get("completeness_signals")
+        completeness_signals = (
+            [str(s).strip() for s in raw_comp_signals if str(s or "").strip()]
+            if isinstance(raw_comp_signals, list)
+            else []
+        )
 
         score = 0.0
         reasons: list[str] = []
@@ -198,6 +210,16 @@ def build_quality_risk_summary(
         if peripheral_omission_count > 0:
             score += min(0.55, 0.40 + (0.10 * float(max(0, peripheral_omission_count - 1))))
             reasons.append("peripheral_content_omitted")
+        if peripheral_audit_failed:
+            score += 0.40
+            reasons.append("peripheral_audit_unavailable")
+        if ocr_partial_coverage_suspect:
+            score += 0.40
+            reasons.append("ocr_partial_coverage_suspect")
+        if completeness_signals:
+            score += min(0.60, 0.45 + (0.10 * float(max(0, len(completeness_signals) - 1))))
+            for sig in completeness_signals:
+                reasons.append(f"completeness:{sig}")
 
         if arabic_mode or page.get("diagnostic_evidence_basis"):
             if numeric_mismatches > 0:
@@ -238,8 +260,11 @@ def build_quality_risk_summary(
             or "outside_text_detected" in reasons
             or "extraction_integrity_suspect" in reasons
             or "peripheral_content_omitted" in reasons
+            or "peripheral_audit_unavailable" in reasons
+            or "ocr_partial_coverage_suspect" in reasons
             or "visual_recovery_failed" in reasons
             or "numeric_mismatch" in reasons
+            or any(r.startswith("completeness:") for r in reasons)
             or ("citation_structure_drift" in reasons and citation_mismatches >= (1 if page.get("diagnostic_evidence_basis") else 45))
             or (bool(page.get("diagnostic_evidence_basis")) and bidi_warnings > 0)
         )

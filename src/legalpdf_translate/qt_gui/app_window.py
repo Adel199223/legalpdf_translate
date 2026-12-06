@@ -4833,7 +4833,7 @@ class QtMainWindow(QMainWindow):
             .lower()
         )
         gemini_decisions_advisory = bool(
-            self._defaults.get("gemini_decisions_advisory_enabled", True)
+            self._defaults.get("gemini_decisions_advisory_enabled", False)
         )
 
         return RunConfig(

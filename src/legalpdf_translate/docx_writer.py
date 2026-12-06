@@ -103,6 +103,8 @@ def _rtl_bidi_lang_code(lang: TargetLang | str) -> str:
 
 
 def _classify_directional_char(char: str) -> str:
+    if char in {"\u060c", "\u061b", "\u061f"}:
+        return "rtl"
     bidi = unicodedata.bidirectional(char)
     if bidi in _RTL_STRONG_BIDI_CATEGORIES:
         return "rtl"
@@ -215,6 +217,96 @@ def _keep_hyphen_joined_ltr_tokens_ltr(segments: list[tuple[str, str]]) -> list[
     return result
 
 
+def _balance_paired_bracket_runs(segments: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Keep matched outer parentheses/brackets in RTL when enclosing LTR tokens in an RTL paragraph.
+
+    Prevents asymmetric U+0028/U+0029 splits such as ``('rtl', '(') + ('ltr', 'art. 152.º)')``
+    that distort visual rendering in Microsoft Word while preserving exact characters byte-for-byte.
+    """
+    if not segments:
+        return segments
+    chars: list[list[str]] = [[kind, ch] for kind, chunk in segments for ch in chunk]
+    n = len(chars)
+    if n == 0 or not any(kind == "rtl" for kind, _ in chars):
+        return segments
+    if not any(ch in "()[]{}" for _, ch in chars):
+        has_brackets = False
+    else:
+        has_brackets = True
+
+    if has_brackets:
+        matching_close = {"(": ")", "[": "]", "{": "}"}
+        stack: list[tuple[str, int]] = []
+        pairs: list[tuple[int, int]] = []
+        for idx, (_, ch) in enumerate(chars):
+            if ch in matching_close:
+                stack.append((matching_close[ch], idx))
+            elif ch in {")", "]", "}"}:
+                for s_idx in range(len(stack) - 1, -1, -1):
+                    if stack[s_idx][0] == ch:
+                        _, open_i = stack[s_idx]
+                        del stack[s_idx:]
+                        pairs.append((open_i, idx))
+                        break
+
+        pairs.sort(key=lambda item: item[0])
+        rtl_pairs: list[tuple[int, int]] = []
+        for open_i, close_i in pairs:
+            has_inner_rtl = any(_classify_directional_char(chars[k][1]) == "rtl" for k in range(open_i + 1, close_i))
+            left_strong_bidi: str | None = None
+            for k in range(open_i - 1, -1, -1):
+                ch_k = chars[k][1]
+                if ch_k in {")", "]", "}"}:
+                    break
+                cls = _classify_directional_char(ch_k)
+                if cls != "neutral":
+                    left_strong_bidi = unicodedata.bidirectional(ch_k)
+                    break
+            if has_inner_rtl:
+                pair_kind = "rtl"
+            elif left_strong_bidi == "L":
+                pair_kind = "ltr"
+            else:
+                pair_kind = "rtl"
+            chars[open_i][0] = pair_kind
+            chars[close_i][0] = pair_kind
+            if pair_kind == "rtl":
+                rtl_pairs.append((open_i, close_i))
+
+        for open_i, close_i in rtl_pairs:
+            k = close_i + 1
+            while k < n and _classify_directional_char(chars[k][1]) == "neutral" and not (
+                chars[k][1] in "([{" and chars[k][0] == "ltr"
+            ):
+                k += 1
+            if k == n or chars[k][0] == "rtl":
+                for j in range(close_i + 1, k):
+                    chars[j][0] = "rtl"
+            k = open_i - 1
+            while k >= 0 and _classify_directional_char(chars[k][1]) == "neutral" and not (
+                chars[k][1] in ")]}" and chars[k][0] == "ltr"
+            ):
+                k -= 1
+            if k < 0 or chars[k][0] == "rtl":
+                for j in range(k + 1, open_i):
+                    chars[j][0] = "rtl"
+
+    # Keep a trailing sentence terminator after an LTR numeric/currency span at the end of an RTL line
+    # in the RTL paragraph direction (matching protected [[...]]. endings), without altering `art.` etc.
+    end_idx = n - 1
+    while end_idx >= 0 and (chars[end_idx][1].isspace() or ord(chars[end_idx][1]) in _BIDI_CONTROL_CODEPOINTS):
+        end_idx -= 1
+    if end_idx > 0 and chars[end_idx][1] in {".", "!", "?", "\u061b", "\u061f"} and chars[end_idx][0] == "ltr":
+        probe = end_idx - 1
+        while probe >= 0 and (chars[probe][1].isspace() or chars[probe][1] in "€$£¥%‰ºª°)]}"):
+            probe -= 1
+        if probe >= 0 and unicodedata.bidirectional(chars[probe][1]) != "L":
+            for j in range(end_idx, n):
+                chars[j][0] = "rtl"
+
+    return _merge_directional_runs([(kind, ch) for kind, ch in chars])
+
+
 def _segment_directional_runs(text: str) -> tuple[list[tuple[str, str]], bool]:
     if not text:
         return [], False
@@ -241,7 +333,7 @@ def _segment_directional_runs(text: str) -> tuple[list[tuple[str, str]], bool]:
         neighbor_kind = _nearest_strong_kind(raw_segments, index) or "rtl"
         relabeled_segments.append((neighbor_kind, chunk))
 
-    merged_segments = _merge_directional_runs(relabeled_segments)
+    merged_segments = _balance_paired_bracket_runs(_merge_directional_runs(relabeled_segments))
     has_rtl = any(kind == "rtl" for kind, _ in merged_segments)
     has_ltr = any(kind == "ltr" for kind, _ in merged_segments)
     return merged_segments, has_rtl and has_ltr
@@ -504,9 +596,11 @@ def _segment_rtl_placeholder_aware_line(
         tail_runs, _ = _segment_directional_runs(tail)
         pieces.extend(tail_runs)
 
-    merged_segments = _keep_latin_composite_spaces_ltr(
-        _keep_hyphen_joined_ltr_tokens_ltr(
-            _merge_directional_runs(_keep_clock_separators_ltr(pieces))
+    merged_segments = _balance_paired_bracket_runs(
+        _keep_latin_composite_spaces_ltr(
+            _keep_hyphen_joined_ltr_tokens_ltr(
+                _merge_directional_runs(_keep_clock_separators_ltr(pieces))
+            )
         )
     )
     has_rtl = any(kind == "rtl" for kind, _ in merged_segments)

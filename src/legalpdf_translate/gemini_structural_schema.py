@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from copy import deepcopy
 import json
+import math
 import re
 from typing import Any, Literal, Mapping, Sequence
 
@@ -15,8 +16,10 @@ from .docx_writer import sanitize_bidi_controls, unwrap_internal_placeholders
 from .output_normalize import normalize_output_text_with_stats
 from .translation_audit import (
     _CASE_NUMBER_RE,
+    find_lettered_sequence_gaps,
     find_missing_exact_identifiers,
     find_missing_legal_articles,
+    find_missing_written_dates,
     find_numbered_sequence_gaps,
     is_ocr_portuguese_ordinal_token,
     normalize_audit_text,
@@ -1118,15 +1121,20 @@ def parse_and_validate_structural_page(
 
     body_compact_len = len("".join(body_only.split()))
     if (
-        not source_text.strip()
-        and visual_ink_row_ratio is not None
+        visual_ink_row_ratio is not None
         and visual_ink_row_ratio >= 0.25
         and body_compact_len < 260
+        and (not source_text.strip() or source_is_ocr or len(src_compact) < 260)
     ):
         raise StructuralValidationError(
             "incomplete_visual_page_coverage",
             retry_kind="completeness",
-            details={"visual_ink_row_ratio": round(float(visual_ink_row_ratio), 3), "body_chars": body_compact_len},
+            details={
+                "visual_ink_row_ratio": round(float(visual_ink_row_ratio), 3),
+                "body_chars": body_compact_len,
+                "source_chars": len(src_compact),
+                "source_is_ocr": bool(source_is_ocr),
+            },
         )
 
     effective_source_text = normalize_ocr_portuguese_ordinals(source_text) if source_is_ocr else source_text
@@ -1148,7 +1156,12 @@ def parse_and_validate_structural_page(
         else:
             missing_groups = [key for key in src_ids if normalize_audit_text(key) not in normalized_target]
         matched = len(src_ids) - len(missing_groups)
-        if matched * 2 < len(src_ids):
+        required_matched = (
+            math.ceil(len(src_ids) * 0.75)
+            if (not source_is_ocr and len(src_ids) >= 3)
+            else ((len(src_ids) + 1) // 2)
+        )
+        if matched < required_matched:
             raise StructuralValidationError(
                 "incomplete_source_identifiers",
                 retry_kind="completeness",
@@ -1204,13 +1217,31 @@ def parse_and_validate_structural_page(
                     "reason": f"Missing cited legal article numbers: {', '.join(missing_articles[:12])}",
                 },
             )
+        missing_written_dates = find_missing_written_dates(effective_source_text, unwrapped_flat)
+        if missing_written_dates:
+            raise StructuralValidationError(
+                "incomplete_source_identifiers",
+                retry_kind="completeness",
+                details={
+                    "missing_written_dates": missing_written_dates,
+                    "reason": f"Missing written source dates: {', '.join(missing_written_dates[:6])}",
+                },
+            )
 
-    seq_gaps = find_numbered_sequence_gaps(unwrapped_flat.splitlines())
+    out_lines = unwrapped_flat.splitlines()
+    seq_gaps = find_numbered_sequence_gaps(out_lines)
     if seq_gaps:
         raise StructuralValidationError(
             "numbered_sequence_gap",
             retry_kind="completeness",
             details={"sequence_gaps": seq_gaps},
+        )
+    letter_gaps = find_lettered_sequence_gaps(out_lines)
+    if letter_gaps:
+        raise StructuralValidationError(
+            "numbered_sequence_gap",
+            retry_kind="completeness",
+            details={"lettered_sequence_gaps": letter_gaps},
         )
 
     if expected_peripheral_items:

@@ -950,7 +950,7 @@ def save_interpretation_row(
     saved_result = build_joblog_saved_result(
         row_id=saved_row_id,
         payload=payload,
-        translated_docx_path=seed.output_docx or seed.partial_docx,
+        translated_docx_path=seed.output_docx,
     )
     return {
         "status": "ok",

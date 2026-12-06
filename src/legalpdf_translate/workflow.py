@@ -30,6 +30,8 @@ from .checkpoint import (
     RunPaths,
     build_run_paths,
     clear_run_dirs,
+    compute_glossary_compatibility_digest,
+    compute_prompt_addendum_digest,
     ensure_run_dirs,
     list_completed_pages,
     load_run_state,
@@ -787,6 +789,7 @@ class TranslationWorkflow:
         run_started_perf = time.perf_counter()
         self._translation_protocol = self._configured_translation_protocol
         self._structured_run = None
+        self._last_structural_advisory = None
         self._cancel_event.clear()
         self._dispatch_accounting = None
         self._credential_source_payload = {"kind": "not_evaluated", "name": ""}
@@ -915,6 +918,10 @@ class TranslationWorkflow:
                     pdf_fingerprint=pdf_fingerprint, context_hash=context_hash,
                     selection_start_page=selection_start_page, selection_end_page=selection_end_page,
                     selection_page_count=selection_page_count, max_pages_effective=max_pages_effective,
+                    **self._checkpoint_v2_compat_kwargs(
+                        config,
+                        selected_page_count=selection_page_count,
+                    ),
                     protocol_identity=self._structured_run.identity,
                     ordinary_source_review=ordinary_source_identity)
                 if reason:
@@ -1535,7 +1542,7 @@ class TranslationWorkflow:
                         strip_bidi_controls=config.strip_bidi_controls,
                         stats=_docx_stats,
                     )
-                    if config.gemini_decisions_advisory_enabled:
+                    if config.gemini_decisions_advisory_enabled and self._translation_provider == "gemini":
                         from .gemini_decisions import evaluate_structural_parity_advisory
                         bundles = load_structural_bundles(
                             run_dir=paths.run_dir,
@@ -1861,6 +1868,7 @@ class TranslationWorkflow:
                 }
             )
 
+        effective_provider = self._resolve_effective_provider(config)
         advisor_recommendation = build_ocr_image_advisor(
             rows=rows,
             target_lang=config.target_lang.value,
@@ -1868,7 +1876,7 @@ class TranslationWorkflow:
             current_image_mode=config.image_mode.value,
             source="analyze_report",
             decisions_advisory_enabled=bool(
-                config.gemini_decisions_advisory_enabled and self._translation_provider == "gemini"
+                config.gemini_decisions_advisory_enabled and effective_provider == "gemini"
             ),
         )
         payload = {
@@ -2713,6 +2721,19 @@ class TranslationWorkflow:
         page_metadata["extraction_quality_signals"] = extraction_signals
         if merged_visual_source_text is not None:
             page_metadata["visual_recovery_strategy"] = "crop_ocr_merge"
+        if (
+            ocr_used_for_source
+            and ocr_result.chars < 260
+            and str(config.pdf_path).lower().endswith(".pdf")
+        ):
+            from .gemini_structural_runner import _estimate_scanned_body_ink_row_ratio
+
+            ink_ratio = _estimate_scanned_body_ink_row_ratio(config.pdf_path, page_number - 1)
+            if ink_ratio is not None:
+                page_metadata["visual_ink_row_ratio"] = float(ink_ratio)
+                if ink_ratio >= 0.25:
+                    page_metadata["ocr_partial_coverage_suspect"] = True
+                    force_visual_grounding = True
 
         usage_payload: dict[str, object] = {
             "ocr": {
@@ -2796,7 +2817,10 @@ class TranslationWorkflow:
             two_column_detected=ordered.two_column_detected,
             ocr_chars=int(len(source_text) if ocr_used_for_source else 0),
             ocr_quality_score=float(ocr_result.quality_score or 0.0),
-            force_visual_grounding=bool(force_visual_grounding and integrity_assessment.suspect),
+            force_visual_grounding=bool(
+                force_visual_grounding
+                and (integrity_assessment.suspect or page_metadata.get("ocr_partial_coverage_suspect"))
+            ),
         )
         page_metadata["image_decision_reason"] = image_decision_reason
         if integrity_assessment.suspect:
@@ -3340,11 +3364,24 @@ class TranslationWorkflow:
             else:
                 page_metadata["retry_prompt_type"] = "ar_token_correction"
         elif retry_reason == "pt_language_leak":
-            retry_prompt = build_language_retry_prompt(config.target_lang, initial.raw_output)
+            retry_prompt = build_language_retry_prompt(
+                config.target_lang,
+                initial.raw_output,
+                source_text=source_text,
+            )
             page_metadata["retry_prompt_type"] = "language_correction"
         else:
-            retry_prompt = build_retry_prompt(config.target_lang, initial.raw_output)
-            page_metadata["retry_prompt_type"] = "formatting"
+            needs_source_for_repair = bool(
+                not str(initial.raw_output or "").strip()
+                or len(str(initial.raw_output or "").strip()) < max(40, len(source_text.strip()) // 3)
+                or retry_reason in {"empty_output", "incomplete_output", "compliance_failure"}
+            )
+            retry_prompt = build_retry_prompt(
+                config.target_lang,
+                initial.raw_output,
+                source_text=source_text if needs_source_for_repair else None,
+            )
+            page_metadata["retry_prompt_type"] = "formatting_and_completeness" if needs_source_for_repair else "formatting"
         retry_prompt += acronyms.guidance(acronym_rows) + visual_source.guidance(source_witness)
         retry_prompt += postal_band.guidance(postal_rows)
         retry_effort = self._resolve_retry_effort(
@@ -3407,6 +3444,17 @@ class TranslationWorkflow:
                 error="runtime_failure",
                 page_metadata=page_metadata,
             )
+        should_attach_retry_image = bool(
+            image_data_url is not None
+            and (
+                not source_text.strip()
+                or page_metadata.get("ocr_partial_coverage_suspect")
+                or (
+                    ordinary_visual_source
+                    and retry_reason in {"empty_output", "pt_language_leak", "ar_token_violation"}
+                )
+            )
+        )
         attempt2_started = time.perf_counter()
         try:
             from .usage_accounting import accounting_context
@@ -3415,7 +3463,12 @@ class TranslationWorkflow:
                     instructions=instructions,
                     prompt_text=retry_prompt,
                     effort=retry_effort.value,
-                    image_data_url=None,
+                    image_data_url=image_data_url if should_attach_retry_image else None,
+                    **(
+                        {"image_detail": image_detail}
+                        if should_attach_retry_image and image_detail
+                        else {}
+                    ),
                     timeout_seconds=remaining_retry_budget,
                 )
             page_metadata["attempt2_seconds"] = round(time.perf_counter() - attempt2_started, 3)
@@ -4050,6 +4103,8 @@ class TranslationWorkflow:
             config.gemini_decisions_advisory_enabled and self._translation_provider == "gemini"
         )
         structural_peripheral_omissions: list[dict[str, Any]] = []
+        structural_peripheral_audit_error = ""
+        peripheral_audit_status = "not_applicable"
         quality_page_rows: list[tuple[int, Mapping[str, Any]]] = list(page_rows)
         if self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL:
             try:
@@ -4075,6 +4130,7 @@ class TranslationWorkflow:
                         source_peripheral_by_page=src_periph_map,
                     )
                     structural_peripheral_omissions = list(bundle_audit.get("peripheral_omissions") or [])
+                    peripheral_audit_status = "omissions_found" if structural_peripheral_omissions else "passed"
                     if structural_peripheral_omissions:
                         omissions_by_page: dict[int, list[str]] = {}
                         for entry in structural_peripheral_omissions:
@@ -4093,8 +4149,19 @@ class TranslationWorkflow:
                             else:
                                 enriched_rows.append((pnum, page_map))
                         quality_page_rows = enriched_rows
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 structural_peripheral_omissions = []
+                structural_peripheral_audit_error = type(exc).__name__
+                peripheral_audit_status = "audit_error"
+                self._record_event(
+                    event_type="structural_peripheral_audit_failed",
+                    stage="audit",
+                    error=structural_peripheral_audit_error,
+                )
+                quality_page_rows = [
+                    (pnum, {**dict(page_map), "peripheral_audit_failed": True})
+                    for pnum, page_map in page_rows
+                ]
         quality_risk_payload = build_quality_risk_summary(
             quality_page_rows,
             target_lang=config.target_lang.value,
@@ -4202,6 +4269,45 @@ class TranslationWorkflow:
                 "message": "",
             }
 
+        from .checkpoint import ordinary_semantic_audit_recipe
+
+        run_semantic_recipe = ordinary_semantic_audit_recipe(run_state.settings)
+        run_semantic_qual = run_state.settings.get("ordinary_semantic_audit_qualification")
+        if str(run_state.run_status or "") == "semantic_audit_failed":
+            semantic_review_status = "failed"
+        elif run_semantic_recipe is not None and str(run_state.run_status or "") == "completed":
+            semantic_review_status = "performed"
+        elif isinstance(run_semantic_qual, Mapping) and run_semantic_qual.get("audit_not_run") == "selected_page_limit":
+            semantic_review_status = "skipped_page_limit"
+        elif self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL:
+            semantic_review_status = "not_applicable_structural_protocol"
+        elif config.target_lang != TargetLang.AR:
+            semantic_review_status = "not_applicable_language"
+        elif run_state.settings.get("ordinary_auto_layout_policy") is None:
+            semantic_review_status = "not_applicable_non_browser_run"
+        else:
+            semantic_review_status = "not_run"
+
+        structural_validation_performed = bool(
+            self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL and int(run_state.done_count or 0) > 0
+        )
+        manual_review_required = bool(
+            int(quality_risk_payload.get("review_queue_count", 0) or 0) > 0
+            or peripheral_audit_status in {"omissions_found", "audit_error"}
+            or semantic_review_status in {"failed", "skipped_page_limit"}
+        )
+        if semantic_review_status == "performed":
+            verification_note = "Three-stage ordinary Arabic semantic review completed."
+        elif semantic_review_status == "skipped_page_limit":
+            verification_note = "Three-stage semantic review skipped because selected pages exceed the 12-page limit; manual review required."
+        elif self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL:
+            verification_note = (
+                "Structural JSON schema, exact-identifier, clause-completeness, and peripheral checks ran; "
+                "legacy three-stage semantic review does not run on gemini_structural_v1."
+            )
+        else:
+            verification_note = f"Translation quality verification status: {semantic_review_status}."
+
         payload: dict[str, Any] = {
             "run_id": run_state.run_started_at or paths.run_started_at,
             "pdf_path": str(config.pdf_path),
@@ -4274,6 +4380,20 @@ class TranslationWorkflow:
             "review_queue": quality_risk_payload.get("review_queue", []),
             "peripheral_omission_count": len(structural_peripheral_omissions),
             "peripheral_omissions": structural_peripheral_omissions,
+            "quality_verification": {
+                "translation_protocol": self._translation_protocol,
+                "semantic_review_status": semantic_review_status,
+                "structural_validation_performed": structural_validation_performed,
+                "peripheral_audit_status": peripheral_audit_status,
+                "peripheral_audit_error": structural_peripheral_audit_error or None,
+                "manual_review_required": manual_review_required,
+                "summary_note": verification_note,
+            },
+            **(
+                {"structural_parity_advisory": dict(self._last_structural_advisory)}
+                if isinstance(self._last_structural_advisory, Mapping)
+                else {}
+            ),
             **(
                 {"decisions_advisory": quality_risk_payload["decisions_advisory"]}
                 if "decisions_advisory" in quality_risk_payload
@@ -4840,6 +4960,7 @@ class TranslationWorkflow:
             self._translation_protocol = existing.protocol_identity.get(
                 "protocol", saved_setting_proto or "legacy_text_v1"
             )
+
         if config.resume and existing is not None:
             recorded_auto = existing.settings.get("ordinary_auto_layout_policy")
             if self._ordinary_auto_layout_policy is not None and self._ordinary_auto_layout_policy != recorded_auto:
@@ -4940,6 +5061,56 @@ class TranslationWorkflow:
         )
         return resolved_paths, existing
 
+    def _resolve_effective_provider(self, config: RunConfig) -> str:
+        """Resolve translation provider consistently without relying on stale defaults during analyze()."""
+        if is_translation_client(self._provided_client) or self._provided_client is not None:
+            return client_provider(self._provided_client)
+        if config.translation_provider is not None:
+            return normalize_translation_provider(config.translation_provider).value
+        gui_settings = load_gui_settings() if self._gui_settings is None else self._gui_settings
+        raw_provider = gui_settings.get("translation_provider")
+        if raw_provider:
+            return normalize_translation_provider(raw_provider).value
+        return str(self._translation_provider or DEFAULT_TRANSLATION_PROVIDER)
+
+    def _checkpoint_v2_compat_kwargs(self, config: RunConfig, *, selected_page_count: int) -> dict[str, Any]:
+        """Compute identical v2 checkpoint compatibility fields for fresh init and resume preflight."""
+        lang_key = config.target_lang.value
+        glossary_digest = compute_glossary_compatibility_digest(
+            entries=self._prompt_glossaries_by_lang.get(lang_key, []),
+            enabled_tiers=self._enabled_glossary_tiers_by_lang.get(lang_key, [1, 2]),
+        )
+        prompt_addendum_digest = compute_prompt_addendum_digest(
+            self._prompt_addendum_by_lang.get(lang_key, "")
+        )
+        from .ordinary_auto_layout import frozen_automatic_layout_policy
+
+        semantic_eligible_preview = (
+            config.target_lang == TargetLang.AR
+            and self._structured_run is None
+            and self._ordinary_auto_layout_policy == frozen_automatic_layout_policy()
+        )
+        if self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL:
+            quality_review_policy = "gemini_structural_v1"
+        elif self._translation_protocol == "legal_blocks_v2":
+            quality_review_policy = "legal_blocks_v2"
+        elif semantic_eligible_preview:
+            quality_review_policy = (
+                "ordinary_semantic_audit_v1"
+                if selected_page_count <= 12
+                else "ordinary_semantic_audit_skipped_page_limit"
+            )
+        else:
+            quality_review_policy = "legacy_basic_v1"
+        return {
+            "translation_protocol": self._translation_protocol,
+            "translation_provider": self._translation_provider,
+            "translation_model": self._translation_model,
+            "glossary_digest": glossary_digest,
+            "prompt_addendum_digest": prompt_addendum_digest,
+            "quality_review_policy": quality_review_policy,
+        }
+
     def _load_or_initialize_run_state(
         self,
         *,
@@ -4960,6 +5131,11 @@ class TranslationWorkflow:
         existing = existing_state
         if existing is None:
             existing = load_run_state(paths.run_state_path)
+
+        v2_compat = self._checkpoint_v2_compat_kwargs(config, selected_page_count=len(selected_pages))
+        glossary_digest = v2_compat["glossary_digest"]
+        prompt_addendum_digest = v2_compat["prompt_addendum_digest"]
+        quality_review_policy = v2_compat["quality_review_policy"]
 
         if config.resume and existing is not None:
             if (
@@ -5003,6 +5179,11 @@ class TranslationWorkflow:
                 semantic_recipe=existing.settings.get("ordinary_semantic_audit_recipe"),
                 semantic_qualification=existing.settings.get("ordinary_semantic_audit_qualification"),
                 translation_protocol=self._translation_protocol,
+                translation_provider=self._translation_provider,
+                translation_model=self._translation_model,
+                glossary_digest=glossary_digest,
+                prompt_addendum_digest=prompt_addendum_digest,
+                quality_review_policy=quality_review_policy,
             )
             if mismatch_reason is None:
                 from .workflow_semantic_audit import validate_context
@@ -5087,6 +5268,11 @@ class TranslationWorkflow:
             semantic_recipe=semantic_recipe,
             semantic_qualification=semantic_qualification,
             translation_protocol=self._translation_protocol,
+            translation_provider=self._translation_provider,
+            translation_model=self._translation_model,
+            glossary_digest=glossary_digest,
+            prompt_addendum_digest=prompt_addendum_digest,
+            quality_review_policy=quality_review_policy,
         )
         from .workflow_semantic_audit import capture_context
         capture_context(state=state, run_dir=paths.run_dir, context_text=context_text, context_hash=context_hash)

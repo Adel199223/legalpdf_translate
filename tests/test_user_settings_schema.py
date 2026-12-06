@@ -72,7 +72,7 @@ def test_load_gui_settings_provides_schema_and_defaults(tmp_path: Path, monkeypa
     assert loaded["translation_provider"] == "gemini"
     assert loaded["translation_model"] == "gemini-4-neon"
     assert loaded["helper_thinking_level"] == "high"
-    assert loaded["gemini_decisions_advisory_enabled"] is True
+    assert loaded["gemini_decisions_advisory_enabled"] is False
     assert loaded["default_workers"] == 3
     assert loaded["workers"] == 3
     assert loaded["default_resume"] is True
@@ -762,4 +762,4 @@ def test_load_gui_settings_migrates_real_v9_effort_policy_and_gemini_defaults(tm
     assert loaded["ocr_api_provider"] == "gemini"
     assert loaded["ocr_api_provider_default"] == "gemini"
     assert loaded["ocr_api_key_env_name"] == "GEMINI_API_KEY"
-    assert loaded["gemini_decisions_advisory_enabled"] is True
+    assert loaded["gemini_decisions_advisory_enabled"] is False

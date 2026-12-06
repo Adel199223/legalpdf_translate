@@ -31,13 +31,36 @@ def build_page_prompt(
     return "\n".join(lines)
 
 
-def build_retry_prompt(lang: TargetLang, prior_output: str) -> str:
+def build_retry_prompt(
+    lang: TargetLang,
+    prior_output: str,
+    *,
+    source_text: str | None = None,
+) -> str:
     if lang == TargetLang.EN:
         language_hint = " Keep the output strictly in English."
     elif lang == TargetLang.FR:
         language_hint = " Keep the output strictly in French."
     else:
         language_hint = ""
+    cleaned_source = str(source_text or "").strip()
+    if cleaned_source:
+        header = (
+            "COMPLIANCE & COMPLETENESS FIX ONLY: Re-emit the complete translated content using the supplied source page to restore any missing content and fix formatting, "
+            "as ONE plain-text code block and NOTHING ELSE."
+            f"{language_hint}"
+        )
+        return "\n".join(
+            [
+                header,
+                "<<<BEGIN SOURCE PAGE>>>",
+                cleaned_source,
+                "<<<END SOURCE PAGE>>>",
+                "<<<BEGIN PRIOR OUTPUT>>>",
+                prior_output,
+                "<<<END PRIOR OUTPUT>>>",
+            ]
+        )
     header = (
         "COMPLIANCE FIX ONLY: Re-emit the SAME content, fix formatting only, "
         "as ONE plain-text code block and NOTHING ELSE."
@@ -155,7 +178,12 @@ def build_ar_token_retry_prompt(
     return "\n".join(lines)
 
 
-def build_language_retry_prompt(lang: TargetLang, prior_output: str) -> str:
+def build_language_retry_prompt(
+    lang: TargetLang,
+    prior_output: str,
+    *,
+    source_text: str | None = None,
+) -> str:
     if lang == TargetLang.EN:
         language_hint = " Re-emit in legal English only; remove Portuguese residual terms except verbatim-allowed fields."
     elif lang == TargetLang.FR:
@@ -170,11 +198,21 @@ def build_language_retry_prompt(lang: TargetLang, prior_output: str) -> str:
         "as ONE plain-text code block and NOTHING ELSE."
         f"{language_hint}"
     )
-    return "\n".join(
+    lines = [header]
+    cleaned_source = str(source_text or "").strip()
+    if cleaned_source:
+        lines.extend(
+            [
+                "<<<BEGIN SOURCE PAGE>>>",
+                cleaned_source,
+                "<<<END SOURCE PAGE>>>",
+            ]
+        )
+    lines.extend(
         [
-            header,
             "<<<BEGIN PRIOR OUTPUT>>>",
             prior_output,
             "<<<END PRIOR OUTPUT>>>",
         ]
     )
+    return "\n".join(lines)

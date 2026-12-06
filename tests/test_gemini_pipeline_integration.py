@@ -429,7 +429,7 @@ def test_gemini_layout_policy_accepts_default_and_standard_service_tiers(tmp_pat
     assert Decimal(str(summary["cost_usd"])) == Decimal("0.006")
 
 
-def test_build_translation_config_defaults_gemini_decisions_advisory_to_true_and_honors_false(tmp_path: Path) -> None:
+def test_build_translation_config_defaults_gemini_decisions_advisory_to_false_and_honors_true(tmp_path: Path) -> None:
     from legalpdf_translate.translation_service import build_translation_config
 
     settings_file = tmp_path / "settings.json"
@@ -443,18 +443,18 @@ def test_build_translation_config_defaults_gemini_decisions_advisory_to_true_and
         form_values={"source_path": str(source_pdf), "output_dir": str(out_dir), "target_lang": "AR"},
         settings_path=settings_file,
     )
-    assert cfg_default.gemini_decisions_advisory_enabled is True
+    assert cfg_default.gemini_decisions_advisory_enabled is False
 
-    cfg_false = build_translation_config(
+    cfg_true = build_translation_config(
         form_values={
             "source_path": str(source_pdf),
             "output_dir": str(out_dir),
             "target_lang": "AR",
-            "gemini_decisions_advisory_enabled": False,
+            "gemini_decisions_advisory_enabled": True,
         },
         settings_path=settings_file,
     )
-    assert cfg_false.gemini_decisions_advisory_enabled is False
+    assert cfg_true.gemini_decisions_advisory_enabled is True
 
 
 def test_gemini_selective_adaptive_retry_escalation_respects_policy_and_flag(tmp_path: Path) -> None:

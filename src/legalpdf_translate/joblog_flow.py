@@ -503,12 +503,16 @@ def build_seed_from_run(
     default_rate_per_word: float,
     api_cost: float = 0.0,
 ) -> JobLogSeed:
-    word_count = count_words_from_output_artifacts(
-        output_docx=output_docx,
-        partial_docx=partial_docx,
-        pages_dir=pages_dir,
-    )
-    expected_total = translation_fee_eur(word_count, default_rate_per_word)
+    if output_docx is None:
+        word_count = 0
+        expected_total = 0.0
+    else:
+        word_count = count_words_from_output_artifacts(
+            output_docx=output_docx,
+            partial_docx=partial_docx,
+            pages_dir=pages_dir,
+        )
+        expected_total = translation_fee_eur(word_count, default_rate_per_word)
     return JobLogSeed(
         completed_at=completed_at,
         translation_date=_date_from_completed_at(completed_at),

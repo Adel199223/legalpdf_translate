@@ -15,7 +15,18 @@ _EXACT_DATE_RE = re.compile(r"\b(?:\d{2}-\d{2}-\d{4}|\d{4}-\d{2}-\d{2}|\d{2}/\d{
 _POSTAL_CODE_RE = re.compile(r"\b\d{4}-\d{3}\b")
 _EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", re.IGNORECASE)
 _CITIUS_PLACEHOLDER_RE = re.compile(r"![A-Za-zÀ-ÿ0-9_]+!")
-_MONETARY_AMOUNT_RE = re.compile(r"\b\d+(?:[.\s]\d{3})*(?:,\d{1,2})?\s?(?:€|EUR)\b")
+_MONETARY_AMOUNT_RE = re.compile(
+    r"(?:\b\d+(?:[.\s]\d{3})*(?:,\d{1,2})?\s?(?:€|EUR)\b|\b(?:€|EUR)\s?\d+(?:[.\s]\d{3})*(?:,\d{1,2})?\b|€\s?\d+(?:[.\s]\d{3})*(?:,\d{1,2})?\b)"
+)
+_MONETARY_TARGET_VALUE_RE = re.compile(
+    r"(?:\d+(?:[.,\s]\d{3})*(?:[.,]\d{1,2})?)\s*(?:€|EUR|euros?|يورو)|(?:€|EUR)\s*\d+(?:[.,\s]\d{3})*(?:[.,]\d{1,2})?",
+    re.IGNORECASE,
+)
+_PT_WRITTEN_DATE_RE = re.compile(
+    r"\b(\d{1,2})\s+de\s+(janeiro|fevereiro|mar[çc]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)\s+de\s+(\d{4})\b",
+    re.IGNORECASE,
+)
+_LETTERED_ITEM_HEAD_RE = re.compile(r"^\s*([a-z])\)\s+\S")
 _HYPHEN_ARTICLE_RE = re.compile(r"\b(\d{1,4})(?:\s*\.\s*[ºª°]|\s*[ºª°])?-\s*([A-Za-z])\b")
 _CASE_NUMBER_PARTS_RE = re.compile(r"^(\d{1,6}/\d{2}\.\d)([A-Za-z0-9]{2,})$")
 _LEGAL_ARTICLE_SPAN_RE = re.compile(
@@ -75,6 +86,60 @@ _ROMAN_HEADING_RE = re.compile(r"^\s*[IVXLCDM]{1,5}\.\s+\S")
 _GLUED_WAW_LATIN_RE = re.compile(r"(?:^|[\s،,؛;(«\"])و(?:[\u2066\u2067\u2068\[\]]*)[A-Za-zÀ-ÖØ-öø-ÿ]")
 
 
+_DISPOSITIVE_PT_RE = re.compile(
+    r"\b(?:pelo exposto|decide-se|julgo|condeno|absolvo|ordena-se|notifique-se|arquive-se|custas a cargo)\b",
+    re.IGNORECASE,
+)
+_DISPOSITIVE_TARGET_RES: dict[str, re.Pattern[str]] = {
+    "EN": re.compile(r"\b(?:therefore|ordered|adjudged|decided|hereby|sentenced|acquitted|dismissed|costs|notify|archived)\b", re.IGNORECASE),
+    "FR": re.compile(r"\b(?:par ces motifs|ordonne|décide|condamne|acquitte|relaxe|dépens|notifie|classé|statuant)\b", re.IGNORECASE),
+    "AR": re.compile(r"(?:وبناءً عليه|لهذه الأسباب|تقرر|حكمت|قررت|إلزام|براءة|إدانة|المصاريف|تبليغ|حفظ|يُبلغ|يُحكم)"),
+}
+_NEGATION_PT_RE = re.compile(
+    r"\b(?:sem prejuízo|improcedente|indefiro|indefere|absolvo|absolve|isento|não há lugar|não\s+[a-záéíóúâêôãõç]{2,})\b",
+    re.IGNORECASE,
+)
+_EXCEPTION_PT_RE = re.compile(
+    r"\b(?:salvo|exceto|excepto|com exceção|ressalvado|sem prejuízo)\b",
+    re.IGNORECASE,
+)
+_NEGATION_OR_EXCEPTION_TARGET_RES: dict[str, re.Pattern[str]] = {
+    "EN": re.compile(r"\b(?:not|no|never|without|unless|except|save|exempt|dismissed|denied|acquitted|notwithstanding|unfounded)\b", re.IGNORECASE),
+    "FR": re.compile(r"\b(?:ne\b|pas|non|jamais|sans|sauf|hormis|à l'exception|sous réserve|exempt|rejeté|irrecevable|relaxe)\b", re.IGNORECASE),
+    "AR": re.compile(r"(?:لا|لم|لن|ليس|دون|بدون|باستثناء|إلا|ما لم|مع عدم الإخلال|مع مراعاة|مرفوض|براءة|معفى)"),
+}
+_OBLIGATION_DEADLINE_PT_RE = re.compile(r"\bno prazo de\s+(\d+)\s+dias\b", re.IGNORECASE)
+_OBLIGATION_CUE_PT_RE = re.compile(r"\b(?:sob pena de|fica obrigad[oa]|deve comparecer|deverá comparecer)\b", re.IGNORECASE)
+_OBLIGATION_TARGET_RES: dict[str, re.Pattern[str]] = {
+    "EN": re.compile(r"\b(?:must|shall|required|obligated|within\s+\d+\s+days|under penalty|appear|deadline)\b", re.IGNORECASE),
+    "FR": re.compile(r"\b(?:doit|devra|tenu|obligé|dans un délai|sous peine|comparaître|délai)\b", re.IGNORECASE),
+    "AR": re.compile(r"(?:يجب|يلتزم|يتعين|ملزم|خلال\s*(?:\[\[\d+\]\]|\d+)\s*(?:أيام|يومًا|يوماً)|تحت طائلة|الحضور|أجل|مهلة)"),
+}
+
+
+def _canonical_monetary_amount(token: str) -> str | None:
+    clean = re.sub(r"[^\d.,]", "", str(token or "").strip())
+    if not clean:
+        return None
+    if "," in clean and "." in clean:
+        if clean.rfind(",") > clean.rfind("."):
+            clean = clean.replace(".", "").replace(",", ".")
+        else:
+            clean = clean.replace(",", "")
+    elif "," in clean:
+        parts = clean.split(",")
+        if len(parts[-1]) in (1, 2):
+            clean = "".join(parts[:-1]) + "." + parts[-1]
+        else:
+            clean = clean.replace(",", "")
+    elif "." in clean:
+        parts = clean.split(".")
+        if len(parts[-1]) == 3 and all(len(p) == 3 for p in parts[1:]):
+            clean = "".join(parts)
+    try:
+        return f"{float(clean):.2f}"
+    except ValueError:
+        return None
 def normalize_audit_text(text: str) -> str:
     """Normalize bidi controls, [[...]] locks, non-breaking hyphens, and whitespace for audit comparisons."""
     cleaned = sanitize_bidi_controls(unwrap_internal_placeholders(str(text or "")))
@@ -167,6 +232,16 @@ def find_missing_exact_identifiers(
                 actual_count = tgt_counts.get(token, 0)
                 if actual_count >= expected_count:
                     continue
+                if cat == "monetary_amounts":
+                    src_canon = _canonical_monetary_amount(token)
+                    tgt_money_counts = Counter(
+                        canon
+                        for raw_m in _MONETARY_TARGET_VALUE_RE.findall(tgt_norm)
+                        for canon in (_canonical_monetary_amount(raw_m),)
+                        if canon is not None
+                    )
+                    if src_canon is not None and tgt_money_counts.get(src_canon, 0) >= expected_count:
+                        continue
                 # Also accept direct substring presence at least once when punctuation slightly alters regex boundaries
                 if actual_count == 0:
                     haystack = tgt_lower if cat == "emails" else tgt_norm
@@ -272,6 +347,125 @@ def find_numbered_sequence_gaps(lines: Sequence[str]) -> list[tuple[int, int, li
         if missing:
             gaps.append((run[0], run[-1], missing))
     return gaps
+
+
+def find_lettered_sequence_gaps(lines: Sequence[str]) -> list[tuple[str, str, list[str]]]:
+    """Find internal gaps in consecutive top-level lettered `a)` items in runs of length >= 3."""
+    letters: list[int] = []
+    for line in lines:
+        clean = normalize_audit_text(line)
+        m = _LETTERED_ITEM_HEAD_RE.match(clean)
+        if m:
+            letters.append(ord(m.group(1)))
+    if len(letters) < 3:
+        return []
+    runs: list[list[int]] = [[letters[0]]]
+    for code in letters[1:]:
+        prev = runs[-1][-1]
+        if prev < code <= prev + 4:
+            runs[-1].append(code)
+        else:
+            runs.append([code])
+    gaps: list[tuple[str, str, list[str]]] = []
+    for run in runs:
+        if len(run) < 3:
+            continue
+        expected = set(range(run[0], run[-1] + 1))
+        missing = [chr(c) for c in sorted(expected - set(run))]
+        if missing:
+            gaps.append((chr(run[0]), chr(run[-1]), missing))
+    return gaps
+
+
+def find_missing_written_dates(source_text: str, target_text: str) -> list[str]:
+    """Verify day and 4-digit year of Portuguese written dates ('15 de março de 2026') survive translation."""
+    norm_src = normalize_audit_text(source_text)
+    if not norm_src:
+        return []
+    matches = list(_PT_WRITTEN_DATE_RE.finditer(norm_src))
+    if not matches:
+        return []
+    norm_tgt = normalize_audit_text(target_text)
+    missing: list[str] = []
+    for m in matches:
+        day_raw, year_raw = m.group(1), m.group(3)
+        day_int = str(int(day_raw))
+        day_alts = {day_int, day_raw.zfill(2)}
+        has_year = bool(re.search(rf"(?<!\d){re.escape(year_raw)}(?!\d)", norm_tgt))
+        has_day = any(re.search(rf"(?<!\d){re.escape(d)}(?!\d)", norm_tgt) for d in day_alts)
+        if not (has_year and has_day):
+            label = m.group(0)
+            if label not in missing:
+                missing.append(label)
+    return missing
+
+
+def assess_legal_completeness_signals(
+    source_text: str,
+    target_text: str,
+    *,
+    target_lang: str,
+) -> dict[str, Any]:
+    """Deterministic zero-cost clause completeness checks for structural legal translations."""
+    norm_src = normalize_audit_text(source_text)
+    norm_tgt = normalize_audit_text(target_text)
+    lang_code = str(target_lang or "").strip().upper()
+    signals: list[str] = []
+    details: dict[str, Any] = {}
+    if not norm_src or not norm_tgt:
+        return {"signals": signals, "details": details}
+
+    # 1. Final dispositive / order omission check
+    tail_start = max(0, int(len(norm_src) * 0.60))
+    src_tail = norm_src[tail_start:]
+    disp_hits = _DISPOSITIVE_PT_RE.findall(src_tail)
+    disp_pat = _DISPOSITIVE_TARGET_RES.get(lang_code)
+    if disp_hits and disp_pat is not None:
+        tgt_tail = norm_tgt[max(0, int(len(norm_tgt) * 0.45)):]
+        if not disp_pat.search(tgt_tail) and not disp_pat.search(norm_tgt):
+            signals.append("possible_dispositive_omission")
+            details["dispositive_cues"] = disp_hits[:4]
+
+    # 2. High-signal legal negation / exception preservation
+    has_pt_neg = bool(_NEGATION_PT_RE.search(norm_src))
+    has_pt_exc = bool(_EXCEPTION_PT_RE.search(norm_src))
+    neg_exc_pat = _NEGATION_OR_EXCEPTION_TARGET_RES.get(lang_code)
+    if (has_pt_neg or has_pt_exc) and neg_exc_pat is not None:
+        if not neg_exc_pat.search(norm_tgt):
+            signals.append("possible_negation_or_exception_drop")
+            details["negation_or_exception_drop"] = True
+
+    # 3. Explicit obligation / deadline omission
+    deadline_days = _OBLIGATION_DEADLINE_PT_RE.findall(norm_src)
+    has_obligation_cue = bool(_OBLIGATION_CUE_PT_RE.search(norm_src))
+    oblig_pat = _OBLIGATION_TARGET_RES.get(lang_code)
+    if deadline_days:
+        missing_days = [
+            d for d in deadline_days if not re.search(rf"(?<!\d){re.escape(d)}(?!\d)", norm_tgt)
+        ]
+        if missing_days or (oblig_pat is not None and not oblig_pat.search(norm_tgt)):
+            signals.append("possible_obligation_omission")
+            details["missing_deadline_days"] = missing_days
+    elif has_obligation_cue and oblig_pat is not None and not oblig_pat.search(norm_tgt):
+        signals.append("possible_obligation_omission")
+        details["missing_obligation_cue"] = True
+
+    # 4. Multi-section drop despite passing coarse char ratio
+    src_paras = [ln.strip() for ln in str(source_text or "").splitlines() if len(ln.strip()) >= 40]
+    tgt_paras = [ln.strip() for ln in str(target_text or "").splitlines() if len(ln.strip()) >= 20]
+    src_compact_len = len("".join(norm_src.split()))
+    tgt_compact_len = len("".join(norm_tgt.split()))
+    if (
+        len(src_paras) >= 5
+        and len(tgt_paras) * 2 < len(src_paras)
+        and src_compact_len >= 400
+        and (tgt_compact_len / float(src_compact_len)) < 0.72
+    ):
+        signals.append("possible_section_omission")
+        details["source_substantial_lines"] = len(src_paras)
+        details["target_substantial_lines"] = len(tgt_paras)
+
+    return {"signals": signals, "details": details}
 
 
 def audit_structural_bundles(

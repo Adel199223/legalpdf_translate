@@ -190,3 +190,171 @@ def test_decisions_abstains_when_choice_confidence_low_even_with_high_noul_confi
     assert par_res["status"] == "abstained"
     assert par_res["parity_triage"] is None
     assert par_res["choice_confidence"] == pytest.approx(0.52)
+
+
+def test_decisions_strict_schema_rejects_positional_bleed_missing_noul_and_malformed_values() -> None:
+    # 1. Missing key in dict MUST NOT fall back positionally to another key's answer!
+    sdk_missing_triage = SimpleNamespace(
+        decisions=SimpleNamespace(
+            create=lambda **kw: SimpleNamespace(
+                answers={"noul_risk": {"noul": 0.92, "confidence": 0.92}},
+                usage=SimpleNamespace(total_input_tokens=50, total_tokens=50),
+            )
+        )
+    )
+    res_partial = gemini_decisions.evaluate_visual_qa_advisory(
+        qa_summary={"quality_risk_score": 0.1},
+        enabled=True,
+        sdk_client=sdk_missing_triage,
+    )
+    assert res_partial["status"] == "partial"
+    assert res_partial["answer_status"] == "partial"
+    assert res_partial["missing_answers"] == ["triage"]
+    assert res_partial["triage"] is None
+    assert res_partial["noul"] == pytest.approx(0.92)
+
+    # 2. Missing noul must stay None (NEVER coerce to 0.0!) and mark status != "ok"
+    sdk_missing_noul = SimpleNamespace(
+        decisions=SimpleNamespace(
+            create=lambda **kw: SimpleNamespace(
+                answers={
+                    "parity_severity": {"confidence": 0.90},
+                    "triage": {"choice": "aligned", "confidence": 0.90},
+                },
+                usage=SimpleNamespace(total_input_tokens=50, total_tokens=50),
+            )
+        )
+    )
+    res_malformed_noul = gemini_decisions.evaluate_structural_parity_advisory(
+        structural_summary={"page_count": 1},
+        enabled=True,
+        sdk_client=sdk_missing_noul,
+    )
+    assert res_malformed_noul["status"] == "malformed"
+    assert res_malformed_noul["answer_status"] == "malformed"
+    assert res_malformed_noul["malformed_answers"] == ["parity_severity"]
+    assert res_malformed_noul["noul"] is None
+    assert res_malformed_noul["parity_triage"] is None
+
+    # 3. Invalid choice, bool confidence, NaN, out-of-range float all fail closed
+    for bad_route_answer in (
+        {"choice": "invented_route", "confidence": 0.95},
+        {"choice": "text_only", "confidence": True},
+        {"choice": "text_only", "confidence": float("nan")},
+        {"choice": "text_only", "confidence": 1.5},
+    ):
+        sdk_bad = SimpleNamespace(
+            decisions=SimpleNamespace(
+                create=lambda bad=bad_route_answer, **kw: SimpleNamespace(
+                    answers={"route": bad},
+                    usage=SimpleNamespace(total_input_tokens=40, total_tokens=40),
+                )
+            )
+        )
+        r = gemini_decisions.evaluate_page_routing_advisory(
+            signal_summary={"pages": 1},
+            enabled=True,
+            sdk_client=sdk_bad,
+        )
+        assert r["status"] == "malformed"
+        assert r["recommendation"] is None
+
+    # 4. Valid negative noul (< 0.5) vs positive noul (>= 0.5) are preserved distinctly
+    sdk_neg = SimpleNamespace(
+        decisions=SimpleNamespace(
+            create=lambda **kw: _make_qa_response(0.12, 0.88, "priority_review", 0.85)
+        )
+    )
+    res_neg = gemini_decisions.evaluate_visual_qa_advisory(
+        qa_summary={"quality_risk_score": 0.8},
+        enabled=True,
+        sdk_client=sdk_neg,
+    )
+    assert res_neg["status"] == "ok"
+    assert res_neg["noul"] == pytest.approx(0.12)
+    assert res_neg["triage"] == "priority_review"
+
+
+def test_default_gemini_workflow_makes_zero_decisions_api_calls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fitz
+    from legalpdf_translate import workflow as workflow_module
+    from legalpdf_translate.gemini_client import GeminiInteractionsClient
+    from legalpdf_translate.types import ImageMode, OcrMode, ReasoningEffort, RunConfig, TargetLang, TranslationApiProvider
+    from legalpdf_translate.user_settings import load_gui_settings_from_path
+    from legalpdf_translate.workflow import TranslationWorkflow
+
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text("{}", encoding="utf-8")
+    loaded_defaults = load_gui_settings_from_path(settings_file)
+    assert loaded_defaults["gemini_decisions_advisory_enabled"] is False
+
+    pdf_path = tmp_path / "sample.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Tribunal Judicial de Teste Processo 999/26.0TSTXX")
+    doc.save(pdf_path)
+    doc.close()
+
+    decision_calls: list[object] = []
+    monkeypatch.setattr(
+        gemini_decisions,
+        "_create_decisions_client",
+        lambda *_a, **_k: decision_calls.append("called") or (_ for _ in ()).throw(AssertionError("Must not call Decisions API by default")),
+    )
+    monkeypatch.setattr(workflow_module, "load_environment", lambda: None)
+
+    raw_doc = json.dumps(
+        {
+            "page_archetype": "despacho",
+            "document_starts_here": True,
+            "regions": [{"kind": "flow_block", "flow_items": [{"text": "District Court Test Proceeding 999/26.0TSTXX."}]}],
+        }
+    )
+
+    def _fake_create(*, input, generation_config, **_kwargs):
+        return SimpleNamespace(
+            id="resp-zero-dec",
+            model="gemini-4-neon",
+            status="completed",
+            service_tier="default",
+            errors=[],
+            output_text=raw_doc,
+            usage=SimpleNamespace(total_input_tokens=100, total_output_tokens=60, total_thought_tokens=10, total_cached_tokens=0, total_tokens=160),
+        )
+
+    client = GeminiInteractionsClient(
+        model="gemini-4-neon",
+        sdk_client=SimpleNamespace(
+            base_url="https://generativelanguage.googleapis.com",
+            interactions=SimpleNamespace(create=_fake_create),
+        ),
+        max_transport_retries=0,
+        pre_call_jitter_seconds=0.0,
+    )
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    wf = TranslationWorkflow(client=client, gui_settings=loaded_defaults)
+    summary = wf.run(
+        RunConfig(
+            pdf_path=pdf_path,
+            output_dir=out_dir,
+            target_lang=TargetLang.EN,
+            effort=ReasoningEffort.HIGH,
+            translation_provider=TranslationApiProvider.GEMINI,
+            translation_model="gemini-4-neon",
+            image_mode=ImageMode.OFF,
+            ocr_mode=OcrMode.OFF,
+            workers=1,
+            resume=False,
+        )
+    )
+    assert summary.success is True
+    assert decision_calls == []
+    assert wf._last_structural_advisory is None
+    assert summary.run_summary_path is not None
+    payload = json.loads(summary.run_summary_path.read_text(encoding="utf-8"))
+    assert "structural_parity_advisory" not in payload
+    assert "decisions_advisory" not in payload
