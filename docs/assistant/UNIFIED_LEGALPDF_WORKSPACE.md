@@ -108,6 +108,10 @@ powershell -ExecutionPolicy Bypass -File scripts/setup_python311_env.ps1 -Recrea
 1. **Instant sub-app disable (zero code revert)**: Set `$env:LEGALPDF_HONORARIOS_DISABLED = "1"` and restart LegalPDF Translate on `8877`, and launch standalone Honorários via `scripts\start_dev.ps1 -Port 8878`.
 2. **Code rollback**: Check `docs/assistant/runtime/UNIFIED_COMPATIBILITY.json` and revert/checkout the prior verified commits on both repos symmetrically (never leave `honorarios_mount.py` pointing at an incompatible Honorários branch). Production `data/`, `config/`, `output/`, and `%APPDATA%\LegalPDFTranslate\` remain untouched across code switches.
 
+### Windows-First Development & Controlled Cloud Promotion
+- **Single Source of Truth on Windows**: Develop and visually validate all shared translation, OOXML/Word formatting, Honorários calculation, UI, and security improvements on local Windows worktrees first (using actual Microsoft Word `16.0` for `.docx` checks and `mode=shadow` for browser QA), run full validation + privacy gates, and land reviewed changes cleanly on canonical `main`.
+- **Promoted `main -> feat/cloud-operations` Sync**: Never merge cloud-only branches (`feat/cloud-operations`) blindly back into canonical `main`. After both canonical `main` branches pass release validation and push to `origin/main`, merge `main` forward (`git merge main --no-ff`) into `feat/cloud-operations` in both repos while preserving `.agents/hooks.json` Windows-first order, `honorarios_mount.py` sibling-repo discovery, `cloud_ops.py` / `cloud_cli.py`, and Honorários lockstep portable manifests, then verify in isolated Antigravity Remote Agents.
+
 ---
 
 ## 6. Storage, Worktree & Artifact Hygiene Policy
