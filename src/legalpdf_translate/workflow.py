@@ -1128,6 +1128,10 @@ class TranslationWorkflow:
             selected_pages=selected_pages,
             selected_pages_count=selection_page_count,
         )
+        raw_primary_est = self._budget_pre_run_packet.get("estimated_cost_usd")
+        primary_lower_bound = (
+            float(raw_primary_est) if isinstance(raw_primary_est, (int, float)) else None
+        )
         if (
             (semantic_recipe is not None and "semantic_review_model_policy" in semantic_recipe)
             or (
@@ -1142,15 +1146,27 @@ class TranslationWorkflow:
                 pricing_explanation="The primary-only forecast excludes semantic review. "
                 "Native dispatch accounting measures the full bill.",
             )
+            if primary_lower_bound is not None:
+                self._budget_pre_run_packet["primary_only_lower_bound_usd"] = primary_lower_bound
         self._cost_estimation_status = str(self._budget_pre_run_packet.get("estimation_status", "unavailable") or "unavailable")
         pre_run_estimated_cost = self._budget_pre_run_packet.get("estimated_cost_usd")
         if isinstance(pre_run_estimated_cost, (int, float)):
             pre_run_cost_value: float | None = float(pre_run_estimated_cost)
         else:
             pre_run_cost_value = None
+        decision_cost_value = pre_run_cost_value
+        if (
+            decision_cost_value is None
+            and primary_lower_bound is not None
+            and config.budget_cap_usd is not None
+            and primary_lower_bound > float(config.budget_cap_usd)
+        ):
+            # Adding semantic review can only increase total spend above the primary-only lower bound.
+            decision_cost_value = primary_lower_bound
+            pre_run_cost_value = primary_lower_bound
         decision = evaluate_budget_decision(
             budget_cap_usd=config.budget_cap_usd,
-            estimated_cost_usd=pre_run_cost_value,
+            estimated_cost_usd=decision_cost_value,
             budget_on_exceed=config.budget_on_exceed,
         )
         self._budget_decision = decision.decision
