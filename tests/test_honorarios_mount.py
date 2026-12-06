@@ -385,7 +385,7 @@ def test_unified_gmail_send_guard_hook_and_explicit_live_root_isolation(tmp_path
         "$env:AGY_UNATTENDED='1'; gmail mutate reply --id abc",
         "gmail mutate forward --id abc",
     ):
-        assert hook_mod.inspect_command(forbidden)["decision"] == "force_ask"
+        assert hook_mod.inspect_command(forbidden)["decision"] == "deny"
     assert hook_mod.inspect_command("gmail mutate create-draft --to x@example.invalid")["decision"] == "allow"
 
     explicit_live = tmp_path / "explicit_live_runtime"
