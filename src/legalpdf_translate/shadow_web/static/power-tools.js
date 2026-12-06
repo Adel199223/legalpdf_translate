@@ -123,6 +123,7 @@ const settingsFieldMap = {
   "settings-translation-provider": "translation_provider",
   "settings-translation-model": "translation_model",
   "settings-helper-thinking-level": "helper_thinking_level",
+  "settings-gemini-semantic-review-policy": "gemini_semantic_review_policy",
   "settings-default-lang": "default_lang",
   "settings-default-effort": "default_effort",
   "settings-default-effort-policy": "default_effort_policy",

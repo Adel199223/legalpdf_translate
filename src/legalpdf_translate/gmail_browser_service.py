@@ -2236,10 +2236,15 @@ class GmailBrowserSessionManager:
         save_seed = result.get("save_seed")
         if not isinstance(save_seed, dict):
             raise ValueError("The selected translation job does not have a Save-to-Job-Log seed yet.")
-        from .translation_service import save_translation_row, translation_job_docx_path, translation_job_download_name, validate_translation_row
+        from .translation_service import (
+            require_translation_delivery_ready,
+            save_translation_row,
+            translation_job_download_name,
+            validate_translation_row,
+        )
         from .ordinary_layout_integration import owned_form_values
 
-        translated_docx_path = translation_job_docx_path(job)
+        translated_docx_path = require_translation_delivery_ready(job)
         if not translated_docx_path.exists():
             raise ValueError(f"Translated DOCX not found: {translated_docx_path}")
         delivery_hash = sha256(translated_docx_path.read_bytes()).hexdigest()

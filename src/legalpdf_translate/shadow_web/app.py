@@ -142,6 +142,7 @@ from legalpdf_translate.translation_service import (
     export_translation_review_queue_for_job,
     list_translation_history,
     refresh_completed_translation_metrics,
+    require_translation_delivery_ready,
     save_translation_row,
     translation_job_docx_path,
     translation_job_download_name,
@@ -3271,6 +3272,12 @@ def create_shadow_app(
                             completion_key=completion_key,
                         ),
                     )
+            qv_raw = (job.get("result") or {}).get("quality_verification") if isinstance(job.get("result"), Mapping) else None
+            if isinstance(qv_raw, Mapping) and bool(qv_raw.get("critical_delivery_block")) and not bool(qv_raw.get("manual_approval_recorded")):
+                try:
+                    require_translation_delivery_ready(job)
+                except ValueError as exc:
+                    return _validation_error_response(context, target, message=str(exc))
         try:
             response = context.gmail_sessions.confirm_current_batch_translation(
                 runtime_mode=target.mode,
@@ -3665,6 +3672,37 @@ def create_shadow_app(
         response["capability_flags"] = build_translation_capability_flags(settings_path=target.data_paths.settings_path)
         return JSONResponse(_merge_response(context, target, response))
 
+    @app.post("/api/translation/jobs/{job_id}/acknowledge-quality-review")
+    async def api_translation_job_acknowledge_quality_review(request: Request, job_id: str) -> JSONResponse:
+        context = _context(request)
+        payload = await _json_payload_or_empty(request)
+        target = _active_target(
+            request,
+            mode_override=payload.get("mode"),
+            workspace_override=payload.get("workspace_id"),
+        )
+        try:
+            job = context.translation_jobs.acknowledge_quality_review(
+                job_id=job_id,
+                runtime_mode=target.mode,
+                workspace_id=target.workspace_id,
+                reviewer_note=str(payload.get("reviewer_note") or ""),
+            )
+        except ValueError as exc:
+            status_code = 404 if "not found" in str(exc).lower() else 422
+            return _validation_error_response(context, target, message=str(exc), status_code=status_code)
+        return JSONResponse(
+            _merge_response(
+                context,
+                target,
+                {
+                    "status": "ok",
+                    "normalized_payload": {"job": job},
+                    "diagnostics": {},
+                },
+            )
+        )
+
     @app.get("/api/translation/jobs/{job_id}/artifact/{artifact_kind}")
     async def api_translation_job_artifact(request: Request, job_id: str, artifact_kind: str):
         context = _context(request)
@@ -3749,7 +3787,11 @@ def create_shadow_app(
                 job, verified_delivery = delivery_job_snapshot(ordinary_layouts.manager_for(request, target.mode, target.workspace_id), job,
                     mutation=True, baseline_id=payload.get("baseline_id"),
                     expected_delivery_generation=payload.get("expected_delivery_generation"))
-            word_count_docx = translation_job_docx_path(job) if job is not None else None
+            word_count_docx = (
+                require_translation_delivery_ready(job)
+                if (job is not None and row_id in (None, ""))
+                else (translation_job_docx_path(job) if job is not None else None)
+            )
             response = save_translation_row(
                 settings_path=target.data_paths.settings_path,
                 job_log_db_path=target.data_paths.job_log_db_path,

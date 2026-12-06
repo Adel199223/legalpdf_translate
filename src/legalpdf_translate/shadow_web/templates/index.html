@@ -543,6 +543,7 @@
                 </article>
               </div>
             </div>
+            <div id="translation-quality-warning" class="result-card quality-warning hidden" aria-live="polite"></div>
             <div id="translation-numeric-warning" class="result-card quality-warning hidden" aria-live="polite"></div>
             <div id="translation-result" class="result-card subtle-result-card empty-state">No translation job has run in this workspace yet.</div>
             <div id="translation-run-partial-artifact" class="result-card hidden">
@@ -874,6 +875,16 @@
                     </div>
                     <div class="field checkbox-field">
                       <label><input id="settings-allow-xhigh" type="checkbox"> Allow extra-high effort when needed</label>
+                    </div>
+                    <div class="field">
+                      <label for="settings-gemini-semantic-review-policy">Independent semantic review policy</label>
+                      <select id="settings-gemini-semantic-review-policy">
+                        <option value="standard">Standard (recommended adaptive independent check)</option>
+                        <option value="enhanced">Enhanced (full source inventory + comparison on all pages)</option>
+                        <option value="maximum">Maximum (strict 3-stage audit + independent verify on all pages)</option>
+                        <option value="fast_structural_only">Fast (structural checks only — no semantic LLM review)</option>
+                      </select>
+                      <p class="field-hint">Controls independent Gemini semantic verification after page translation.</p>
                     </div>
                     <div class="field checkbox-field">
                       <label><input id="settings-gemini-decisions-advisory" type="checkbox"> Enable advisory Gemini Decisions QA triage (opt-in)</label>
@@ -1712,6 +1723,19 @@
             <p class="panel-copy" id="translation-completion-status">When a translation finishes, you can review the result, download files, and save the case record here.</p>
             <div id="translation-completion-result" class="result-card empty-state">When a translation finishes, you can review the result, download files, and save the case record here.</div>
             <div id="translation-completion-numeric-warning" class="result-card quality-warning hidden" aria-live="polite"></div>
+            <div id="translation-quality-review-card" class="result-card hidden" aria-live="polite">
+              <div class="result-header">
+                <div>
+                  <strong id="translation-quality-review-title">Translation quality verification</strong>
+                  <p id="translation-quality-review-copy">Semantic verification summary will appear here.</p>
+                </div>
+                <span class="status-chip info" id="translation-quality-review-chip">Verified</span>
+              </div>
+              <ul id="translation-quality-review-list" class="review-warning-list"></ul>
+              <div class="panel-actions translation-completion-actions">
+                <button type="button" class="primary-button hidden" id="translation-quality-approve">I reviewed the document and approve delivery</button>
+              </div>
+            </div>
             <div id="translation-arabic-review-card" class="result-card hidden">
               <div class="result-header">
                 <div>

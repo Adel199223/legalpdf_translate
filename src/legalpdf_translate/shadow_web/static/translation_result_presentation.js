@@ -329,6 +329,20 @@ export function buildTranslationResultCardPresentation({
       if (result.review_queue_count) {
         summaryLines.push(`${result.selected_text_review?"Original-run flagged pages (historical)":"Flagged review pages"}: ${result.review_queue_count}`);
       }
+      const qv = result.quality_verification && typeof result.quality_verification === "object"
+        ? result.quality_verification
+        : null;
+      if (qv && qv.semantic_review_status) {
+        const qvStatus = String(qv.semantic_review_status || "").trim();
+        const qvWarnings = Number(qv.warnings_count || 0);
+        const qvCritical = Number(qv.critical_unresolved_count || 0);
+        summaryLines.push(
+          `Quality check: ${qvStatus} (${qv.semantic_review_policy || "default"}) — ${qvWarnings} warning(s), ${qvCritical} critical`,
+        );
+        if (qv.summary_note) {
+          summaryLines.push(String(qv.summary_note));
+        }
+      }
       if (result.error) {
         summaryLines.push(`Error: ${result.error}`);
       }
@@ -341,10 +355,21 @@ export function buildTranslationResultCardPresentation({
     : job.status === "completed"
       ? "Translation complete."
       : "Translation progress is available.";
+  const qvResult = job?.result?.quality_verification || {};
+  const blockedOnQuality = Boolean(qvResult.critical_delivery_block && !qvResult.manual_approval_recorded);
+  const needsQualityReview = Boolean(qvResult.manual_review_required);
+  let cardTone = job.status === "completed" ? "ok" : job.status === "failed" ? "bad" : job.status === "cancelled" ? "warn" : "info";
+  if (job.status === "completed") {
+    if (blockedOnQuality) {
+      cardTone = "bad";
+    } else if (needsQualityReview) {
+      cardTone = "warn";
+    }
+  }
   return {
     title: safeTitle,
     summaryLines,
-    label: job.status,
-    tone: job.status === "completed" ? "ok" : job.status === "failed" ? "bad" : job.status === "cancelled" ? "warn" : "info",
+    label: blockedOnQuality ? "review blocked" : needsQualityReview ? "review required" : job.status,
+    tone: cardTone,
   };
 }

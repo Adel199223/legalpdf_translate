@@ -5386,7 +5386,16 @@ class QtMainWindow(QMainWindow):
         summary_path = summary.run_summary_path
         if summary_path is None:
             summary_path = summary.run_dir / "run_summary.json"
-        self._last_review_queue = _load_review_queue_entries(summary_path.expanduser().resolve())
+        resolved_summary_path = summary_path.expanduser().resolve()
+        self._last_review_queue = _load_review_queue_entries(resolved_summary_path)
+        self._last_quality_verification: dict[str, object] = {}
+        try:
+            if resolved_summary_path.is_file():
+                _summary_data = json.loads(resolved_summary_path.read_text(encoding="utf-8"))
+                if isinstance(_summary_data, dict) and isinstance(_summary_data.get("quality_verification"), dict):
+                    self._last_quality_verification = dict(_summary_data["quality_verification"])
+        except Exception:  # noqa: BLE001
+            self._last_quality_verification = {}
         if summary.success and summary.output_docx is not None:
             output = summary.output_docx.expanduser().resolve()
             last_run_config = getattr(self, "_last_run_config", None)
@@ -5396,9 +5405,33 @@ class QtMainWindow(QMainWindow):
             )
             self._last_output_docx = output
             self.final_docx_edit.setText(str(output))
-            self.status_label.setText("Completed")
-            self.header_status_label.setText("Completed")
+            qv = dict(getattr(self, "_last_quality_verification", {}) or {})
+            manual_review_required = bool(qv.get("manual_review_required", False))
+            critical_block = bool(qv.get("critical_delivery_block", False) and not qv.get("manual_approval_recorded", False))
+            self.status_label.setText("Completed (Review Required)" if manual_review_required else "Completed")
+            self.header_status_label.setText("Review required" if manual_review_required else "Completed")
             self._append_log(f"Saved DOCX: {output}")
+            if qv:
+                self._append_log(
+                    f"Quality verification: status={qv.get('semantic_review_status', 'unknown')} "
+                    f"warnings={qv.get('warnings_count', 0)} critical={qv.get('critical_unresolved_count', 0)}"
+                )
+                for warn in list(qv.get("warnings") or [])[:5]:
+                    if isinstance(warn, dict):
+                        page_tag = f"p.{warn['page_number']}" if warn.get("page_number") else "run"
+                        self._append_log(f"  [{str(warn.get('severity', 'info')).upper()}] ({page_tag}) {warn.get('message', '')}")
+            if critical_block:
+                top_msgs = [
+                    f"- [{str(w.get('severity', 'critical')).upper()}] p.{w.get('page_number') or '-'}: {w.get('message', '')}"
+                    for w in list(qv.get("warnings") or [])[:4]
+                    if isinstance(w, dict)
+                ]
+                detail_block = "\n".join(top_msgs) or str(qv.get("summary_note") or "Critical quality review warnings remain.")
+                QMessageBox.warning(
+                    self,
+                    "Quality Review Required Before Delivery",
+                    f"Translation finished, but critical quality warnings require manual inspection in Word before delivery:\n\n{detail_block}",
+                )
             if summary.run_summary_path is not None:
                 self._append_log(f"Run report: {summary.run_summary_path}")
             self._prepare_joblog_seed(summary)
@@ -6118,7 +6151,12 @@ class QtMainWindow(QMainWindow):
     def _show_saved_docx_dialog(self, title: str) -> None:
         if self._last_output_docx is None:
             return
-        message = f"Saved DOCX:\n{self._last_output_docx}\n\nOpen file now?"
+        qv = dict(getattr(self, "_last_quality_verification", {}) or {})
+        extra_note = ""
+        if bool(qv.get("manual_review_required", False)):
+            summary_note = str(qv.get("summary_note") or "Quality review warnings require inspection.").strip()
+            extra_note = f"\n\nQuality review note:\n{summary_note}"
+        message = f"Saved DOCX:\n{self._last_output_docx}{extra_note}\n\nOpen file now?"
         open_now = QMessageBox.question(
             self,
             title,

@@ -35,6 +35,7 @@ import {
 import { deriveRecentWorkPresentation } from "./recent_work_presentation.js";
 import {
   renderArabicReviewCardInto,
+  renderQualityReviewCardInto,
   renderResultHeaderCardInto,
   renderTranslationResultCardInto,
 } from "./result_card_ui.js";
@@ -49,6 +50,7 @@ import {
   renderTranslationJobActionControlsInto,
   renderTranslationJobsListInto,
   renderTranslationNumericMismatchWarningInto,
+  renderTranslationQualityWarningInto,
   renderTranslationOutputSummaryInto,
   renderTranslationPrimaryActionsInto,
   renderTranslationPreparedControlsInto,
@@ -688,6 +690,8 @@ function renderTranslationNumericMismatchWarnings(job = translationState.current
   renderNumericMismatchWarningInto("translation-completion-numeric-warning", warning);
   renderNumericMismatchWarningInto("translation-save-numeric-warning", warning);
   renderNumericMismatchWarningInto("translation-gmail-step-numeric-warning", warning);
+  const qv = job?.result?.quality_verification || null;
+  renderTranslationQualityWarningInto(qs("translation-quality-warning"), qv);
 }
 
 function cacheNumericMismatchWarning(jobId, warning) {
@@ -1241,10 +1245,17 @@ export function closeTranslationCompletionDrawer() {
   setTranslationCompletionDrawerOpen(false);
 }
 
+function currentTranslationQualityReviewBlocked(job = translationState.currentJob) {
+  const qv = job?.result?.quality_verification;
+  return Boolean(qv && qv.critical_delivery_block && !qv.manual_approval_recorded);
+}
+
 export function getTranslationUiSnapshot() {
   const layoutState = ordinaryLayoutUi?.controller.snapshot();
   const layoutView = layoutState?.view || translationState.currentJob?.ordinary_layout || null;
   const review = currentArabicReviewState();
+  const qv = translationState.currentJob?.result?.quality_verification || null;
+  const qualityBlocked = currentTranslationQualityReviewBlocked(translationState.currentJob);
   const recovery = deriveTranslationRecoveryState(translationState.currentJob);
   const sourceCard = currentSourceCardState();
   const sourceState = deriveTranslationSourceState();
@@ -1273,6 +1284,8 @@ export function getTranslationUiSnapshot() {
     arabicReviewState: review.status || "",
     arabicReviewMessage: review.message || "",
     arabicReviewCompletionKey: review.completion_key || currentTranslationCompletionKey(),
+    blockedOnQualityReview: qualityBlocked,
+    qualityReviewSummary: String(qv?.summary_note || ""),
     runtimeJobs: translationState.runtimeJobs.map((job) => ({
       ...job,
       config: {
@@ -1370,6 +1383,52 @@ function renderTranslationCompletionResultCard() {
   });
 }
 
+function renderQualityReviewCard() {
+  const card = qs("translation-quality-review-card");
+  if (!card) {
+    return;
+  }
+  const presentation = deriveTranslationCompletionPresentation({
+    job: translationState.currentJob,
+    saveSeed: currentTranslationSeed(),
+    currentRowId: translationState.currentRowId,
+    arabicReview: currentArabicReviewState(),
+    gmailBatchContext: translationState.currentGmailBatchContext,
+  });
+  renderQualityReviewCardInto({
+    card,
+    title: qs("translation-quality-review-title"),
+    copy: qs("translation-quality-review-copy"),
+    chip: qs("translation-quality-review-chip"),
+    list: qs("translation-quality-review-list"),
+    approveButton: qs("translation-quality-approve"),
+  }, presentation.qualityReview || { visible: false });
+}
+
+async function approveQualityReviewForCurrentJob() {
+  const jobId = String(translationState.currentJobId || "").trim();
+  if (!jobId) {
+    throw new Error("No translation job is loaded for approval.");
+  }
+  const payload = await fetchJson(
+    `/api/translation/jobs/${encodeURIComponent(jobId)}/acknowledge-quality-review`,
+    appState,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: appState.runtimeMode,
+        workspace_id: appState.workspaceId,
+      }),
+    },
+  );
+  const updatedJob = payload?.normalized_payload?.job;
+  if (updatedJob && updatedJob.job_id) {
+    renderTranslationJob(updatedJob);
+  }
+  window.dispatchEvent(new CustomEvent("legalpdf:translation-state-changed"));
+}
+
 function renderArabicReviewCard() {
   const card = qs("translation-arabic-review-card");
   if (!card) {
@@ -1456,7 +1515,12 @@ function syncTranslationCompletionSurface() {
     saveTitle: presentation.saveTitle,
     saveStatus: countWarning || presentation.saveStatus,
     saveButtonLabel: presentation.saveButtonLabel,
-    saveDisabled: !hasSaveSurface || currentArabicReviewIsBlocking() || currentTranslationOutputReviewRequired(),
+    saveDisabled: (
+      !hasSaveSurface
+      || currentArabicReviewIsBlocking()
+      || currentTranslationOutputReviewRequired()
+      || currentTranslationQualityReviewBlocked()
+    ),
   });
   if (!translationState.currentJob) {
     renderTranslationJobActionControlsInto({
@@ -1471,6 +1535,7 @@ function syncTranslationCompletionSurface() {
   }
   if (!available) {
     renderTranslationCompletionResultCard();
+    renderQualityReviewCard();
     renderArabicReviewCard();
     closeTranslationCompletionDrawer();
     return;
@@ -1483,6 +1548,7 @@ function syncTranslationCompletionSurface() {
     );
   }
   renderTranslationCompletionResultCard();
+  renderQualityReviewCard();
   renderArabicReviewCard();
 }
 
@@ -3041,6 +3107,19 @@ export function initializeTranslationUi() {
           panelSlot: "translation-save",
           diagnosticsSlot: "translation-save",
           fallback: "Arabic DOCX review continuation failed.",
+        });
+      }
+    });
+  });
+  qs("translation-quality-approve")?.addEventListener("click", async () => {
+    await runWithBusy(["translation-quality-approve"], { "translation-quality-approve": "Approving..." }, async () => {
+      try {
+        await approveQualityReviewForCurrentJob();
+      } catch (error) {
+        applyActionFailureFeedback(error, {
+          panelSlot: "translation-save",
+          diagnosticsSlot: "translation-save",
+          fallback: "Quality review approval failed.",
         });
       }
     });

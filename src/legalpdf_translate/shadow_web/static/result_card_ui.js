@@ -158,3 +158,65 @@ export function renderArabicReviewCardInto(nodes = {}, card = {}) {
   continueWithoutChangesButton.disabled = Boolean(card.continueWithoutChangesDisabled);
   return cardNode;
 }
+
+export function renderQualityReviewCardInto(nodes = {}, card = {}) {
+  const {
+    card: cardNode,
+    title,
+    copy,
+    chip,
+    list,
+    approveButton,
+  } = nodes || {};
+  if (!cardNode || !title || !copy || !chip || !list || !approveButton) {
+    return undefined;
+  }
+
+  const visible = Boolean(card.visible);
+  cardNode.classList.toggle("hidden", !visible);
+  clearNode(list);
+  if (!visible) {
+    approveButton.classList.add("hidden");
+    approveButton.disabled = true;
+    return cardNode;
+  }
+
+  setText(title, card.title || "Translation quality verification");
+  setText(copy, card.copy || "");
+  setText(chip, card.chipLabel || "Verified");
+  chip.className = `status-chip ${card.chipTone || "info"}`;
+
+  const warnings = Array.isArray(card.warnings) ? card.warnings : [];
+  for (const item of warnings) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const li = document.createElement("li");
+    const sev = String(item.severity || "info").toUpperCase();
+    const pagePrefix = item.page_number ? `Page ${item.page_number}` : "Run";
+    const heading = String(item.title || item.category || "Warning").trim();
+    const message = String(item.message || "").trim();
+    const action = String(item.action_needed || "").trim();
+    li.appendChild(createTextElement("strong", `[${sev}] ${pagePrefix}: ${heading}`));
+    if (message) {
+      li.appendChild(createTextElement("p", message));
+    }
+    if (item.source_excerpt || item.translation_excerpt) {
+      const excerpts = [
+        item.source_excerpt ? `Source: ${item.source_excerpt}` : "",
+        item.translation_excerpt ? `Translation: ${item.translation_excerpt}` : "",
+      ].filter(Boolean).join(" | ");
+      li.appendChild(createTextElement("p", excerpts));
+    }
+    if (action) {
+      li.appendChild(createTextElement("p", `Next step: ${action}`));
+    }
+    list.appendChild(li);
+  }
+
+  const showApprove = Boolean(card.requiresApproval && !card.approved);
+  approveButton.classList.toggle("hidden", !showApprove);
+  approveButton.disabled = !showApprove;
+  setText(approveButton, card.approveLabel || "I reviewed the document and approve delivery");
+  return cardNode;
+}

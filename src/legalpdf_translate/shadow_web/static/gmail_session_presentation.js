@@ -80,7 +80,10 @@ export function buildGmailTranslationStepContext({
     && !activeSession?.completed
     && (translationUi.currentJobStatus === "completed" || translationUi.hasCompletionSurface),
   );
-  const blocked = Boolean(translationUi.requiresArabicReview && !translationUi.arabicReviewResolved);
+  const blocked = Boolean(
+    (translationUi.requiresArabicReview && !translationUi.arabicReviewResolved)
+    || translationUi.blockedOnQualityReview,
+  );
   const filename = activeSession?.current_attachment?.attachment?.filename || "Current Gmail attachment";
   const batchLabel = activeSession?.total_items
     ? `${activeSession.current_item_number || "?"}/${activeSession.total_items}`
@@ -128,21 +131,26 @@ export function buildGmailTranslationStepCardPresentation({
   }
 
   const hookCard = hookPresentation?.gmailCurrentAttachment || {};
+  const blockedOnQuality = Boolean(translationUi?.blockedOnQualityReview);
   return {
     visible: true,
     blocked: context.blocked,
-    title: hookCard.title || (
-      context.blocked
-        ? "Review the Arabic document in Word before you save this Gmail attachment."
-        : "This Gmail attachment is ready to save."
-    ),
-    copy: hookCard.copy || (
-      context.blocked
-        ? (translationUi.arabicReviewMessage || "Open the translated DOCX in Word, save it there, then return here to save this Gmail attachment.")
-        : context.hasMoreItems
-          ? "Save this translated attachment, then continue with the next Gmail step."
-          : "Save this translated attachment, then continue to create the Gmail reply."
-    ),
+    title: blockedOnQuality
+      ? "Inspect quality warnings and approve delivery before saving this Gmail attachment."
+      : (hookCard.title || (
+        context.blocked
+          ? "Review the Arabic document in Word before you save this Gmail attachment."
+          : "This Gmail attachment is ready to save."
+      )),
+    copy: blockedOnQuality
+      ? (translationUi.qualityReviewSummary || "Open the translated DOCX in Word, verify every flagged warning, then click Approve delivery.")
+      : (hookCard.copy || (
+        context.blocked
+          ? (translationUi.arabicReviewMessage || "Open the translated DOCX in Word, save it there, then return here to save this Gmail attachment.")
+          : context.hasMoreItems
+            ? "Save this translated attachment, then continue with the next Gmail step."
+            : "Save this translated attachment, then continue to create the Gmail reply."
+      )),
     chipLabel: hookCard.chipLabel || context.batchLabel,
     buttonLabel: hookCard.buttonLabel || "Save this Gmail attachment",
   };
@@ -153,6 +161,14 @@ export function buildGmailTranslationConfirmationGatePresentation({
   jobId = "",
 } = {}) {
   const resolvedJobId = jobId || "";
+  if (translationUi?.blockedOnQualityReview) {
+    return {
+      blocked: true,
+      message: translationUi.qualityReviewSummary
+        || "Critical translation quality warnings require manual inspection and explicit approval before Gmail confirmation.",
+      jobId: resolvedJobId,
+    };
+  }
   if (translationUi?.requiresArabicReview && !translationUi?.arabicReviewResolved) {
     return {
       blocked: true,
