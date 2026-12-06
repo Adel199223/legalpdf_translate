@@ -1046,19 +1046,31 @@ def parse_and_validate_structural_page(
     def transform_text(value: str, *, preserve_edge_ws: bool = False) -> str:
         if not value:
             return ""
+        if preserve_edge_ws:
+            normalized_val = value.replace("\r\n", "\n").replace("\r", "\n")
+            if not normalized_val.strip():
+                return "\n" * normalized_val.count("\n") if "\n" in normalized_val else " "
+            lead_ws = normalized_val[: len(normalized_val) - len(normalized_val.lstrip(" \t\n"))]
+            trail_ws = normalized_val[len(normalized_val.rstrip(" \t\n")) :]
+            core = normalized_val.strip(" \t\n")
+            norm_text, count = normalize_output_text_with_stats(
+                core,
+                lang=lang,
+                strip_trailing_spaces=False,
+                expected_ar_tokens=expected_tokens_list if (lang == TargetLang.AR and not source_is_ocr) else None,
+            )
+            norm_stats["autofix_count"] += int(count or 0)
+            return f"{lead_ws}{norm_text}{trail_ws}"
         if not value.strip():
-            return " " if preserve_edge_ws else ""
-        lead_ws = value[: len(value) - len(value.lstrip(" "))] if preserve_edge_ws else ""
-        trail_ws = value[len(value.rstrip(" ")) :] if preserve_edge_ws else ""
-        core = value.strip(" ") if preserve_edge_ws else value
+            return ""
         norm_text, count = normalize_output_text_with_stats(
-            core,
+            value,
             lang=lang,
-            strip_trailing_spaces=not preserve_edge_ws,
+            strip_trailing_spaces=True,
             expected_ar_tokens=expected_tokens_list if (lang == TargetLang.AR and not source_is_ocr) else None,
         )
         norm_stats["autofix_count"] += int(count or 0)
-        return f"{lead_ws}{norm_text}{trail_ws}"
+        return norm_text
 
     doc = _apply_leaf_text_transform(doc, transform_text)
     if doc.footer_stationery.legal_note or doc.footer_stationery.court_contact_lines:

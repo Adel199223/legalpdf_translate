@@ -2767,3 +2767,70 @@ def test_list_bullet_visible_glyph_license_plate_and_footnote_cohesion(tmp_path:
     assert "• - عنصر" not in doc_xml
     assert "54‑68‑Já" in doc_xml or ("<w:noBreakHyphen/>" in doc_xml and "54" in doc_xml and "Já" in doc_xml)
     assert "w:keepNext" in doc_xml
+
+
+def test_arabic_inline_run_newlines_emit_ooxml_breaks(tmp_path: Path) -> None:
+    from legalpdf_translate.gemini_structural_schema import InlineRun, PageRegionSpec, StyledParagraph
+
+    raw_doc = PageStructuralDocument(
+        page_archetype="despacho",
+        document_starts_here=True,
+        regions=[
+            PageRegionSpec(
+                kind="flow_block",
+                flow_items=[
+                    StyledParagraph(
+                        item_type="signature_block",
+                        align="center",
+                        runs=[
+                            InlineRun(text="القاضي المختص،\n", bold=True),
+                            InlineRun(text="[[Dr. Carlos Exemplo]]\n"),
+                            InlineRun(text="[[Testville]]، [[12-05-2026]]"),
+                        ],
+                    ),
+                    StyledParagraph(
+                        item_type="paragraph",
+                        align="right",
+                        runs=[
+                            InlineRun(text="ملف رقم [[123/26.0TSTXX]]"),
+                            InlineRun(text="\n"),
+                            InlineRun(text="السطر الثاني"),
+                        ],
+                    ),
+                ],
+            )
+        ],
+    )
+    validated, _, _ = parse_and_validate_structural_page(
+        raw_doc.model_dump_json(),
+        lang=TargetLang.AR,
+        source_text="",
+    )
+    out = tmp_path / "ar_inline_run_breaks.docx"
+    assemble_structural_docx(
+        [StructuralPageBundle(page_number=1, document=validated)],
+        out,
+        lang=TargetLang.AR,
+        page_breaks=False,
+    )
+
+    with ZipFile(out) as zf:
+        root = ET.fromstring(zf.read("word/document.xml"))
+
+    breaks = root.findall(f".//{_qn('br')}")
+    assert len(breaks) >= 3
+    para_texts_with_br: list[str] = []
+    for p in root.findall(f".//{_qn('p')}"):
+        chunks: list[str] = []
+        for node in p.iter():
+            if node.tag == _qn("t") and node.text:
+                chunks.append(node.text)
+            elif node.tag == _qn("br"):
+                chunks.append("\n")
+        if chunks:
+            para_texts_with_br.append("".join(chunks).replace("\u200e", "").replace("\u200f", ""))
+    joined = "\n---\n".join(para_texts_with_br)
+    assert "Dr. Carlos Exemplo\nTestville" in joined
+    assert "Dr. Carlos ExemploTestville" not in joined
+    assert "123/26.0TSTXX\nالسطر الثاني" in joined
+
