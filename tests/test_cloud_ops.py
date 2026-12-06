@@ -1514,6 +1514,28 @@ def test_gmail_guard_intake_reply_draft_and_cleanup(tmp_path: Path, monkeypatch:
     assert "gmail_intake" in cleaned["removed"]
     assert not (rt / "gmail_intake").exists()
 
+    # Verify stale/rotated attachmentId still succeeds when --filename is supplied OR on a single-PDF message
+    downloaded_with_stale_id_and_name = cloud_ops.gmail_download_attachment(
+        runtime_dir=rt,
+        message_id="msg-intake-1",
+        attachment_id="rotated-stale-att-id",
+        filename="notificacao_201.pdf",
+        runner=_runner,
+        sleep_fn=lambda _s: None,
+    )
+    assert Path(downloaded_with_stale_id_and_name["local_path"]).is_file()
+
+    downloaded_single_pdf_rotated = cloud_ops.gmail_download_attachment(
+        runtime_dir=rt,
+        message_id="msg-intake-1",
+        attachment_id="rotated-stale-att-id",
+        runner=_runner,
+        sleep_fn=lambda _s: None,
+    )
+    assert downloaded_single_pdf_rotated["filename"] == "notificacao_201.pdf"
+    assert Path(downloaded_single_pdf_rotated["local_path"]).is_file()
+    cleanup_session(rt)
+
 
 def test_gmail_honorarios_draft_dedup_sent_verification_and_reconcile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

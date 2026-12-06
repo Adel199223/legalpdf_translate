@@ -2735,16 +2735,30 @@ def gmail_download_attachment(
     req_att_id = str(attachment_id or "").strip()
     req_filename = str(filename or "").strip()
     selected: dict[str, Any] | None = None
-    if req_att_id:
-        matches = [a for a in attachments if a["attachment_id"] == req_att_id]
-        if not matches:
-            raise CloudOpsError(f"Attachment ID '{req_att_id}' not found on message '{mid}'.")
-        selected = matches[0]
-    elif req_filename:
+    if req_filename:
         matches = [a for a in attachments if Path(a["filename"]).name.casefold() == Path(req_filename).name.casefold()]
         if not matches:
             raise CloudOpsError(f"Attachment filename '{req_filename}' not found on message '{mid}'.")
         selected = matches[0]
+    elif req_att_id:
+        matches = [a for a in attachments if a["attachment_id"] == req_att_id]
+        if matches:
+            selected = matches[0]
+        else:
+            translatable = [a for a in attachments if a["is_translatable"]]
+            if len(translatable) == 1:
+                selected = translatable[0]
+            elif len(attachments) == 1:
+                selected = attachments[0]
+            else:
+                selected = {
+                    "filename": f"{mid}_attachment.bin",
+                    "attachment_id": req_att_id,
+                    "mime_type": "",
+                    "size": 0,
+                    "is_translatable": False,
+                    "inline_data_b64": "",
+                }
     else:
         translatable = [a for a in attachments if a["is_translatable"]]
         if len(translatable) == 1:

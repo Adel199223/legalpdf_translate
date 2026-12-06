@@ -85,8 +85,10 @@ Enter **Development Mode** ONLY if the user explicitly asks for code changes, bu
    "$CLOUD_PY" tooling/legalpdf_cloud_ops.py gmail-intake-list --query "has:attachment newer_than:7d" --max 10
    "$CLOUD_PY" tooling/legalpdf_cloud_ops.py gmail-download-attachment \
      --runtime-dir /tmp/legalpdf_cloud_session \
-     --message-id "<MSG_ID>"
+     --message-id "<MSG_ID>" \
+     [--filename "<exact-filename>"]
    ```
+   - Prefer `--filename "<name>"` (or omit both `--filename` and `--attachment-id` when the message has a single PDF/image), because Gmail rotates `attachmentId` across separate `messages.get` calls.
 2. **Run Actual `TranslationWorkflow`:**
    ```bash
    "$CLOUD_PY" tooling/legalpdf_cloud_ops.py translate \
