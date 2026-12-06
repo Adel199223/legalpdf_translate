@@ -16,7 +16,12 @@ from .checkpoint import (
     parse_ocr_engine_policy,
     parse_ocr_mode,
 )
-from .config import DEFAULT_TRANSLATION_PROVIDER
+from .config import (
+    DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+    DEFAULT_TRANSLATION_PROVIDER,
+    GEMINI_SEMANTIC_REVIEW_POLICIES,
+    normalize_gemini_semantic_review_policy,
+)
 from .output_paths import require_writable_output_dir_text
 from .ocr_engine import default_ocr_api_env_name, normalize_ocr_api_provider
 from .provider_client import (
@@ -83,6 +88,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--gemini-decisions-advisory",
         default=None,
         help="Enable opt-in advisory Gemini Decisions QA triage: true|false.",
+    )
+    parser.add_argument(
+        "--semantic-review-policy",
+        default=None,
+        choices=list(GEMINI_SEMANTIC_REVIEW_POLICIES),
+        help=(
+            "Independent Gemini semantic review policy for gemini_structural_v1 runs: "
+            "standard|enhanced|maximum|fast_structural_only (default: saved setting or standard)."
+        ),
     )
     parser.add_argument("--effort", default="high", choices=["high", "xhigh"], help="Reasoning effort.")
     parser.add_argument(
@@ -309,6 +323,13 @@ def _build_run_config_from_args(
         if decisions_raw is not None
         else bool(settings.get("gemini_decisions_advisory_enabled", False))
     )
+    semantic_review_policy_raw = getattr(args, "semantic_review_policy", None)
+    semantic_review_policy = normalize_gemini_semantic_review_policy(
+        semantic_review_policy_raw
+        if semantic_review_policy_raw is not None
+        else settings.get("gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+        default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+    )
     return RunConfig(
         pdf_path=Path(pdf_arg).resolve(),
         output_dir=outdir_abs,
@@ -320,6 +341,7 @@ def _build_run_config_from_args(
         translation_model=translation_model,
         helper_thinking_level=helper_thinking_level,
         gemini_decisions_advisory_enabled=decisions_advisory,
+        gemini_semantic_review_policy=semantic_review_policy,
         image_mode=parse_image_mode(args.images),
         start_page=int(getattr(args, "start_page", 1) or 1),
         end_page=getattr(args, "end_page", None),
@@ -342,6 +364,42 @@ def _build_run_config_from_args(
         cost_profile_id=cost_profile_id,
         budget_on_exceed=BudgetExceedPolicy(args.budget_on_exceed.strip().lower()),
     )
+
+
+def _print_cli_quality_summary(summary_path: Path | None) -> None:
+    if summary_path is None or not summary_path.exists():
+        return
+    try:
+        import json
+
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(payload, dict):
+        return
+    qv = payload.get("quality_verification")
+    if not isinstance(qv, dict):
+        return
+    status = str(qv.get("semantic_review_status", "") or "").strip() or "unknown"
+    policy = str(qv.get("semantic_review_policy", "") or "").strip() or "default"
+    warnings_count = int(qv.get("warnings_count", 0) or 0)
+    critical_count = int(qv.get("critical_unresolved_count", 0) or 0)
+    manual_required = bool(qv.get("manual_review_required", False))
+    print(
+        f"[{_timestamp()}] Quality verification: status={status} policy={policy} "
+        f"warnings={warnings_count} critical_unresolved={critical_count} manual_review_required={manual_required}"
+    )
+    warnings = qv.get("warnings")
+    if isinstance(warnings, list):
+        for item in warnings[:5]:
+            if not isinstance(item, dict):
+                continue
+            sev = str(item.get("severity", "info") or "info").upper()
+            page = item.get("page_number")
+            title = str(item.get("title") or item.get("message") or "").strip()
+            page_label = f"p.{page}" if page else "run"
+            if title:
+                print(f"[{_timestamp()}]   [{sev}] ({page_label}) {title}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -490,6 +548,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         except Exception as exc:  # noqa: BLE001
             print(f"[{_timestamp()}] Review export warning: {exc}", file=sys.stderr)
+
+    summary_path = summary.run_summary_path or (summary.run_dir / "run_summary.json")
+    _print_cli_quality_summary(summary_path)
 
     if summary.success and summary.output_docx is not None:
         print(f"[{_timestamp()}] Saved DOCX: {summary.output_docx}")

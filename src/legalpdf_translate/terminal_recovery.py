@@ -18,7 +18,7 @@ import re
 import stat
 import tempfile
 
-from .checkpoint import load_run_state, settings_fingerprint, sha256_of_text
+from .checkpoint import load_run_state, settings_fingerprint, sha256_of_text, strip_checkpoint_v2_compat_fields
 from .ordinary_layout_contracts import decode, encode, identifier, job_identity
 from .run_workspace_lock import run_workspace_slot
 from .translation_service import TranslationJobManager, _ManagedTranslationJob
@@ -453,7 +453,7 @@ def _config(raw, target, capsule):
         ordinary_source_review=state.settings.get("ordinary_source_review"),
         ordinary_auto_layout_policy=state.settings.get("ordinary_auto_layout_policy"),
         primary_recipe=state.settings.get("primary_assembly_recipe"))
-    if fingerprint != state.settings or state.settings.get("ordinary_source_review"):
+    if fingerprint != strip_checkpoint_v2_compat_fields(state.settings) or state.settings.get("ordinary_source_review"):
         _fail("config_fingerprint_mismatch")
     context_hash = (hashlib.sha256(_bytes(config.context_file)).hexdigest() if config.context_file
         else sha256_of_text(config.context_text))

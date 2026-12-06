@@ -691,21 +691,91 @@ def _render_styled_paragraph(
         if rtl:
             _set_rtl_run_props(bullet_run, bidi_lang="ar-SA")
     for run_idx, run_spec in enumerate(runs_list):
-        plain_run = unwrap_internal_placeholders(run_spec.text)
-        if not plain_run.strip():
+        run_text = run_spec.text.replace("\r\n", "\n").replace("\r", "\n")
+        line_parts = run_text.split("\n")
+        for part_idx, part_text in enumerate(line_parts):
+            if part_idx > 0:
+                br_run = paragraph.add_run("")
+                _apply_run_typography(
+                    br_run,
+                    font_name=font_name,
+                    size_pt=size_pt,
+                    underline=run_spec.underline,
+                )
+                br_run.add_break()
+            plain_part = unwrap_internal_placeholders(part_text)
+            if not plain_part.strip():
+                if (
+                    len(line_parts) == 1
+                    and rtl
+                    and plain_part
+                    and 0 < run_idx < len(runs_list) - 1
+                    and unwrap_internal_placeholders(runs_list[run_idx - 1].text).strip()
+                    and unwrap_internal_placeholders(runs_list[run_idx + 1].text).strip()
+                    and not unwrap_internal_placeholders(runs_list[run_idx - 1].text)[-1].isspace()
+                    and not unwrap_internal_placeholders(runs_list[run_idx + 1].text)[0].isspace()
+                ):
+                    start_idx = len(paragraph.runs)
+                    _append_block_text(
+                        paragraph,
+                        " ",
+                        lang=lang,
+                        strip_bidi_controls=strip_bidi_controls,
+                        bold=run_spec.bold or spec.item_type in {"title", "heading_1"},
+                        italic=run_spec.italic,
+                    )
+                    for added in paragraph.runs[start_idx:]:
+                        _apply_run_typography(
+                            added,
+                            font_name=font_name,
+                            size_pt=size_pt,
+                            underline=run_spec.underline,
+                        )
+                continue
+            token_text = _prepare_structural_render_text(_cap_signature_underscores(part_text), rtl=rtl)
             if (
                 rtl
-                and plain_run
-                and 0 < run_idx < len(runs_list) - 1
-                and unwrap_internal_placeholders(runs_list[run_idx - 1].text).strip()
-                and unwrap_internal_placeholders(runs_list[run_idx + 1].text).strip()
-                and not unwrap_internal_placeholders(runs_list[run_idx - 1].text)[-1].isspace()
-                and not unwrap_internal_placeholders(runs_list[run_idx + 1].text)[0].isspace()
+                and part_idx == len(line_parts) - 1
+                and run_idx + 1 < len(runs_list)
+                and token_text.rstrip() == token_text
+                and token_text.endswith("و")
+                and (len(token_text) == 1 or token_text[-2] in " \t،,؛;(«\"")
             ):
+                next_plain = unwrap_internal_placeholders(runs_list[run_idx + 1].text).lstrip()
+                if next_plain and re.match(r"^[A-Za-zÀ-ÖØ-öø-ÿ]", next_plain):
+                    token_text = f"{token_text} "
+            segments_to_emit: list[tuple[str, bool]] = [(token_text, False)]
+            if rtl:
+                lead_len = len(token_text) - len(token_text.lstrip(" \t\u00a0"))
+                trail_len = len(token_text) - len(token_text.rstrip(" \t\u00a0"))
+                if (lead_len or trail_len) and lead_len + trail_len < len(token_text):
+                    lead_ws = token_text[:lead_len]
+                    trail_ws = token_text[len(token_text) - trail_len :] if trail_len else ""
+                    core_text = token_text[lead_len : len(token_text) - trail_len] if trail_len else token_text[lead_len:]
+                    core_plain = unwrap_internal_placeholders(core_text)
+                    first_dir = next(
+                        (c for c in (_classify_directional_char(ch) for ch in core_plain) if c in {"rtl", "ltr"}),
+                        "",
+                    )
+                    last_dir = next(
+                        (c for c in (_classify_directional_char(ch) for ch in reversed(core_plain)) if c in {"rtl", "ltr"}),
+                        "",
+                    )
+                    split_lead = lead_ws if (lead_ws and first_dir == "ltr") else ""
+                    split_trail = trail_ws if (trail_ws and last_dir == "ltr") else ""
+                    if split_lead or split_trail:
+                        middle = f"{'' if split_lead else lead_ws}{core_text}{'' if split_trail else trail_ws}"
+                        segments_to_emit = []
+                        if split_lead:
+                            segments_to_emit.append((split_lead, True))
+                        segments_to_emit.append((middle, False))
+                        if split_trail:
+                            segments_to_emit.append((split_trail, True))
+            for seg_text, is_boundary_ws in segments_to_emit:
                 start_idx = len(paragraph.runs)
                 _append_block_text(
                     paragraph,
-                    " ",
+                    seg_text,
                     lang=lang,
                     strip_bidi_controls=strip_bidi_controls,
                     bold=run_spec.bold or spec.item_type in {"title", "heading_1"},
@@ -718,66 +788,10 @@ def _render_styled_paragraph(
                         size_pt=size_pt,
                         underline=run_spec.underline,
                     )
-            continue
-        token_text = _prepare_structural_render_text(_cap_signature_underscores(run_spec.text), rtl=rtl)
-        if (
-            rtl
-            and run_idx + 1 < len(runs_list)
-            and token_text.rstrip() == token_text
-            and token_text.endswith("و")
-            and (len(token_text) == 1 or token_text[-2] in " \t،,؛;(«\"")
-        ):
-            next_plain = unwrap_internal_placeholders(runs_list[run_idx + 1].text).lstrip()
-            if next_plain and re.match(r"^[A-Za-zÀ-ÖØ-öø-ÿ]", next_plain):
-                token_text = f"{token_text} "
-        segments_to_emit: list[tuple[str, bool]] = [(token_text, False)]
-        if rtl:
-            lead_len = len(token_text) - len(token_text.lstrip(" \t\u00a0"))
-            trail_len = len(token_text) - len(token_text.rstrip(" \t\u00a0"))
-            if (lead_len or trail_len) and lead_len + trail_len < len(token_text):
-                lead_ws = token_text[:lead_len]
-                trail_ws = token_text[len(token_text) - trail_len :] if trail_len else ""
-                core_text = token_text[lead_len : len(token_text) - trail_len] if trail_len else token_text[lead_len:]
-                core_plain = unwrap_internal_placeholders(core_text)
-                first_dir = next(
-                    (c for c in (_classify_directional_char(ch) for ch in core_plain) if c in {"rtl", "ltr"}),
-                    "",
-                )
-                last_dir = next(
-                    (c for c in (_classify_directional_char(ch) for ch in reversed(core_plain)) if c in {"rtl", "ltr"}),
-                    "",
-                )
-                split_lead = lead_ws if (lead_ws and first_dir == "ltr") else ""
-                split_trail = trail_ws if (trail_ws and last_dir == "ltr") else ""
-                if split_lead or split_trail:
-                    middle = f"{'' if split_lead else lead_ws}{core_text}{'' if split_trail else trail_ws}"
-                    segments_to_emit = []
-                    if split_lead:
-                        segments_to_emit.append((split_lead, True))
-                    segments_to_emit.append((middle, False))
-                    if split_trail:
-                        segments_to_emit.append((split_trail, True))
-        for seg_text, is_boundary_ws in segments_to_emit:
-            start_idx = len(paragraph.runs)
-            _append_block_text(
-                paragraph,
-                seg_text,
-                lang=lang,
-                strip_bidi_controls=strip_bidi_controls,
-                bold=run_spec.bold or spec.item_type in {"title", "heading_1"},
-                italic=run_spec.italic,
-            )
-            for added in paragraph.runs[start_idx:]:
-                _apply_run_typography(
-                    added,
-                    font_name=font_name,
-                    size_pt=size_pt,
-                    underline=run_spec.underline,
-                )
-                if not is_boundary_ws and pure_ltr_alnum_num_line and added.text and not added.text.startswith(_LRM):
-                    added.text = f"{_LRM}{added.text.strip(_LRM)}{_LRM}"
-                if not is_boundary_ws:
-                    _materialize_nobreak_hyphens(added)
+                    if not is_boundary_ws and pure_ltr_alnum_num_line and added.text and not added.text.startswith(_LRM):
+                        added.text = f"{_LRM}{added.text.strip(_LRM)}{_LRM}"
+                    if not is_boundary_ws:
+                        _materialize_nobreak_hyphens(added)
 
 
 def _insert_word_field(

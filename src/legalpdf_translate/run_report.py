@@ -651,6 +651,11 @@ def build_run_report_payload(
     quality_obj: dict[str, Any] = {
         "quality_risk_score": run_summary.get("quality_risk_score"),
         "review_queue_count": int(run_summary.get("review_queue_count", 0) or 0),
+        "quality_verification": (
+            dict(run_summary["quality_verification"])
+            if isinstance(run_summary.get("quality_verification"), dict)
+            else {}
+        ),
         "advisor_recommendation_applied": _parse_optional_bool(run_summary.get("advisor_recommendation_applied")),
         "advisor_recommendation": (
             run_summary.get("advisor_recommendation")
@@ -1516,6 +1521,31 @@ def build_run_report_markdown(
             f"- Quality risk score `{quality_risk_score}` with "
             f"`{review_queue_count}` flagged review page(s)."
         )
+    qv = quality_obj.get("quality_verification") if isinstance(quality_obj, dict) else None
+    if isinstance(qv, dict) and qv:
+        lines.append(
+            f"- Quality verification: status=`{qv.get('semantic_review_status', 'unknown')}`, "
+            f"policy=`{qv.get('semantic_review_policy', 'default')}`, "
+            f"delivery_ready=`{bool(qv.get('delivery_ready', False))}`, "
+            f"manual_review_required=`{bool(qv.get('manual_review_required', False))}`, "
+            f"warnings=`{int(qv.get('warnings_count', 0) or 0)}`, "
+            f"critical_unresolved=`{int(qv.get('critical_unresolved_count', 0) or 0)}`."
+        )
+        qv_warnings = qv.get("warnings")
+        if isinstance(qv_warnings, list):
+            for warn in qv_warnings[:12]:
+                if not isinstance(warn, dict):
+                    continue
+                sev = str(warn.get("severity") or "info").upper()
+                page_num = warn.get("page_number")
+                page_tag = f"page {page_num}" if page_num else "run"
+                title = str(warn.get("title") or warn.get("category") or "Warning").strip()
+                msg = str(warn.get("message") or "").strip()
+                action = str(warn.get("action_needed") or "").strip()
+                lines.append(
+                    f"  - `[{sev}]` ({page_tag}) **{title}**: {msg}"
+                    + (f" Action: {action}" if action else "")
+                )
     advisor_applied = _parse_optional_bool(quality_obj.get("advisor_recommendation_applied"))
     advisor_obj = quality_obj.get("advisor_recommendation")
     if not isinstance(advisor_obj, dict):

@@ -57,11 +57,14 @@ from PySide6.QtWidgets import (
 
 from legalpdf_translate.config import (
     DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
+    DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
     DEFAULT_TRANSLATION_PROVIDER,
     DEFAULT_TRANSLATION_TIMEOUT_IMAGE_SECONDS,
     DEFAULT_TRANSLATION_TIMEOUT_TEXT_SECONDS,
     GEMINI_MODEL,
+    GEMINI_SEMANTIC_REVIEW_POLICIES,
     OPENAI_MODEL,
+    normalize_gemini_semantic_review_policy,
 )
 from legalpdf_translate.pricing import translation_fee_eur
 from legalpdf_translate.glossary import (
@@ -6767,6 +6770,9 @@ class QtSettingsDialog(QDialog):
         self.helper_thinking_combo = NoWheelComboBox()
         self.helper_thinking_combo.addItems(["low", "medium", "high", "xhigh"])
         self.helper_thinking_combo.setEditable(False)
+        self.gemini_semantic_review_policy_combo = NoWheelComboBox()
+        self.gemini_semantic_review_policy_combo.addItems(list(GEMINI_SEMANTIC_REVIEW_POLICIES))
+        self.gemini_semantic_review_policy_combo.setEditable(False)
         self.gemini_decisions_advisory_check = QCheckBox("Enable advisory Gemini Decisions QA triage (opt-in)")
         self.ocr_provider_combo = NoWheelComboBox()
         self.ocr_provider_combo.addItems(["openai", "gemini"])
@@ -6778,6 +6784,7 @@ class QtSettingsDialog(QDialog):
         provider_form.addRow("Translation provider", self.translation_provider_combo)
         provider_form.addRow("Translation model", self.translation_model_edit)
         provider_form.addRow("Helper thinking level", self.helper_thinking_combo)
+        provider_form.addRow("Semantic review policy", self.gemini_semantic_review_policy_combo)
         provider_form.addRow("Decisions advisory", self.gemini_decisions_advisory_check)
         provider_form.addRow("OCR provider", self.ocr_provider_combo)
         provider_form.addRow("OCR base URL", self.ocr_base_url_edit)
@@ -8595,6 +8602,13 @@ class QtSettingsDialog(QDialog):
             self.helper_thinking_combo.setCurrentText(
                 str(settings.get("helper_thinking_level", DEFAULT_GEMINI_HELPER_THINKING_LEVEL) or DEFAULT_GEMINI_HELPER_THINKING_LEVEL)
             )
+        if hasattr(self, "gemini_semantic_review_policy_combo"):
+            self.gemini_semantic_review_policy_combo.setCurrentText(
+                normalize_gemini_semantic_review_policy(
+                    settings.get("gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+                    default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+                )
+            )
         if hasattr(self, "gemini_decisions_advisory_check"):
             self.gemini_decisions_advisory_check.setChecked(
                 bool(settings.get("gemini_decisions_advisory_enabled", False))
@@ -9137,6 +9151,8 @@ class QtSettingsDialog(QDialog):
             self.translation_model_edit.setText(GEMINI_MODEL)
         if hasattr(self, "helper_thinking_combo"):
             self.helper_thinking_combo.setCurrentText(DEFAULT_GEMINI_HELPER_THINKING_LEVEL)
+        if hasattr(self, "gemini_semantic_review_policy_combo"):
+            self.gemini_semantic_review_policy_combo.setCurrentText(DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY)
         if hasattr(self, "gemini_decisions_advisory_check"):
             self.gemini_decisions_advisory_check.setChecked(False)
         self.default_lang_combo.setCurrentText("EN")
@@ -9236,6 +9252,12 @@ class QtSettingsDialog(QDialog):
             if hasattr(self, "helper_thinking_combo")
             else DEFAULT_GEMINI_HELPER_THINKING_LEVEL
         ) or DEFAULT_GEMINI_HELPER_THINKING_LEVEL
+        semantic_policy = normalize_gemini_semantic_review_policy(
+            self.gemini_semantic_review_policy_combo.currentText()
+            if hasattr(self, "gemini_semantic_review_policy_combo")
+            else DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+            default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+        )
         decisions_advisory = (
             bool(self.gemini_decisions_advisory_check.isChecked())
             if hasattr(self, "gemini_decisions_advisory_check")
@@ -9247,6 +9269,7 @@ class QtSettingsDialog(QDialog):
             "translation_provider": trans_provider.value,
             "translation_model": trans_model,
             "helper_thinking_level": helper_thinking,
+            "gemini_semantic_review_policy": semantic_policy,
             "gemini_decisions_advisory_enabled": decisions_advisory,
             "default_lang": self.default_lang_combo.currentText().strip().upper(),
             "default_effort": self.default_effort_combo.currentText().strip().lower(),

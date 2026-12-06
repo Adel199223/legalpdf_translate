@@ -69,11 +69,14 @@ from legalpdf_translate.checkpoint import (
 )
 from legalpdf_translate.config import (
     DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
+    DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
     DEFAULT_TRANSLATION_PROVIDER,
     GEMINI_MODEL,
     OPENAI_MODEL,
+    normalize_gemini_semantic_review_policy,
 )
 from legalpdf_translate.gemini_client import run_gemini_auth_test
+from legalpdf_translate.gemini_structural_semantic_review import save_quality_review_acknowledgement
 from legalpdf_translate.gmail_draft import (
     GMAIL_DRAFTS_URL,
     assess_gmail_draft_prereqs,
@@ -2710,6 +2713,7 @@ class QtMainWindow(QMainWindow):
         self._last_run_config = config
         self._last_joblog_seed = None
         self._last_review_queue = []
+        self._last_quality_verification = {}
         self._last_workflow = None
         self._can_export_partial = False
         self.final_docx_edit.clear()
@@ -4835,6 +4839,10 @@ class QtMainWindow(QMainWindow):
         gemini_decisions_advisory = bool(
             self._defaults.get("gemini_decisions_advisory_enabled", False)
         )
+        gemini_semantic_review_policy = normalize_gemini_semantic_review_policy(
+            self._defaults.get("gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+            default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+        )
 
         return RunConfig(
             pdf_path=pdf,
@@ -4849,6 +4857,7 @@ class QtMainWindow(QMainWindow):
             translation_model=translation_model,
             helper_thinking_level=helper_thinking_level,
             gemini_decisions_advisory_enabled=gemini_decisions_advisory,
+            gemini_semantic_review_policy=gemini_semantic_review_policy,
             image_mode=parse_image_mode(selected_image_mode),
             start_page=start_page,
             end_page=opt_int(self.end_edit.text(), "End page"),
@@ -5128,6 +5137,7 @@ class QtMainWindow(QMainWindow):
         self._last_run_config = base_config
         self._last_joblog_seed = None
         self._last_review_queue = []
+        self._last_quality_verification = {}
         self._last_workflow = None
         self._can_export_partial = False
         self._queue_status_rows = []
@@ -5386,7 +5396,16 @@ class QtMainWindow(QMainWindow):
         summary_path = summary.run_summary_path
         if summary_path is None:
             summary_path = summary.run_dir / "run_summary.json"
-        self._last_review_queue = _load_review_queue_entries(summary_path.expanduser().resolve())
+        resolved_summary_path = summary_path.expanduser().resolve()
+        self._last_review_queue = _load_review_queue_entries(resolved_summary_path)
+        self._last_quality_verification: dict[str, object] = {}
+        try:
+            if resolved_summary_path.is_file():
+                _summary_data = json.loads(resolved_summary_path.read_text(encoding="utf-8"))
+                if isinstance(_summary_data, dict) and isinstance(_summary_data.get("quality_verification"), dict):
+                    self._last_quality_verification = dict(_summary_data["quality_verification"])
+        except Exception:  # noqa: BLE001
+            self._last_quality_verification = {}
         if summary.success and summary.output_docx is not None:
             output = summary.output_docx.expanduser().resolve()
             last_run_config = getattr(self, "_last_run_config", None)
@@ -5396,9 +5415,67 @@ class QtMainWindow(QMainWindow):
             )
             self._last_output_docx = output
             self.final_docx_edit.setText(str(output))
-            self.status_label.setText("Completed")
-            self.header_status_label.setText("Completed")
+            qv = dict(getattr(self, "_last_quality_verification", {}) or {})
+            manual_review_required = bool(qv.get("manual_review_required", False))
+            critical_block = bool(qv.get("critical_delivery_block", False) and not qv.get("manual_approval_recorded", False))
+            self.status_label.setText("Completed (Review Required)" if manual_review_required else "Completed")
+            self.header_status_label.setText("Review required" if manual_review_required else "Completed")
             self._append_log(f"Saved DOCX: {output}")
+            if qv:
+                self._append_log(
+                    f"Quality verification: status={qv.get('semantic_review_status', 'unknown')} "
+                    f"warnings={qv.get('warnings_count', 0)} critical={qv.get('critical_unresolved_count', 0)}"
+                )
+                for warn in list(qv.get("warnings") or [])[:5]:
+                    if isinstance(warn, dict):
+                        page_tag = f"p.{warn['page_number']}" if warn.get("page_number") else "run"
+                        self._append_log(f"  [{str(warn.get('severity', 'info')).upper()}] ({page_tag}) {warn.get('message', '')}")
+            if critical_block:
+                top_msgs = [
+                    f"- [{str(w.get('severity', 'critical')).upper()}] p.{w.get('page_number') or '-'}: {w.get('message', '')}"
+                    for w in list(qv.get("warnings") or [])[:4]
+                    if isinstance(w, dict)
+                ]
+                detail_block = "\n".join(top_msgs) or str(qv.get("summary_note") or "Critical quality review warnings remain.")
+                choice = QMessageBox.question(
+                    self,
+                    "Quality Review Required Before Delivery",
+                    f"Translation finished, but critical quality warnings require manual inspection in Word before delivery:\n\n"
+                    f"{detail_block}\n\n"
+                    "Have you inspected the Word DOCX and explicitly approve continuing to Save/Staging?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if choice != QMessageBox.StandardButton.Yes:
+                    self._append_log("Delivery held: critical quality warnings require manual Word inspection and approval before saving or staging.")
+                    if gmail_batch_active:
+                        self._stop_gmail_batch(
+                            status_text="Gmail batch stopped",
+                            header_status_text="Gmail batch stopped",
+                            log_message="Gmail batch stopped because critical quality warnings were not approved for delivery.",
+                            warning_message="Gmail batch staging was blocked pending manual inspection and quality-review approval.",
+                        )
+                    self._dashboard_error_count = 0
+                    return
+                warn_ids = [
+                    str(w.get("warning_id") or "")
+                    for w in list(qv.get("warnings") or [])
+                    if isinstance(w, dict) and str(w.get("warning_id") or "").strip()
+                ]
+                if summary.run_dir is not None:
+                    ack = save_quality_review_acknowledgement(
+                        summary.run_dir,
+                        job_id="qt_gui",
+                        runtime_mode="qt_gui",
+                        semantic_review_status=str(qv.get("semantic_review_status") or ""),
+                        critical_unresolved_count=int(qv.get("critical_unresolved_count", 0) or 0),
+                        warning_ids=warn_ids,
+                    )
+                    qv["manual_approval"] = ack
+                qv["manual_approval_recorded"] = True
+                qv["delivery_ready"] = True
+                self._last_quality_verification = qv
+                self._append_log("Manual quality review approval recorded for Qt delivery.")
             if summary.run_summary_path is not None:
                 self._append_log(f"Run report: {summary.run_summary_path}")
             self._prepare_joblog_seed(summary)
@@ -5954,6 +6031,7 @@ class QtMainWindow(QMainWindow):
         self._last_run_config = None
         self._last_joblog_seed = None
         self._last_review_queue = []
+        self._last_quality_verification = {}
         self._last_gmail_message_load_result = None
         self._queue_status_rows = []
         self._queue_total_jobs = 0
@@ -6071,6 +6149,7 @@ class QtMainWindow(QMainWindow):
         self._last_output_docx = output
         self._last_joblog_seed = None
         self._last_review_queue = []
+        self._last_quality_verification = {}
         self.final_docx_edit.setText(str(output))
         self.status_label.setText("Completed")
         self.header_status_label.setText("Completed")
@@ -6118,7 +6197,12 @@ class QtMainWindow(QMainWindow):
     def _show_saved_docx_dialog(self, title: str) -> None:
         if self._last_output_docx is None:
             return
-        message = f"Saved DOCX:\n{self._last_output_docx}\n\nOpen file now?"
+        qv = dict(getattr(self, "_last_quality_verification", {}) or {})
+        extra_note = ""
+        if bool(qv.get("manual_review_required", False)):
+            summary_note = str(qv.get("summary_note") or "Quality review warnings require inspection.").strip()
+            extra_note = f"\n\nQuality review note:\n{summary_note}"
+        message = f"Saved DOCX:\n{self._last_output_docx}{extra_note}\n\nOpen file now?"
         open_now = QMessageBox.question(
             self,
             title,

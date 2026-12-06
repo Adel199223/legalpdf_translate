@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-04",
+  "updated_at": "2026-12-06",
   "primary_workspace_project": "C:/Users/FA507/.codex/legalpdf_translate",
   "multi_root_workspace_file": "C:/Users/FA507/.codex/LegalPDF.code-workspace",
   "translate": {
@@ -14,7 +14,7 @@
     "canonical_branch": "main",
     "compatible_branch": "main",
     "compatible_commit_floor": "39b5feeb870780fbd4c5f4fa1ade431841be01b2",
-    "verified_main_sha": "2263ca54ccdfe6bf5710a0c1d9f42578a839cd08",
+    "verified_main_sha": "5bb6bcca412faae86eaeaf60125558582f3ecb8a",
     "standalone_dev_port": 8878
   },
   "contracts": {

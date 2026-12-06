@@ -53,7 +53,16 @@ from .ocr_engine import (
     resolve_ocr_api_key,
     windows_local_ocr_available,
 )
-from .config import DEFAULT_TRANSLATION_PROVIDER, GEMINI_MODEL
+from .config import (
+    DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+    DEFAULT_TRANSLATION_PROVIDER,
+    GEMINI_MODEL,
+    normalize_gemini_semantic_review_policy,
+)
+from .gemini_structural_semantic_review import (
+    load_quality_review_acknowledgement,
+    save_quality_review_acknowledgement,
+)
 from .gemini_client import GeminiInteractionsClient
 from .openai_client import OpenAIResponsesClient, resolve_openai_key_with_source
 from .provider_client import (
@@ -465,6 +474,10 @@ def build_translation_defaults(*, settings_path: Path, outputs_dir: Path) -> dic
             gui_settings.get("gemini_decisions_advisory_enabled"),
             False,
         ),
+        "gemini_semantic_review_policy": normalize_gemini_semantic_review_policy(
+            gui_settings.get("gemini_semantic_review_policy"),
+            default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+        ),
         "effort": str(gui_settings.get("effort", "xhigh") or "xhigh").strip().lower(),
         "effort_policy": str(
             gui_settings.get("effort_policy", gui_settings.get("default_effort_policy", "fixed_xhigh")) or "fixed_xhigh"
@@ -571,6 +584,10 @@ def _build_config_from_form(
         form_values.get("gemini_decisions_advisory_enabled", defaults.get("gemini_decisions_advisory_enabled")),
         False,
     )
+    gemini_semantic_review_policy = normalize_gemini_semantic_review_policy(
+        form_values.get("gemini_semantic_review_policy", defaults.get("gemini_semantic_review_policy")),
+        default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+    )
     ocr_api_key_env_name = str(
         defaults.get("ocr_api_key_env_name")
         or default_ocr_api_env_name(provider)
@@ -613,6 +630,7 @@ def _build_config_from_form(
         translation_model=translation_model,
         helper_thinking_level=helper_thinking_level,
         gemini_decisions_advisory_enabled=gemini_decisions_advisory,
+        gemini_semantic_review_policy=gemini_semantic_review_policy,
         image_mode=parse_image_mode(
             str(form_values.get("image_mode", image_mode_default) or "off")
         ),
@@ -719,6 +737,37 @@ def _normalize_review_queue_entries(review_queue: object) -> list[dict[str, obje
 def _load_review_queue_entries(summary_path: Path | None) -> list[dict[str, object]]:
     payload = _load_json_object(summary_path)
     return _normalize_review_queue_entries(payload.get("review_queue", []))
+
+
+def _load_quality_verification_payload(
+    summary_path: Path | None,
+    *,
+    run_dir: Path | None = None,
+    run_status: str = "",
+) -> dict[str, Any]:
+    payload = _load_json_object(summary_path)
+    qv_raw = payload.get("quality_verification")
+    qv = dict(qv_raw) if isinstance(qv_raw, Mapping) else {}
+    resolved_run_dir = run_dir or (summary_path.parent if summary_path is not None else None)
+    normalized_status = str(run_status or payload.get("run_status") or "").strip().lower()
+    expected_warn_ids = [
+        str(w.get("warning_id") or "")
+        for w in (qv.get("warnings") or [])
+        if isinstance(w, Mapping) and str(w.get("warning_id") or "").strip()
+    ]
+    ack = load_quality_review_acknowledgement(
+        resolved_run_dir,
+        expected_status=str(qv.get("semantic_review_status") or "") or None,
+        expected_critical_count=int(qv["critical_unresolved_count"]) if "critical_unresolved_count" in qv else None,
+        expected_warning_ids=expected_warn_ids if qv else None,
+    )
+    if ack is not None and normalized_status == "completed":
+        qv["manual_approval_recorded"] = True
+        qv["manual_approval"] = ack
+        qv["delivery_ready"] = True
+    elif not qv.get("manual_approval_recorded"):
+        qv.pop("manual_approval", None)
+    return qv
 
 
 def _load_run_failure_context(summary_path: Path | None) -> dict[str, object]:
@@ -868,6 +917,11 @@ def _serialize_run_config(config: RunConfig) -> dict[str, Any]:
             else None
         ),
         "translation_model": str(config.translation_model) if config.translation_model else None,
+        "gemini_decisions_advisory_enabled": bool(getattr(config, "gemini_decisions_advisory_enabled", False)),
+        "gemini_semantic_review_policy": normalize_gemini_semantic_review_policy(
+            getattr(config, "gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+            default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+        ),
         "effort": config.effort.value,
         "effort_policy": config.effort_policy.value,
         "allow_xhigh_escalation": bool(config.allow_xhigh_escalation),
@@ -1021,6 +1075,41 @@ def translation_job_docx_path(job: Mapping[str, Any]) -> Path:
             "A completed, approved final translation DOCX is required; partial outputs are for recovery only."
         )
     return resolved
+
+
+def require_translation_delivery_ready(job: Mapping[str, Any]) -> Path:
+    """Enforce quality/semantic delivery gating at the service boundary; never allow partial DOCX."""
+    path = translation_job_docx_path(job)
+    result = job.get("result")
+    qv: dict[str, Any] = {}
+    run_dir: Path | None = None
+    if isinstance(result, Mapping):
+        raw_qv = result.get("quality_verification")
+        if isinstance(raw_qv, Mapping):
+            qv = dict(raw_qv)
+        run_dir_raw = str(result.get("run_dir") or "").strip()
+        if run_dir_raw:
+            run_dir = Path(run_dir_raw).expanduser().resolve()
+    expected_warn_ids = [
+        str(w.get("warning_id") or "")
+        for w in (qv.get("warnings") or [])
+        if isinstance(w, Mapping) and str(w.get("warning_id") or "").strip()
+    ]
+    ack = load_quality_review_acknowledgement(
+        run_dir,
+        expected_status=str(qv.get("semantic_review_status") or "") or None,
+        expected_critical_count=int(qv["critical_unresolved_count"]) if "critical_unresolved_count" in qv else None,
+        expected_warning_ids=expected_warn_ids if qv else None,
+        expected_job_id=str(job.get("job_id") or "") or None,
+    )
+    if ack is not None and not qv.get("manual_approval_recorded"):
+        qv["manual_approval_recorded"] = True
+        qv["manual_approval"] = ack
+    if bool(qv.get("critical_delivery_block")) and not bool(qv.get("manual_approval_recorded")):
+        raise ValueError(
+            "Critical translation quality warnings require manual review and explicit approval before saving or staging for delivery."
+        )
+    return path
 
 
 def refresh_completed_translation_metrics(job: Mapping[str, Any], *, verified_delivery=None) -> dict[str, Any]:
@@ -1309,6 +1398,16 @@ def _translation_result_payload(
     run_state = load_run_state(summary.run_dir / "run_state.json")
     metrics = _load_run_summary_metrics(summary_path)
     review_queue = _load_review_queue_entries(summary_path)
+    quality_verification = _load_quality_verification_payload(
+        summary_path,
+        run_dir=summary.run_dir,
+        run_status=str(getattr(run_state, "run_status", "") or ""),
+    )
+    quality_warnings = (
+        list(quality_verification.get("warnings") or [])
+        if isinstance(quality_verification.get("warnings"), list)
+        else []
+    )
     payload: dict[str, Any] = {
         "success": bool(summary.success),
         "run_dir": str(summary.run_dir.expanduser().resolve()),
@@ -1321,6 +1420,8 @@ def _translation_result_payload(
         "artifacts": _artifacts_payload_from_summary(summary),
         "review_queue": review_queue,
         "review_queue_count": int(len(review_queue)),
+        "quality_verification": quality_verification,
+        "quality_warnings": quality_warnings,
         "metrics": {
             "run_id": str(metrics.get("run_id", "") or summary.run_dir.name),
             "target_lang": str(metrics.get("target_lang", "") or config.target_lang.value),
@@ -1457,6 +1558,19 @@ class TranslationJobManager:
     def _job_actions(self, job: _ManagedTranslationJob) -> dict[str, bool]:
         from .ordinary_auto_layout import supports_manual_layout_recovery
         status = job.status
+        qv = (
+            job.result_payload.get("quality_verification")
+            if isinstance(job.result_payload.get("quality_verification"), Mapping)
+            else {}
+        )
+        can_acknowledge_quality = bool(
+            job.job_kind == "translate"
+            and status == "completed"
+            and bool(qv.get("critical_delivery_block"))
+            and not bool(qv.get("manual_approval_recorded"))
+            and bool(job.artifacts_payload.get("output_docx"))
+            and not str(job.artifacts_payload.get("output_docx") or "").lower().endswith("_partial.docx")
+        )
         return {
             "cancel": (job.job_kind == "translate" and status in {"queued", "running", "cancel_requested"}
                 or status == "formatting" and not job._automatic_layout_cancel_requested
@@ -1470,6 +1584,7 @@ class TranslationJobManager:
                 and self._automatic_layout_recovery_runner is not None),
             "rebuild": job.job_kind == "translate" and status in {"completed", "failed", "cancelled"},
             "review_export": job.job_kind == "translate" and bool(job.result_payload.get("review_queue")),
+            "acknowledge_quality_review": can_acknowledge_quality,
             "save_row": job.job_kind == "translate" and isinstance(job.result_payload.get("save_seed"), dict),
             "download_run_report": job.job_kind == "translate" and bool(job.artifacts_payload.get("run_report_path")),
             "download_output_docx": bool(job.artifacts_payload.get("output_docx")),
@@ -1530,6 +1645,50 @@ class TranslationJobManager:
             job = self._jobs.get(job_id)
             if job is None:
                 return None
+            return self._snapshot(job)
+
+    def acknowledge_quality_review(
+        self,
+        *,
+        job_id: str,
+        runtime_mode: str,
+        workspace_id: str,
+        reviewer_note: str = "",
+    ) -> dict[str, Any]:
+        """Record explicit manual approval after inspecting a completed document with critical warnings."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.runtime_mode != runtime_mode or job.workspace_id != workspace_id:
+                raise ValueError("Translation job was not found.")
+            if job.job_kind != "translate" or job.status != "completed":
+                raise ValueError("Quality review approval requires a completed translation job.")
+            snapshot = self._snapshot(job)
+            # Refuses _PARTIAL.docx or missing final DOCX permanently.
+            _ = translation_job_docx_path(snapshot)
+            run_dir_text = str(job.result_payload.get("run_dir") or job.artifacts_payload.get("run_dir") or "").strip()
+            if not run_dir_text:
+                raise ValueError("Translation run directory is unavailable.")
+            run_dir = Path(run_dir_text).expanduser().resolve()
+            qv = dict(job.result_payload.get("quality_verification") or {})
+            warning_ids = [
+                str(w.get("warning_id") or "")
+                for w in (qv.get("warnings") or [])
+                if isinstance(w, Mapping) and str(w.get("warning_id") or "").strip()
+            ]
+            ack = save_quality_review_acknowledgement(
+                run_dir,
+                job_id=job_id,
+                runtime_mode=runtime_mode,
+                semantic_review_status=str(qv.get("semantic_review_status") or ""),
+                critical_unresolved_count=int(qv.get("critical_unresolved_count", 0) or 0),
+                warning_ids=warning_ids,
+                reviewer_note=reviewer_note,
+            )
+            qv["manual_approval_recorded"] = True
+            qv["manual_approval"] = ack
+            qv["delivery_ready"] = True
+            job.result_payload["quality_verification"] = qv
+            job.updated_at = _utc_now_iso()
             return self._snapshot(job)
 
     def _reserve(self, reservation_key: str) -> None:
@@ -2604,6 +2763,7 @@ __all__ = [
     "build_translation_defaults",
     "export_translation_review_queue_for_job",
     "list_translation_history",
+    "require_translation_delivery_ready",
     "save_translation_row",
     "upload_translation_source",
 ]

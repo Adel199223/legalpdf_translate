@@ -193,6 +193,41 @@ export function renderTranslationNumericMismatchWarningInto(container, warning =
   return container;
 }
 
+export function renderTranslationQualityWarningInto(container, qv = null) {
+  if (!container) {
+    return undefined;
+  }
+  const warnings = Array.isArray(qv?.warnings) ? qv.warnings : [];
+  const criticalBlocked = Boolean(qv?.critical_delivery_block && !qv?.manual_approval_recorded);
+  const needsReview = Boolean(qv?.manual_review_required || warnings.length > 0);
+  const visible = Boolean(qv && (criticalBlocked || needsReview));
+  container.classList.toggle("hidden", !visible);
+  clearNode(container);
+  if (!visible) {
+    return container;
+  }
+  const headingText = criticalBlocked
+    ? "Quality review & manual approval required before delivery"
+    : "Translation quality warnings";
+  container.appendChild(createTextElement("strong", headingText));
+  if (qv?.summary_note) {
+    container.appendChild(createTextElement("p", String(qv.summary_note)));
+  }
+  const previewLines = warnings.slice(0, 4).map((w) => {
+    const sev = String(w?.severity || "info").toUpperCase();
+    const pageLabel = w?.page_number ? `Page ${w.page_number}` : "Run";
+    const msg = String(w?.message || w?.title || "").trim();
+    return `[${sev}] ${pageLabel}: ${msg}`;
+  }).filter(Boolean);
+  if (previewLines.length) {
+    const detail = document.createElement("p");
+    appendMultilineText(detail, previewLines.join("\n"));
+    container.appendChild(detail);
+  }
+  container.setAttribute("role", "note");
+  return container;
+}
+
 export function renderTranslationDownloadLinkInto(node, href = "") {
   if (!node) {
     return undefined;

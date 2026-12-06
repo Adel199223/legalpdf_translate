@@ -744,6 +744,17 @@ label {
   line-height: 1.55;
 }
 
+.review-warning-list {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 8px;
+}
+
+.review-warning-list li p {
+  margin: 2px 0 0;
+}
+
 .field-hint.is-danger {
   color: var(--danger);
 }

@@ -45,6 +45,10 @@ def structural_evidence_path(pages_dir: Path, page_number: int) -> Path:
     return pages_dir / f"page_{page_number:04d}.evidence.json"
 
 
+def structural_source_path(pages_dir: Path, page_number: int) -> Path:
+    return pages_dir / f"page_{page_number:04d}.source.txt"
+
+
 def structural_pages_available(pages_dir: Path, page_numbers: Sequence[int]) -> bool:
     return bool(page_numbers) and all(structural_json_path(pages_dir, num).is_file() for num in page_numbers)
 
@@ -98,9 +102,21 @@ def save_page_structural_artifacts(
     evidence: SourceStructuralEvidence,
     document: PageStructuralDocument,
     flat_text: str,
+    source_text: str | None = None,
+    expected_ar_tokens: Sequence[str] | None = None,
+    source_is_ocr: bool | None = None,
 ) -> None:
     _ = run_dir
     pages_dir.mkdir(parents=True, exist_ok=True)
+    ev_path = structural_evidence_path(pages_dir, page_number)
+    prior_ev: dict[str, Any] = {}
+    if ev_path.is_file():
+        try:
+            loaded_ev = json.loads(ev_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_ev, dict):
+                prior_ev = loaded_ev
+        except (OSError, json.JSONDecodeError):
+            prior_ev = {}
     # Never transfer or persist source logos/crests into translated artifacts.
     ev_meta: dict[str, Any] = {
         "page_number": int(page_number),
@@ -117,7 +133,15 @@ def save_page_structural_artifacts(
             for item in getattr(evidence, "peripheral_items", ()) or ()
         ],
     }
-    structural_evidence_path(pages_dir, page_number).write_text(
+    if expected_ar_tokens is not None:
+        ev_meta["expected_ar_tokens"] = [str(tok) for tok in expected_ar_tokens if str(tok)]
+    elif isinstance(prior_ev.get("expected_ar_tokens"), list):
+        ev_meta["expected_ar_tokens"] = [str(tok) for tok in prior_ev["expected_ar_tokens"] if str(tok)]
+    if source_is_ocr is not None:
+        ev_meta["source_is_ocr"] = bool(source_is_ocr)
+    elif "source_is_ocr" in prior_ev:
+        ev_meta["source_is_ocr"] = bool(prior_ev["source_is_ocr"])
+    ev_path.write_text(
         json.dumps(ev_meta, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -126,6 +150,8 @@ def save_page_structural_artifacts(
         encoding="utf-8",
     )
     (pages_dir / f"page_{page_number:04d}.txt").write_text(flat_text, encoding="utf-8")
+    if source_text is not None:
+        structural_source_path(pages_dir, page_number).write_text(source_text, encoding="utf-8")
 
 
 def load_structural_bundles(
@@ -499,6 +525,9 @@ def execute_structural_page(
                 evidence=evidence,
                 document=structural_doc,
                 flat_text=flat_text,
+                source_text=effective_source_text,
+                expected_ar_tokens=resolved_expected_tokens,
+                source_is_ocr=source_is_ocr,
             )
             _finalize(api_calls_count)
             return _PageOutcome(

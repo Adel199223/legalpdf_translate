@@ -46,8 +46,10 @@ from .glossary_builder import (
 )
 from .config import (
     DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
+    DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
     DEFAULT_TRANSLATION_PROVIDER,
     GEMINI_MODEL,
+    normalize_gemini_semantic_review_policy,
 )
 from .gemini_client import normalize_gemini_thinking_level
 from .gmail_draft import (
@@ -488,6 +490,10 @@ def _settings_form_payload(settings_path: Path) -> dict[str, object]:
             default=DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
         ),
         "gemini_decisions_advisory_enabled": bool(gui.get("gemini_decisions_advisory_enabled", False)),
+        "gemini_semantic_review_policy": normalize_gemini_semantic_review_policy(
+            gui.get("gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+            default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+        ),
         "default_lang": str(gui.get("default_lang", "EN") or "EN"),
         "default_effort": str(gui.get("default_effort", "xhigh") or "xhigh"),
         "default_effort_policy": str(gui.get("default_effort_policy", "fixed_xhigh") or "fixed_xhigh"),
@@ -800,6 +806,10 @@ def _provider_state_payload(
             "model": active_translation_model,
             "helper_thinking_level": config.helper_thinking_level,
             "gemini_decisions_advisory_enabled": bool(gui.get("gemini_decisions_advisory_enabled", False)),
+            "gemini_semantic_review_policy": normalize_gemini_semantic_review_policy(
+                gui.get("gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+                default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+            ),
             "credentials_configured": translation_key is not None,
             "stored_credential_configured": stored_translation_key,
             "gemini_stored_credential_configured": stored_gemini_key,
@@ -1047,6 +1057,10 @@ def save_browser_settings(*, settings_path: Path, values: dict[str, object]) -> 
         "translation_model": translation_model,
         "helper_thinking_level": helper_thinking_level,
         "gemini_decisions_advisory_enabled": bool(values.get("gemini_decisions_advisory_enabled", False)),
+        "gemini_semantic_review_policy": normalize_gemini_semantic_review_policy(
+            values.get("gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+            default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+        ),
         "default_lang": default_lang,
         "last_lang": default_lang,
         "default_effort": default_effort,
@@ -1939,6 +1953,10 @@ def run_browser_calibration_audit(
         translation_model=translation_model,
         helper_thinking_level=helper_thinking_level,
         gemini_decisions_advisory_enabled=bool(gui.get("gemini_decisions_advisory_enabled", False)),
+        gemini_semantic_review_policy=normalize_gemini_semantic_review_policy(
+            gui.get("gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+            default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+        ),
         image_mode=parse_image_mode(str(gui.get("default_images_mode", "off") or "off")),
         start_page=1,
         end_page=None,

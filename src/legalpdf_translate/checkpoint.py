@@ -8,7 +8,7 @@ import json
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .config import CONTEXT_EMPTY_HASH_MARKER, RUN_STATE_VERSION
 from .output_paths import OutputPaths, build_output_paths
@@ -27,6 +27,22 @@ from .types import (
 
 RunPaths = OutputPaths
 CHECKPOINT_COMPATIBILITY_VERSION = 2
+_CHECKPOINT_V2_COMPAT_KEYS = frozenset(
+    {
+        "checkpoint_compatibility_version",
+        "translation_provider",
+        "translation_model",
+        "translation_protocol",
+        "glossary_digest",
+        "prompt_addendum_digest",
+        "quality_review_policy",
+    }
+)
+
+
+def strip_checkpoint_v2_compat_fields(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Return saved settings without Checkpoint v2 compatibility keys for exact-core checks."""
+    return {key: value for key, value in settings.items() if key not in _CHECKPOINT_V2_COMPAT_KEYS}
 
 
 def compute_glossary_compatibility_digest(
@@ -103,6 +119,9 @@ def clear_run_dirs(paths: RunPaths) -> None:
         shutil.rmtree(paths.images_dir)
     if paths.run_state_path.exists():
         paths.run_state_path.unlink()
+    ack_path = paths.run_dir / "quality_review_acknowledgement.json"
+    if ack_path.exists():
+        ack_path.unlink()
     ensure_run_dirs(paths)
 
 

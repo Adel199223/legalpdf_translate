@@ -288,6 +288,7 @@ def test_item10_fail_closed_peripheral_audit_and_honest_quality_verification(
         translation_provider=TranslationApiProvider.GEMINI,
         translation_model="gemini-4-neon",
         gemini_decisions_advisory_enabled=False,
+        gemini_semantic_review_policy="fast_structural_only",
         image_mode=ImageMode.OFF,
         ocr_mode=OcrMode.OFF,
         workers=1,
@@ -299,7 +300,7 @@ def test_item10_fail_closed_peripheral_audit_and_honest_quality_verification(
     payload = json.loads(summary.run_summary_path.read_text(encoding="utf-8"))
     qv = payload["quality_verification"]
     assert qv["translation_protocol"] == "gemini_structural_v1"
-    assert qv["semantic_review_status"] == "not_applicable_structural_protocol"
+    assert qv["semantic_review_status"] == "verification_intentionally_skipped"
     assert qv["structural_validation_performed"] is True
     assert qv["peripheral_audit_status"] == "audit_error"
     assert qv["peripheral_audit_error"] == "RuntimeError"

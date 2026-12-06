@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -189,7 +190,7 @@ def test_workflow_resume_blocks_glossary_or_model_change_and_preserves_done_page
         translation_model="gemini-3.8-flash",
         glossary_digest=g1_digest,
         prompt_addendum_digest=a_digest,
-        quality_review_policy="gemini_structural_v1",
+        quality_review_policy="gemini_structural_v1:semantic_standard:v1",
     )
     mark_page_done(state, 1, image_used=False, retry_used=False, usage={})
     save_run_state_atomic(paths.run_state_path, state)
@@ -248,6 +249,24 @@ def test_workflow_resume_blocks_glossary_or_model_change_and_preserves_done_page
     # Completed page file must NOT be discarded!
     assert page1_file.is_file()
     assert page1_file.read_text(encoding="utf-8") == "صفحة مكتملة سابقة"
+
+    # Restoring original glossary + switching semantic review policy also triggers checkpoint incompatibility
+    glossary_path.write_text(
+        json.dumps(serialize_project_glossaries_payload({"AR": g1}), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    cfg_policy_changed = replace(
+        _make_config(tmp_path, pdf, glossary_file=glossary_path),
+        gemini_semantic_review_policy="enhanced",
+    )
+    wf_policy_blocked = TranslationWorkflow(
+        client=stub_gemini_client,
+        translation_protocol="gemini_structural_v1",
+        gui_settings=gui_same,
+    )
+    with pytest.raises(ValueError, match="quality review policy mismatch"):
+        wf_policy_blocked.run(cfg_policy_changed)
+    assert page1_file.is_file()
 
 
 def test_legacy_v1_checkpoint_with_done_pages_uses_conservative_resume_policy(tmp_path: Path) -> None:

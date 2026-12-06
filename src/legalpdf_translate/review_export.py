@@ -158,6 +158,16 @@ def export_review_queue(summary_path: Path, output_path: Path) -> tuple[Path, Pa
     lines.append(f"- Target language: `{meta['target_lang']}`")
     lines.append(f"- Overall quality risk score: `{meta['quality_risk_score']}`")
     lines.append(f"- Flagged pages: `{meta['review_queue_count']}`")
+    qv = payload.get("quality_verification") if isinstance(payload, dict) else None
+    if isinstance(qv, dict) and qv:
+        lines.append(
+            f"- Quality verification: `{qv.get('semantic_review_status', 'unknown')}` "
+            f"(policy=`{qv.get('semantic_review_policy', 'default')}`, "
+            f"delivery_ready=`{bool(qv.get('delivery_ready', False))}`, "
+            f"critical_unresolved=`{int(qv.get('critical_unresolved_count', 0) or 0)}`)"
+        )
+        if qv.get("summary_note"):
+            lines.append(f"- Verification note: {qv['summary_note']}")
     lines.append("")
     if rows:
         lines.append("| Page | Score | Status | Action | Retry Reason | Reasons |")

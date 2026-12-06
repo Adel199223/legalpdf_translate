@@ -9,10 +9,12 @@ from typing import Any
 
 from .config import (
     DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
+    DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
     DEFAULT_TRANSLATION_PROVIDER,
     DEFAULT_TRANSLATION_TIMEOUT_IMAGE_SECONDS,
     DEFAULT_TRANSLATION_TIMEOUT_TEXT_SECONDS,
     GEMINI_MODEL,
+    normalize_gemini_semantic_review_policy,
 )
 from .ocr_defaults import default_ocr_api_env_name
 from .glossary import (
@@ -38,7 +40,7 @@ from .pricing import DEFAULT_TRANSLATION_RATE, nonnegative_decimal
 
 APP_FOLDER_NAME = "LegalPDFTranslate"
 SETTINGS_FILENAME = "settings.json"
-SETTINGS_SCHEMA_VERSION = 10
+SETTINGS_SCHEMA_VERSION = 11
 DEFAULT_VOCAB_CASE_ENTITIES = [
     "Ministério Público",
     "Tribunal Judicial",
@@ -118,6 +120,7 @@ DEFAULT_GLOBAL_SETTINGS: dict[str, Any] = {
     "translation_model": GEMINI_MODEL,
     "helper_thinking_level": DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
     "gemini_decisions_advisory_enabled": False,
+    "gemini_semantic_review_policy": DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
     "default_lang": "EN",
     "default_effort": "xhigh",
     "default_effort_policy": "fixed_xhigh",
@@ -183,6 +186,7 @@ ALLOWED_GUI_KEYS = {
     "translation_model",
     "helper_thinking_level",
     "gemini_decisions_advisory_enabled",
+    "gemini_semantic_review_policy",
     "default_lang",
     "default_effort",
     "default_effort_policy",
@@ -587,6 +591,13 @@ def _normalize_gui_settings(data: dict[str, Any]) -> dict[str, Any]:
     merged["gemini_decisions_advisory_enabled"] = _coerce_bool(
         merged.get("gemini_decisions_advisory_enabled"),
         False,
+    )
+    if "settings_schema_version" in data and settings_schema_version_raw < 11:
+        # Schema v10 enabled advisory Decisions by default; migrate pre-v11 configs back to opt-in.
+        merged["gemini_decisions_advisory_enabled"] = False
+    merged["gemini_semantic_review_policy"] = normalize_gemini_semantic_review_policy(
+        merged.get("gemini_semantic_review_policy"),
+        default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
     )
     merged["effort"] = str(merged.get("effort", "xhigh") or "xhigh")
     if "effort_policy" not in data:

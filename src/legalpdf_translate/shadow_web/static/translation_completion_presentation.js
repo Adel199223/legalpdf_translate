@@ -85,6 +85,15 @@ export function deriveTranslationCompletionPresentation(options = {}) {
   const blockedOnArabicReview = Boolean(review.required && !review.resolved);
   const blockedOnOutputReview = Boolean(job?.ordinary_layout?.delivery?.output_review_required
     || job?.ordinary_layout?.text_correction?.output_review_required);
+  const qv = job?.result?.quality_verification && typeof job.result.quality_verification === "object"
+    ? job.result.quality_verification
+    : {};
+  const qualityWarnings = Array.isArray(qv.warnings)
+    ? qv.warnings
+    : (Array.isArray(job?.result?.quality_warnings) ? job.result.quality_warnings : []);
+  const criticalQualityBlocked = Boolean(qv.critical_delivery_block && !qv.manual_approval_recorded);
+  const qualityReviewRequired = Boolean(qv.manual_review_required || qualityWarnings.length > 0);
+  const blockedOnQualityReview = criticalQualityBlocked;
   const gmailStep = gmailCurrentStep && typeof gmailCurrentStep === "object" ? gmailCurrentStep : {};
   const gmailStepFilename = String(gmailStep.filename || "").trim();
   const gmailStepBatchLabel = String(gmailStep.batchLabel || "").trim() || "Gmail";
@@ -177,6 +186,17 @@ export function deriveTranslationCompletionPresentation(options = {}) {
     resultChipLabel = "Review required";
     resultChipTone = "warn";
   }
+  if (blockedOnQualityReview) {
+    drawerStatus = String(qv.summary_note || "Critical translation quality warnings require manual inspection and approval before delivery.");
+    saveStatus = drawerStatus;
+    resultChipLabel = "Approval required";
+    resultChipTone = "bad";
+  } else if (qualityReviewRequired && (translationCompleted || hasSaveSeed) && resultChipTone === "ok") {
+    drawerStatus = String(qv.summary_note || drawerStatus);
+    saveStatus = String(qv.summary_note || saveStatus);
+    resultChipLabel = qv.manual_approval_recorded ? "Approved after review" : "Review warnings";
+    resultChipTone = qv.manual_approval_recorded ? "ok" : "warn";
+  }
   const coverageNotice = String(job?.diagnostics?.source_coverage_notice || "").trim();
   if (translationCompleted && !rowLoaded && coverageNotice) {
     drawerStatus = `${drawerStatus} ${coverageNotice}`;
@@ -187,17 +207,60 @@ export function deriveTranslationCompletionPresentation(options = {}) {
   const gmailAttachmentReady = Boolean(gmailBatchContext || gmailStep.visible);
   const gmailCurrentAttachment = {
     ready: gmailAttachmentReady,
-    title: blockedOnOutputReview ? "Review the complete corrected output before saving this Gmail attachment." : blockedOnArabicReview
-      ? "Review the Arabic document in Word before you save this Gmail attachment."
-      : "This Gmail attachment is ready to save.",
-    copy: blockedOnOutputReview ? "Confirm the complete corrected output review in the text correction editor." : blockedOnArabicReview
-      ? (review.message || "Open the translated DOCX in Word, save it there, then return here to save this Gmail attachment.")
-      : gmailStepHasMoreItems
-        ? "Save this translated attachment, then continue with the next Gmail step."
-        : "Save this translated attachment, then continue to create the Gmail reply.",
+    title: blockedOnQualityReview
+      ? "Inspect quality warnings and approve delivery before saving this Gmail attachment."
+      : blockedOnOutputReview
+        ? "Review the complete corrected output before saving this Gmail attachment."
+        : blockedOnArabicReview
+          ? "Review the Arabic document in Word before you save this Gmail attachment."
+          : "This Gmail attachment is ready to save.",
+    copy: blockedOnQualityReview
+      ? String(qv.summary_note || "Open the translated DOCX in Word, verify every flagged warning, then click Approve delivery.")
+      : blockedOnOutputReview
+        ? "Confirm the complete corrected output review in the text correction editor."
+        : blockedOnArabicReview
+          ? (review.message || "Open the translated DOCX in Word, save it there, then return here to save this Gmail attachment.")
+          : gmailStepHasMoreItems
+            ? "Save this translated attachment, then continue with the next Gmail step."
+            : "Save this translated attachment, then continue to create the Gmail reply.",
     chipLabel: gmailStepBatchLabel,
     filename: gmailStepFilename,
     buttonLabel: "Save this Gmail attachment",
+  };
+
+  const qualityVisible = Boolean(
+    (translationCompleted || hasSaveSeed)
+    && (Boolean(qv.semantic_review_status) || qualityWarnings.length > 0),
+  );
+  const qualityReview = {
+    visible: qualityVisible,
+    blocked: blockedOnQualityReview,
+    requiresApproval: Boolean(criticalQualityBlocked && Boolean(job?.actions?.acknowledge_quality_review)),
+    approved: Boolean(qv.manual_approval_recorded),
+    title: blockedOnQualityReview
+      ? "Quality review & approval required"
+      : qualityReviewRequired
+        ? "Quality verification warnings"
+        : "Independent semantic verification passed",
+    copy: String(qv.summary_note || "Quality verification status is available."),
+    chipLabel: blockedOnQualityReview
+      ? "Action required"
+      : qv.manual_approval_recorded
+        ? "Manually approved"
+        : qv.semantic_review_status === "verification_intentionally_skipped"
+          ? "Skipped"
+          : qualityReviewRequired
+            ? "Warnings"
+            : "Verified",
+    chipTone: blockedOnQualityReview
+      ? "bad"
+      : qualityReviewRequired && !qv.manual_approval_recorded
+        ? "warn"
+        : qv.semantic_review_status === "verification_intentionally_skipped"
+          ? "warn"
+          : "ok",
+    warnings: qualityWarnings,
+    approveLabel: "I reviewed the document and approve delivery",
   };
 
   return {
@@ -215,6 +278,8 @@ export function deriveTranslationCompletionPresentation(options = {}) {
     saveTitle,
     saveStatus,
     saveButtonLabel: "Save case record",
+    blockedOnQualityReview,
+    qualityReview,
     arabicReview: {
       title: "Review Arabic document in Word",
       copy: blockedOnOutputReview ? "Confirm the complete corrected output review in the text correction editor." : blockedOnArabicReview

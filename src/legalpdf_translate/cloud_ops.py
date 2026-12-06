@@ -36,7 +36,13 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from .checkpoint import parse_effort, parse_effort_policy, parse_image_mode, parse_ocr_engine_policy, parse_ocr_mode
-from .config import DEFAULT_TRANSLATION_PROVIDER, GEMINI_MODEL
+from .config import (
+    DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+    DEFAULT_TRANSLATION_PROVIDER,
+    GEMINI_MODEL,
+    normalize_gemini_semantic_review_policy,
+)
+from .gemini_structural_semantic_review import load_quality_review_acknowledgement
 from .honorarios_mount import _ensure_honorarios_importable, resolve_honorarios_repo_root
 from .joblog_db import JOB_RUN_COLUMNS, insert_job_run, open_job_log
 from .ocr_defaults import default_ocr_api_env_name
@@ -121,6 +127,7 @@ TRANSLATE_SETTINGS_ALLOWLIST: tuple[str, ...] = (
     "translation_model",
     "helper_thinking_level",
     "gemini_decisions_advisory_enabled",
+    "gemini_semantic_review_policy",
     "default_lang",
     "last_lang",
     "default_effort",
@@ -403,11 +410,12 @@ def sanitize_translate_settings(raw_settings: Mapping[str, Any]) -> dict[str, An
 
 def _synthetic_snapshot_files() -> tuple[dict[str, bytes], dict[str, Any]]:
     translate_settings = {
-        "settings_schema_version": 10,
+        "settings_schema_version": 11,
         "translation_provider": DEFAULT_TRANSLATION_PROVIDER,
         "translation_model": GEMINI_MODEL,
         "helper_thinking_level": "high",
         "gemini_decisions_advisory_enabled": False,
+        "gemini_semantic_review_policy": DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
         "default_lang": "AR",
         "last_lang": "AR",
         "default_effort": "high",
@@ -1442,6 +1450,10 @@ def _build_run_config_from_settings(
         translation_model=model,
         helper_thinking_level=str(settings.get("helper_thinking_level", "high") or "high").strip().lower(),
         gemini_decisions_advisory_enabled=bool(settings.get("gemini_decisions_advisory_enabled", False)),
+        gemini_semantic_review_policy=normalize_gemini_semantic_review_policy(
+            settings.get("gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+            default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+        ),
         image_mode=parse_image_mode(images_raw),
         start_page=int(start_page),
         end_page=end_page,
@@ -1551,6 +1563,13 @@ def run_cloud_translate(
             shutil.copy2(docx_path, deliverable_path)
 
     budget_post = run_summary.get("budget_post_run") if isinstance(run_summary.get("budget_post_run"), dict) else {}
+    quality_verification = (
+        dict(run_summary.get("quality_verification"))
+        if isinstance(run_summary.get("quality_verification"), dict)
+        else {}
+    )
+    critical_delivery_block = bool(quality_verification.get("critical_delivery_block", False))
+    delivery_ready = bool(quality_verification.get("delivery_ready", not critical_delivery_block))
     run_id = str(run_summary.get("run_id") or summary.run_dir.name or f"cloud-{_utc_stamp()}")
     now_iso = _utc_now_iso()
     job_row: dict[str, Any] = {
@@ -1608,6 +1627,9 @@ def run_cloud_translate(
             "output_docx_relpath": deliverable_relpath,
             "output_docx_sha256": docx_sha,
             "rtl_verified": ooxml["rtl_verified"],
+            "semantic_review_status": str(quality_verification.get("semantic_review_status") or ""),
+            "critical_delivery_block": critical_delivery_block,
+            "delivery_ready": delivery_ready,
             "reconciled_job_row": job_row,
         }
         if str(source_message_id or "").strip():
@@ -1630,6 +1652,9 @@ def run_cloud_translate(
         "output_docx_sha256": docx_sha,
         "ooxml_validation": ooxml,
         "quality_risk_score": job_row["quality_risk_score"],
+        "quality_verification": quality_verification,
+        "critical_delivery_block": critical_delivery_block,
+        "delivery_ready": delivery_ready,
         "preview_rendered": preview_rendered,
         "preview_paths": preview_paths,
         "source_message_id": str(source_message_id or "").strip(),
@@ -4245,6 +4270,53 @@ def _resolve_translate_reply_recipient(
     return from_raw, "from"
 
 
+def _resolve_translate_reply_quality_block(
+    *,
+    main_docx: Path,
+    run_summary_path: Path | None,
+) -> tuple[bool, dict[str, Any]]:
+    """Inspect explicit or sibling run_summary.json quality_verification and enforce ack checks."""
+    candidates: list[Path] = []
+    if run_summary_path is not None:
+        resolved = run_summary_path.expanduser().resolve()
+        if not resolved.is_file():
+            raise CloudOpsError(f"Translation run_summary.json not found: {resolved}")
+        candidates.append(resolved)
+    else:
+        sibling = main_docx.parent / f"{main_docx.stem}_run" / "run_summary.json"
+        if sibling.is_file():
+            candidates.append(sibling)
+    if not candidates:
+        return False, {}
+    summary_file = candidates[0]
+    try:
+        payload = json.loads(summary_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CloudOpsError(f"Unreadable translation run_summary.json ({summary_file}): {exc}") from exc
+    if not isinstance(payload, Mapping):
+        return False, {}
+    raw_qv = payload.get("quality_verification")
+    if not isinstance(raw_qv, Mapping):
+        return False, {}
+    qv = dict(raw_qv)
+    if not bool(qv.get("critical_delivery_block", False)):
+        return False, qv
+    warn_ids = [
+        str(w.get("warning_id") or "")
+        for w in (qv.get("warnings") or [])
+        if isinstance(w, Mapping) and str(w.get("warning_id") or "").strip()
+    ]
+    ack = load_quality_review_acknowledgement(
+        summary_file.parent,
+        expected_status=str(qv.get("semantic_review_status") or "") or None,
+        expected_critical_count=int(qv["critical_unresolved_count"]) if "critical_unresolved_count" in qv else None,
+        expected_warning_ids=warn_ids,
+    )
+    if ack is not None:
+        return False, qv
+    return True, qv
+
+
 def gmail_create_translate_reply_draft(
     *,
     runtime_dir: Path,
@@ -4257,6 +4329,8 @@ def gmail_create_translate_reply_draft(
     include_oath: bool = False,
     translator_name: str = "",
     body_file: Path | None = None,
+    run_summary_path: Path | None = None,
+    allow_critical_quality_override: bool = False,
     ops_dir: Path | None = None,
     key_material: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -4267,6 +4341,16 @@ def gmail_create_translate_reply_draft(
     main_docx = docx_path.expanduser().resolve()
     if not main_docx.is_file() or main_docx.stat().st_size <= 0:
         raise CloudOpsError(f"Translated DOCX not found or empty: {main_docx}")
+    is_blocked, qv = _resolve_translate_reply_quality_block(
+        main_docx=main_docx,
+        run_summary_path=run_summary_path,
+    )
+    if is_blocked and not allow_critical_quality_override:
+        status_label = str(qv.get("semantic_review_status") or "critical_delivery_block")
+        raise CloudOpsError(
+            f"Translation quality review blocked draft delivery ({status_label}; "
+            "review unresolved warnings or pass --allow-critical-quality-override)."
+        )
     attachments: list[Path] = [main_docx]
     for extra in extra_files or []:
         resolved_extra = extra.expanduser().resolve()
@@ -5204,6 +5288,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_gtr.add_argument("--include-oath", action="store_true")
     p_gtr.add_argument("--translator-name", default="")
     p_gtr.add_argument("--body-file", type=Path, default=None)
+    p_gtr.add_argument("--run-summary", type=Path, default=None)
+    p_gtr.add_argument("--allow-critical-quality-override", action="store_true")
 
     p_ghd = sub.add_parser("gmail-create-honorarios-draft", help="Create or reuse a verified unsent Gmail draft for a prepared Honorários payload.")
     p_ghd.add_argument("--runtime-dir", type=Path, required=True)
@@ -5410,6 +5496,8 @@ def main(argv: list[str] | None = None) -> int:
                 include_oath=bool(args.include_oath),
                 translator_name=args.translator_name,
                 body_file=args.body_file,
+                run_summary_path=args.run_summary,
+                allow_critical_quality_override=bool(args.allow_critical_quality_override),
             )
         elif args.command == "gmail-create-honorarios-draft":
             key = (

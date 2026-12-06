@@ -2009,3 +2009,147 @@ def test_gmail_hardening_no_mutate_retry_claimed_ambiguous_and_deliverable_updat
     )
     assert miss_deliv["status"] == "conflict"
     assert any("--deliverables-dir is required" in c for c in miss_deliv["conflicts"])
+
+
+def test_cloud_ops_wires_semantic_review_policy_surfaces_and_blocks_unapproved_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    assert "gemini_semantic_review_policy" in cloud_ops.TRANSLATE_SETTINGS_ALLOWLIST
+
+    files, _ = cloud_ops._synthetic_snapshot_files()
+    synth_settings = json.loads(files["translate/settings.json"].decode("utf-8"))
+    assert synth_settings["settings_schema_version"] == 11
+    assert synth_settings["gemini_semantic_review_policy"] == "standard"
+
+    cfg = cloud_ops._build_run_config_from_settings(
+        settings={**synth_settings, "gemini_semantic_review_policy": "maximum"},
+        input_path=tmp_path / "doc.pdf",
+        outdir=tmp_path / "out",
+        target_lang=TargetLang.AR,
+    )
+    assert cfg.gemini_semantic_review_policy == "maximum"
+
+    rt = tmp_path / "rt"
+    (rt / "appdata" / "LegalPDFTranslate").mkdir(parents=True)
+    (rt / "appdata" / "LegalPDFTranslate" / "settings.json").write_text(
+        json.dumps({"gemini_semantic_review_policy": "enhanced"}),
+        encoding="utf-8",
+    )
+    src_pdf = tmp_path / "src_sem.pdf"
+    src_pdf.write_bytes(b"%PDF-1.4")
+    outdir = tmp_path / "out_sem"
+    outdir.mkdir()
+    docx = outdir / "src_sem_AR.docx"
+    docx.write_bytes(b"fake-docx")
+    run_dir = outdir / "src_sem_AR_run"
+    run_dir.mkdir()
+    run_summary_path = run_dir / "run_summary.json"
+    run_summary_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run-sem-block-1",
+                "selected_pages_count": 1,
+                "quality_verification": {
+                    "semantic_review_status": "verification_failed",
+                    "critical_unresolved_count": 1,
+                    "critical_delivery_block": True,
+                    "delivery_ready": False,
+                    "warnings": [{"warning_id": "qw_crit_1", "severity": "critical"}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        cloud_ops,
+        "validate_docx_structure",
+        lambda *_a, **_kw: {"word_count": 42, "rtl_verified": True},
+    )
+
+    class _FakeWF:
+        def run(self, run_cfg: RunConfig):
+            assert run_cfg.gemini_semantic_review_policy == "enhanced"
+            return SimpleNamespace(
+                success=True,
+                exit_code=0,
+                error=None,
+                failed_page=None,
+                output_docx=docx,
+                partial_docx=None,
+                run_summary_path=run_summary_path,
+                run_dir=run_dir,
+                completed_pages=1,
+            )
+
+    result = cloud_ops.run_cloud_translate(
+        runtime_dir=rt,
+        input_path=src_pdf,
+        target_lang=TargetLang.AR,
+        outdir=outdir,
+        workflow_factory=lambda: _FakeWF(),
+    )
+    assert result["critical_delivery_block"] is True
+    assert result["delivery_ready"] is False
+    assert result["quality_verification"]["semantic_review_status"] == "verification_failed"
+
+    def _never_called_gmail(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("Gmail CLI must never be called when critical delivery is blocked")
+
+    with pytest.raises(cloud_ops.CloudOpsError, match="blocked draft delivery"):
+        cloud_ops.gmail_create_translate_reply_draft(
+            runtime_dir=rt,
+            docx_path=docx,
+            to="court@tribunais.org.pt",
+            subject="Traducao",
+            runner=_never_called_gmail,
+        )
+
+    # Explicit override proceeds cleanly
+    drafted = {"calls": 0}
+
+    def _ok_gmail(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        drafted["calls"] += 1
+        if "drafts" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        if "create-draft" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"draft_id": "r-ov1", "message_id": "m-ov1"}), stderr="")
+        if "get-draft" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "id": "r-ov1",
+                        "message": {
+                            "id": "m-ov1",
+                            "threadId": "t-ov1",
+                            "payload": {
+                                "headers": [
+                                    {"name": "To", "value": "court@tribunais.org.pt"},
+                                    {"name": "Subject", "value": "Traducao"},
+                                ],
+                                "parts": [{"filename": docx.name, "body": {"size": docx.stat().st_size}}],
+                            },
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    res_override = cloud_ops.gmail_create_translate_reply_draft(
+        runtime_dir=rt,
+        docx_path=docx,
+        to="court@tribunais.org.pt",
+        subject="Traducao",
+        run_summary_path=run_summary_path,
+        allow_critical_quality_override=True,
+        runner=_ok_gmail,
+        sleep_fn=lambda _s: None,
+    )
+    assert res_override["status"] == "created"
+    assert drafted["calls"] >= 2

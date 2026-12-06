@@ -1,5 +1,15 @@
 # Current handoff
 
+## Windows-First Quality, Independent Semantic Verification & Cloud Promotion (`main` — 2026-12-06)
+
+- **Windows-First Architecture & Dual-Repo Alignment**: Canonical Windows `main` (`C:/Users/FA507/.codex/legalpdf_translate`) and Honorários `main` (`5bb6bcca412faae86eaeaf60125558582f3ecb8a`) now share all validated core hardening fixes (`checkpoint` v2 provider/model/glossary/prompt-addendum/policy compatibility, strict `glossary_matching_audit` filtering, `gemini_decisions` calibration/no-resignation safety, `arabic_ooxml_brackets` bidi wrapping, `PreToolUse` `guard_command.py` + cross-platform `.agents/hooks.json`), with cloud-only layers kept strictly isolated on `feat/cloud-operations` and promoted cleanly from `main`.
+- **Independent Gemini Semantic Verification (`gemini_structural_semantic_review.py`, `user_settings.py` v11)**: Added tiered source-inventory + primary-vs-source-image verification + independent Stage 3 patch verifier (`standard`, `enhanced`, `maximum`, and explicit `off`/`fast_structural_only`) on `gemini-4-neon`, fail-closed `critical_delivery_block` / `verification_incomplete` gating across browser `/api/translation/*`, Qt `QtMainWindow`, Gmail reply drafts, and Honorários row saves until explicit user approval, plus exact pre-run lower-bound budget enforcement and `ApiCallError.attempt_usage` token accounting.
+- **OOXML `InlineRun` Newline Preservation & Word 16.0 Visual QA (`structural_docx_assembler.py`)**: Preserved explicit `\n` line breaks in structural `InlineRun` elements (`<w:br/>`) so multi-line Arabic `signature_block` headings render as 3 centered lines instead of collapsing onto 1 line; verified side-by-side against native Microsoft Word 16.0 (`WINWORD.EXE` `16.0`) and LibreOffice across synthetic AR/EN/FR DOCX fixtures (documenting Word vs LibreOffice currency-cell and diacritic differences as QA-only preview caveats).
+- **Pre-Release Validation Summary**:
+  - Translate `feat/windows-first-quality`: 4-worker parallel sharded run covering 6,645 collected cases (`6,644 passed`, followed by pre-run budget lower-bound fix `3ad2648` -> `91 passed` + `5 passed` filtered checks + `compileall` + `privacy_gate.py --outgoing` across 8 commits + direct-Dart `validate_agent_docs.dart` + `validate_workspace_hygiene.dart`, `0` failures).
+  - Honorários `main` (`5bb6bcc`): `validate_dev.ps1 -Full` (`0` blockers in `--tracked` and `--outgoing` public repo gates; full unittest + isolated app smokes passed).
+  - Preexisting uncommitted Dec 4 documentation edits (`CACHE_COMPATIBILITY_ASSESSMENT.md`, `EXTERNAL_SOURCE_REGISTRY.md`) and untracked `.codex-remote-attachments/` remain preserved unchanged on canonical `main`.
+
 <!-- CURRENT_CAMPAIGN_AUTHORITY_START -->
 ## Installed source-line alignment — November 8
 
