@@ -384,6 +384,10 @@ def test_unified_gmail_send_guard_hook_and_explicit_live_root_isolation(tmp_path
         "gmail.exe mutate send-draft r-123",
         "$env:AGY_UNATTENDED='1'; gmail mutate reply --id abc",
         "AGY_UNATTENDED=1 gmail mutate forward --id abc",
+        "env -u AGY_UNATTENDED gmail mutate send --to x@example.invalid",
+        "timeout 10 gmail mutate send --to x@example.invalid",
+        'bash -c "gmail mutate send --to x@example.invalid"',
+        'gmail mutate send --to x@example.invalid --subject "--help"',
         "gmail mutate trash m-1",
         "gmail mutate delete-draft r-1",
     ):

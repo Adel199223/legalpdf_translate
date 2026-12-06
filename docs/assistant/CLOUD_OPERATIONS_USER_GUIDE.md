@@ -27,11 +27,13 @@ It carries your real allowlisted settings (`gemini-4-neon`, Gemini OCR fallback,
    - **Do NOT delete any `.docx` / `.pdf` from `deliverables/` (or files from `ops/`) while away** if they have not yet been reconciled back into Windows — `reconcile-return` verifies SHA-256 checksums of every deliverable during import. *(You may clean old `inbox/` source PDFs once finished.)*
 7. **Verified Unsent Gmail Drafts, Multi-Layer Send Protection & Sent Reconciliation:**
    - **Draft-only Gmail execution:** For both translation reply drafts (attaching your validated `.docx`) and Honorários fee requests (attaching canonical `.pdf`), Antigravity creates an **actual unsent Gmail draft** (reusing an existing matching draft on retry to avoid duplicates) and records the real Gmail draft ID as **`drafted`**, never `sent`.
-   - **Four-layer send/delete block:** Even in **Always Proceed (Turbo)** mode, sending and deleting remain blocked by: (1) Antigravity Remote permission rules (`Deny` send/delete), (2) `AGY_UNATTENDED=1` in the `gmail` CLI, (3) workspace `PreToolUse` command hooks, and (4) LegalPDF's `draft_only: true` / `send_allowed: false` code guards.
+   - **Multi-layer send/delete block (command & harness level):** Even in **Always Proceed (Turbo)** mode, outbound Gmail send and delete commands remain blocked at four command/application layers: (1) Antigravity Remote permission rules (`Deny` send/delete), (2) `AGY_UNATTENDED=1` in the `gmail` CLI, (3) workspace `PreToolUse` command hooks, and (4) LegalPDF's `_run_gmail` allowlist and `draft_only: true` / `send_allowed: false` code guards. *(Note: Gmail OAuth scopes themselves are broad, so keeping your final review/Send manual in Gmail remains part of the safety design.)*
    - **Review & send in Android Gmail:** Open **Drafts** in the Gmail app on your Samsung Galaxy S25 Ultra, verify recipient, subject, text, and attachment(s), and tap **Send** yourself.
    - **Manual handoff fallback:** If the native Gmail plugin is ever disconnected, LegalPDF automatically falls back to copy-ready `To` / `Subject` / `Body` text plus the PDF in `deliverables/`.
-   - **Sent verification (`verified_sent` vs. `manual_sent`):** LegalPDF never assumes an email was sent when a draft is created or disappears. Ask Antigravity to check Gmail Sent (matching exact PDF SHA-256 hashes cleanly) or explicitly confirm a manual send yourself (`manual_sent` / `verified_sent`); ambiguous matches always ask you first.
-8. **Android screen-lock tip:** If your phone screen locks while a long job runs, Google's cloud container keeps working in the background — unlock and refresh/reopen the chat to see the finished output.
+   - **Sent verification (`verified_sent` vs. `manual_sent`):** LegalPDF never assumes an email was sent when a draft is created or disappears. Ask Antigravity to check Gmail Sent (matching exact PDF SHA-256 hashes cleanly for `verified_sent`) or explicitly confirm a manual send yourself (`manual_sent`); ambiguous matches always ask you first.
+8. **Google Calendar, Sheets, Docs & Proactive Briefings:**
+   - Ask naturally for upcoming interpreting appointments, schedule conflicts, suggested calendar entries (always asks your approval before saving), on-demand Honorários reporting in Google Sheets, or morning/afternoon/weekly briefings. Calendar events never trigger automatic Honorários claims, and LegalPDF Honorários remains your authoritative accounting ledger.
+9. **Android screen-lock tip:** If your phone screen locks while a long job runs, Google's cloud container keeps working in the background — unlock and refresh/reopen the chat to see the finished output.
 
 ---
 
@@ -49,7 +51,7 @@ It carries your real allowlisted settings (`gemini-4-neon`, Gemini OCR fallback,
 
 ## Return-from-Algeria Reconciliation Procedure (Windows)
 
-Once your repaired Windows laptop is back online, import all cloud-generated translations, fee requests, status updates (`prepared`/`drafted`/`manual_sent`), and deliverables cleanly with zero duplicates:
+Once your repaired Windows laptop is back online, import all cloud-generated translations, fee requests, status updates (`prepared`/`drafted`/`submitted`/`manual_sent`/`verified_sent`), and deliverables cleanly with zero duplicates:
 
 1. **Pull encrypted cloud records and deliverables to a temporary Windows staging folder:**
    ```powershell

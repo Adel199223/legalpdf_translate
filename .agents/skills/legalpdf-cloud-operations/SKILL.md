@@ -22,7 +22,7 @@ Use this skill automatically whenever the user asks (in plain natural language o
 - `"Prepare the fee request for this document"` → `drive-pull --state-only` → lock + `hydrate` → `honorarios-intake` (from email attachment via `gmail-download-attachment`, uploaded image, or Drive `inbox/`) → Clarification Gate (only ask missing facts) → `honorarios-prepare` (push `pending,deliverables`) → **`gmail-create-honorarios-draft`** (reuses matching unsent draft if retrying, creates verified unsent Gmail draft with real `draft_id`/`message_id`/`thread_id`, and records `--delivery-stage drafted`, NEVER `sent`) → `drive-push --subfolders ops,pending,deliverables` → unlock & clean. (If native Gmail CLI is unavailable/unauthorized, fall back cleanly to `honorarios-record --delivery-stage generated` + copy-ready manual Gmail handoff!)
 - `"Prepare both fee requests with shared transport"` → run `honorarios-intake` for both inputs → Clarification Gate → `honorarios-prepare -- --intake <a.json> <b.json> --email-grouping shared_visit` → push `pending,deliverables` → `gmail-create-honorarios-draft` (or fallback `honorarios-record` + manual handoff) → push `ops,pending,deliverables` → unlock & clean.
 - `"Show me the fee requests I prepared yesterday"` / history check → **read-only fast path**: `drive-pull --state-only` + `hydrate` (no lock push needed) → inspect hydrated `gmail-draft-log.json` / `duplicate-index.json` / `job_log.sqlite3` filtered cleanly.
-- `"Have I already sent the fee request for this case?"` / `"Check which of yesterday's fee requests I actually sent"` / `"Reconcile my manually sent fee requests with my Honorários records"` → `drive-pull --state-only` + `hydrate` → `gmail-verify-sent [--case-number ... | --since-date ...]`: clearly distinguish `generated_pdf_only`, `existing_gmail_draft`, `user_confirmed_manual_sent`, `independently_verified_sent` (exact PDF SHA-256 match in Gmail Sent), `ambiguous_sent_candidate` (ask user, never auto-mark), and `missing_draft_unverified` (never infer sent simply because a draft vanished). To persist confirmed Gmail Sent matches into encrypted state, acquire lock → run `gmail-verify-sent --apply --ops-dir /tmp/legalpdf_drive/ops` → `drive-push --subfolders ops` → unlock & clean.
+- `"Have I already sent the fee request for this case?"` / `"Check which of yesterday's fee requests I actually sent"` / `"Reconcile my manually sent fee requests with my Honorários records"` → `drive-pull --state-only` + `hydrate` → `gmail-verify-sent [--case-number ... | --since-date ...]`: clearly distinguish `already_verified_sent`, `generated_pdf_only`, `existing_gmail_draft`, `user_confirmed_manual_sent`, `independently_verified_sent` (exact PDF SHA-256 match in Gmail Sent), `ambiguous_sent_candidate` (ask user, never auto-mark), `missing_draft_unverified` (never infer sent simply because a draft vanished), and `unverified_error`. To persist confirmed Gmail Sent matches into encrypted state, acquire lock → run `gmail-verify-sent --apply --ops-dir /tmp/legalpdf_drive/ops` → `drive-push --subfolders ops` → unlock & clean.
 - `"Get / show the PDF/DOCX I generated earlier"` → `drive-pull --subfolders deliverables` (or list Drive `deliverables/`).
 - `"I saved the Gmail draft for case <X> (not sent yet)"` → lock + `hydrate` → `honorarios-mark-status --ops-dir /tmp/legalpdf_drive/ops -- --case-number "<X>" --stage drafted` → `drive-push --subfolders ops` → unlock & clean.
 - `"I manually sent the fee request for case <X> through Gmail today"` (explicit user confirmation ONLY) → lock + `hydrate` → `honorarios-mark-status --ops-dir /tmp/legalpdf_drive/ops -- --case-number "<X>" --stage manual_sent --user-confirmed-sent [--sent-date YYYY-MM-DD]` → `drive-push --subfolders ops` → unlock & clean.
@@ -118,27 +118,35 @@ Enter **Development Mode** ONLY if the user explicitly asks for code changes, bu
    "$CLOUD_PY" tooling/legalpdf_cloud_ops.py cleanup-session --runtime-dir /tmp/legalpdf_cloud_session
    ```
 
+## 5. Google Calendar, Google Sheets & Google Docs Coordination (Remote Workspace)
+
+- **Google Calendar:** Allow read-only schedule, appointment extraction from Gmail summonses, and conflict checks freely; ALWAYS ask explicit approval before creating, modifying, accepting, declining, or deleting events. Never treat a calendar event as proof that an interpreting assignment occurred, and never auto-prepare Honorários claims from calendar entries.
+- **Google Sheets:** LegalPDF Honorários (`duplicate-index.json` / `gmail-draft-log.json` / `interprete_canonical_v1`) remains the sole authoritative accounting ledger. Only create or update specifically requested on-demand reports/dashboards without modifying unrelated spreadsheets or fabricating missing financial figures.
+- **Google Docs:** Read and draft requested non-court documents/notes cleanly without modifying unrelated Docs or replacing LegalPDF's `.docx` pipeline.
+
 ## 4. LegalPDF Honorários Workflow (Operational Mode)
 
 Preserve `interprete_canonical_v1`, accounting/transport rules, clarification gates, duplicate detection, and `draft_only: true` / `send_allowed: false`:
 1. **Intake**:
    ```bash
-   python tooling/legalpdf_cloud_ops.py honorarios-intake \
+   "$CLOUD_PY" tooling/legalpdf_cloud_ops.py honorarios-intake \
      --runtime-dir /tmp/legalpdf_cloud_session \
      -- --file "<path-to-pdf-or-photo>" --allow-ai true
    ```
 2. **Clarification Gate**:
    - If `needs_info == true` or `questions` is non-empty, ask the user the exact `formatted_questions` in chat. Never invent case numbers, completed dates, payment entities, court emails, or transport kilometers.
-   - If `set_aside == true`, `duplicate_found == true`, or `already_issued_fee_note == true`, report the exact guard status and stop.
+   - If `blocked == true`, `set_aside == true`, `duplicate_found == true`, `already_issued_fee_note == true`, or `review_status in {"excluded", "active_draft", "error"}`, report the exact guard status and stop.
    - **Portuguese PDF Addressee & Locality Guardrail:** Even when the user chats in English on mobile, never copy English conversational words (such as `office`, `court`, or `police station`) verbatim into Portuguese PDF fields (`payment_entity`, `addressee`, or `service_place`). Resolve against hydrated `data/court-emails.json` and `data/service-profiles.json` official Portuguese names first; when no directory record matches, confirm the exact official Portuguese entity name including the city/locality (for example, `Ministério Público de <Cidade>` or the official Portuguese tribunal/DIAP name) before calling `honorarios-prepare`.
-   - Apply user answers via `honorarios-review -- --intake <path> --answers "<answers>"`.
+   - Apply user answers via `"$CLOUD_PY" tooling/legalpdf_cloud_ops.py honorarios-review --runtime-dir /tmp/legalpdf_cloud_session -- --intake <path> --answers "<answers>"`.
 3. **Prepare Canonical PDF & Pending Reservation**:
    ```bash
    "$CLOUD_PY" tooling/legalpdf_cloud_ops.py honorarios-prepare \
      --runtime-dir /tmp/legalpdf_cloud_session \
      --pending-dir /tmp/legalpdf_drive/pending \
+     --locks-dir /tmp/legalpdf_drive/locks \
+     --session-id "${SID}" \
      --deliverables-dir /tmp/legalpdf_drive/deliverables \
-     -- --intake <intake1.json> [--intake <intake2.json> --email-grouping shared_visit]
+     -- --intake <intake1.json> [<intake2.json> --email-grouping shared_visit]
    "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders pending,deliverables
    ```
 4. **Create Verified Unsent Gmail Draft (Primary Path) & Record Cloud Operation:**
@@ -198,3 +206,9 @@ Preserve `interprete_canonical_v1`, accounting/transport rules, clarification ga
    "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders locks
    "$CLOUD_PY" tooling/legalpdf_cloud_ops.py cleanup-session --runtime-dir /tmp/legalpdf_cloud_session
    ```
+
+## 5. Google Calendar, Google Sheets & Google Docs Coordination (Remote Workspace)
+
+- **Google Calendar:** Allow read-only schedule, appointment extraction from Gmail summonses, and conflict checks freely; ALWAYS ask explicit approval before creating, modifying, accepting, declining, or deleting events. Never treat a calendar event as proof that an interpreting assignment occurred, and never auto-prepare Honorários claims from calendar entries.
+- **Google Sheets:** LegalPDF Honorários (`duplicate-index.json` / `gmail-draft-log.json` / `interprete_canonical_v1`) remains the sole authoritative accounting ledger. Only create or update specifically requested on-demand reports/dashboards without modifying unrelated spreadsheets or fabricating missing financial figures.
+- **Google Docs:** Read and draft requested non-court documents/notes cleanly without modifying unrelated Docs or replacing LegalPDF's `.docx` pipeline.

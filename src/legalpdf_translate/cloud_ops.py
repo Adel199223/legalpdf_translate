@@ -1486,20 +1486,37 @@ def run_cloud_honorarios(
             raise CloudOpsError(f"Forbidden cloud delivery stage '{stage}' during record.")
         op_id = f"hon-{_utc_stamp()}-{secrets.token_hex(4)}"
         log_entries = result.get("draft_log_entries") or []
+        dup_entries = result.get("duplicate_index_entries") or []
         deliverables: list[dict[str, str]] = []
+        seen_deliv_names: set[str] = set()
+
+        def _collect_pdf(pdf_raw_val: Any, sha_hint: Any = "") -> None:
+            pdf_raw = str(pdf_raw_val or "").strip()
+            if not pdf_raw:
+                return
+            pdf_path = Path(pdf_raw)
+            if not pdf_path.is_file() or pdf_path.name in seen_deliv_names:
+                return
+            seen_deliv_names.add(pdf_path.name)
+            pdf_sha = str(sha_hint or "").strip() or _sha256_file(pdf_path)
+            deliverables.append({"filename": pdf_path.name, "sha256": pdf_sha})
+            if deliverables_dir is not None:
+                dest_dir = deliverables_dir.expanduser().resolve() / "honorarios"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / pdf_path.name
+                if dest.resolve() != pdf_path.resolve():
+                    shutil.copy2(pdf_path, dest)
+
         for entry in log_entries:
-            pdf_raw = str(entry.get("pdf") or "").strip()
-            pdf_sha = str(entry.get("pdf_sha256") or "").strip()
-            if pdf_raw and Path(pdf_raw).is_file():
-                pdf_path = Path(pdf_raw)
-                pdf_sha = pdf_sha or _sha256_file(pdf_path)
-                deliverables.append({"filename": pdf_path.name, "sha256": pdf_sha})
-                if deliverables_dir is not None:
-                    dest_dir = deliverables_dir.expanduser().resolve() / "honorarios"
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    dest = dest_dir / pdf_path.name
-                    if dest.resolve() != pdf_path.resolve():
-                        shutil.copy2(pdf_path, dest)
+            if not isinstance(entry, Mapping):
+                continue
+            _collect_pdf(entry.get("pdf"), entry.get("pdf_sha256"))
+            for sub_req in entry.get("underlying_requests") or []:
+                if isinstance(sub_req, Mapping):
+                    _collect_pdf(sub_req.get("pdf"), sub_req.get("pdf_sha256"))
+        for dup in dup_entries:
+            if isinstance(dup, Mapping):
+                _collect_pdf(dup.get("pdf"), dup.get("pdf_sha256"))
         op_payload: dict[str, Any] = {
             "schema_version": 1,
             "operation_id": op_id,
@@ -1890,10 +1907,10 @@ def drive_sync(
     transferred: list[str] = []
     verified_uploads: list[dict[str, str]] = []
     skipped_cached_count = 0
+    sync_state = _load_json_dict(sync_state_path) if not dry_run else {}
+    cached_files: dict[str, Any] = dict(sync_state.get("files") or {}) if isinstance(sync_state.get("files"), dict) else {}
 
     if direction == "pull":
-        sync_state = _load_json_dict(sync_state_path) if not dry_run else {}
-        cached_files: dict[str, Any] = dict(sync_state.get("files") or {}) if isinstance(sync_state.get("files"), dict) else {}
         downloads: list[tuple[str, str, str, Path, dict[str, Any]]] = []
         for sub in target_subfolders:
             if sub not in sub_ids:
@@ -1933,6 +1950,7 @@ def drive_sync(
                     "size": str(meta.get("size") or tgt.stat().st_size),
                     "modifiedTime": str(meta.get("modifiedTime") or ""),
                     "md5Checksum": str(meta.get("md5Checksum") or ""),
+                    "sha256": _sha256_file(tgt),
                 }
 
             if len(downloads) == 1:
@@ -1952,21 +1970,43 @@ def drive_sync(
             if not sub_id:
                 continue
             sub_local = local / sub
-            remote_by_name = {
-                str(item.get("name") or ""): str(item.get("id") or "")
+            remote_meta_by_name = {
+                str(item.get("name") or ""): item
                 for item in (listed_by_sub.get(sub) or [])
+                if str(item.get("name") or "") and str(item.get("id") or "")
             }
+            remote_by_name = {name: str(meta.get("id") or "") for name, meta in remote_meta_by_name.items()}
             for file_path in sorted(sub_local.rglob("*")):
                 if not file_path.is_file():
                     continue
                 rel_name = file_path.name
                 existing_id = remote_by_name.get(rel_name, "")
-                if existing_id and sub != "snapshot":
-                    skipped_cached_count += 1
-                    continue
+                local_sha = _sha256_file(file_path)
+                local_size = str(file_path.stat().st_size)
+                should_update_existing = False
+                if existing_id:
+                    if sub == "snapshot":
+                        should_update_existing = True
+                    elif sub == "deliverables":
+                        rmeta = remote_meta_by_name.get(rel_name) or {}
+                        rsize = str(rmeta.get("size") or "")
+                        rmd5 = str(rmeta.get("md5Checksum") or "").strip().lower()
+                        cached_entry = cached_files.get(f"{sub}/{rel_name}")
+                        csha = str(cached_entry.get("sha256") or "") if isinstance(cached_entry, Mapping) else ""
+                        if rsize and rsize != local_size:
+                            should_update_existing = True
+                        elif rmd5:
+                            local_md5 = hashlib.md5(file_path.read_bytes()).hexdigest().lower()
+                            if rmd5 != local_md5:
+                                should_update_existing = True
+                        elif csha and csha != local_sha:
+                            should_update_existing = True
+                    if not should_update_existing:
+                        skipped_cached_count += 1
+                        continue
                 transferred.append(f"{sub}/{rel_name}")
                 if not dry_run:
-                    if existing_id and sub == "snapshot":
+                    if existing_id and should_update_existing:
                         up = _run_gdrive(["mutate", "update", existing_id, str(file_path)], runner=runner, sleep_fn=sleep_fn)
                         if up.returncode != 0:
                             raise CloudOpsError(f"`gdrive mutate update` failed for {rel_name}: {up.stderr or up.stdout}")
@@ -1986,7 +2026,16 @@ def drive_sync(
                         if not uploaded_id:
                             raise CloudOpsError(f"`gdrive mutate upload` completed without verifying remote file ID for {sub}/{rel_name}.")
                     remote_by_name[rel_name] = uploaded_id
+                    cached_files[f"{sub}/{rel_name}"] = {
+                        "id": uploaded_id,
+                        "size": local_size,
+                        "modifiedTime": "",
+                        "md5Checksum": "",
+                        "sha256": local_sha,
+                    }
                     verified_uploads.append({"path": f"{sub}/{rel_name}", "file_id": uploaded_id})
+        if not dry_run:
+            _atomic_write_json(sync_state_path, {"schema_version": 1, "files": cached_files})
 
         if explicit_subfolders is None and "inbox" not in cached_sub_map and "inbox" not in sub_ids:
             inbox_id = _find_or_create_drive_folder(
@@ -2153,7 +2202,29 @@ def reconcile_return(
                 e = dict(entry)
                 if e.get("pdf"):
                     e["pdf"] = str(dest_base / "honorarios" / Path(str(e["pdf"])).name)
+                if isinstance(e.get("underlying_requests"), list):
+                    rewritten_subs: list[Any] = []
+                    for sub_req in e["underlying_requests"]:
+                        if isinstance(sub_req, Mapping):
+                            sr = dict(sub_req)
+                            if sr.get("pdf"):
+                                sr["pdf"] = str(dest_base / "honorarios" / Path(str(sr["pdf"])).name)
+                            rewritten_subs.append(sr)
+                        else:
+                            rewritten_subs.append(sub_req)
+                    e["underlying_requests"] = rewritten_subs
                 pending_log.append(e)
+
+    pending_set = set(pending_op_ids)
+    if apply and deliverables_dir is None and any(
+        str(payload.get("operation_id") or "") in pending_set
+        and (
+            (payload.get("module") == "translate" and str(payload.get("output_docx_filename") or "").strip())
+            or (payload.get("module") == "honorarios" and bool(payload.get("deliverables") or []))
+        )
+        for _op_path, payload in ops
+    ):
+        conflicts.append("--deliverables-dir is required when applying operations that reference deliverables.")
 
     merged_dup: list[dict[str, Any]] | None = None
     merged_log: list[dict[str, Any]] | None = None
@@ -2213,7 +2284,13 @@ def reconcile_return(
     for src_file, dst_file in deliverable_copies:
         dst_file.parent.mkdir(parents=True, exist_ok=True)
         if not dst_file.exists():
-            shutil.copy2(src_file, dst_file)
+            tmp_dst = dst_file.with_name(f".{dst_file.name}.{secrets.token_hex(4)}.tmp")
+            try:
+                shutil.copy2(src_file, tmp_dst)
+                os.replace(tmp_dst, dst_file)
+            finally:
+                if tmp_dst.exists():
+                    tmp_dst.unlink(missing_ok=True)
 
     inserted_rows = 0
     if pending_translate_rows:
@@ -2232,8 +2309,14 @@ def reconcile_return(
         dup_target = h_root / "data" / "duplicate-index.json"
         log_target = h_root / "data" / "gmail-draft-log.json"
         with runtime_lock(log_target):
-            h_atomic_write_json(dup_target, merged_dup)
-            h_atomic_write_json(log_target, merged_log)
+            merged_dup_locked, merged_log_locked = _merge_honorarios_ledger_files(
+                honorarios_root=h_root,
+                incoming_dup=pending_dup,
+                incoming_log=pending_log,
+                honorarios_repo=honorarios_repo,
+            )
+            h_atomic_write_json(dup_target, merged_dup_locked)
+            h_atomic_write_json(log_target, merged_log_locked)
 
     new_reconciled = sorted(reconciled_ids | set(pending_op_ids))
     _atomic_write_json(
@@ -2284,14 +2367,15 @@ def _run_gmail(
 
     cmd = [exe, "--legacy-mode", "banned", *args]
     child_env = {**os.environ, "AGY_UNATTENDED": "1"}
+    max_attempts = 1 if ns == "mutate" else 3
     last_proc: subprocess.CompletedProcess[str] | None = None
-    for attempt in range(3):
+    for attempt in range(max_attempts):
         last_proc = runner(cmd, capture_output=True, text=True, check=False, timeout=60, env=child_env)
         if last_proc.returncode == 0:
             return last_proc
         err_text = f"{last_proc.stderr or ''}\n{last_proc.stdout or ''}".lower()
         transient = any(tok in err_text for tok in ("ratelimitexceeded", "quota exceeded", " 429", " 500", " 502", " 503", " 504"))
-        if not transient or attempt == 2:
+        if not transient or attempt == max_attempts - 1:
             return last_proc
         sleep_fn(float(1 << attempt))
     assert last_proc is not None
@@ -2549,7 +2633,7 @@ def _verify_created_gmail_draft(
     labels_upper = {str(lbl).upper() for lbl in details["labels"]}
     if "SENT" in labels_upper:
         raise CloudOpsError(f"Gmail draft '{draft_id}' unexpectedly reports SENT label; refusing unverified draft.")
-    if expected_to and details["to"] and _normalize_email_set(expected_to) != _normalize_email_set(details["to"]):
+    if expected_to and (not details["to"] or _normalize_email_set(expected_to) != _normalize_email_set(details["to"])):
         raise CloudOpsError(f"Verified Gmail draft '{draft_id}' recipient mismatch.")
     actual_basenames = {Path(str(att.get("filename") or "")).name.casefold() for att in details["attachments"] if att.get("filename")}
     expected_basenames = [p.name for p in expected_attachments]
@@ -2599,13 +2683,15 @@ def _find_matching_existing_draft(
         )
         if draft_basenames != expected_basenames:
             continue
-        if thread_id and details["thread_id"] == thread_id:
+        if thread_id:
+            if details["thread_id"] != thread_id:
+                continue
             return details
         if expected_to_set and _normalize_email_set(details["to"]) != expected_to_set:
             continue
         if expected_subj_norm and _normalize_subject_text(details["subject"]) != expected_subj_norm:
             continue
-        if expected_to_set or thread_id:
+        if expected_to_set:
             return details
     return None
 
@@ -2988,7 +3074,12 @@ def gmail_create_honorarios_draft(
         path = Path(str(raw)).expanduser().resolve()
         if not path.is_file() or path.stat().st_size <= 0:
             raise CloudOpsError(f"Honorários PDF attachment missing on disk: {path}")
-        expected_sha = str(recorded_hashes.get(str(raw)) or recorded_hashes.get(str(path)) or "").strip()
+        expected_sha = str(
+            recorded_hashes.get(str(raw))
+            or recorded_hashes.get(str(path))
+            or recorded_hashes.get(path.name)
+            or ""
+        ).strip()
         if expected_sha and _sha256_file(path) != expected_sha:
             raise CloudOpsError(f"Honorários attachment SHA-256 changed since preparation: {path.name}")
         attachments.append(path)
@@ -3082,6 +3173,14 @@ def gmail_create_honorarios_draft(
                 key_material=key_material,
                 honorarios_repo=honorarios_repo,
             )
+        elif pending_operation_id and pending_dir is not None and key_material:
+            resolve_pending_op(
+                pending_dir.expanduser().resolve(),
+                key_material=key_material,
+                pending_operation_id=pending_operation_id,
+                resolution="verified_handled",
+                notes=f"Existing Gmail draft '{draft_id}' already recorded in ledger.",
+            )
 
     return {
         "status": status,
@@ -3170,6 +3269,8 @@ def gmail_verify_sent(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Verify Honorários records against Gmail Sent and Drafts without ever guessing sent."""
+    if apply and ops_dir is None:
+        raise CloudOpsError("--ops-dir is required when --apply is set on gmail-verify-sent.")
     root = runtime_dir.expanduser().resolve()
     log_path = root / "honorarios" / "data" / "gmail-draft-log.json"
     if not log_path.is_file():
@@ -3230,6 +3331,7 @@ def gmail_verify_sent(
 
     sent_search_cache: dict[str, list[str]] = {}
     sent_msg_cache: dict[str, dict[str, Any]] = {}
+    sent_att_hashes_cache: dict[str, list[str]] = {}
     verify_tmp = root / "gmail_intake" / "verify_tmp"
     items: list[dict[str, Any]] = []
     claimed_now: set[str] = set()
@@ -3295,9 +3397,9 @@ def gmail_verify_sent(
             queries: list[str] = []
             if recipient_set:
                 addr = next(iter(recipient_set))
-                queries.append(f"in:sent to:{addr}")
+                queries.append(f"in:sent has:attachment to:{addr}")
             if primary_case and not queries:
-                queries.append(f'in:sent "{primary_case}"')
+                queries.append(f'in:sent has:attachment "{primary_case}"')
 
             candidate_ids: list[str] = []
             seen_cids: set[str] = set()
@@ -3330,43 +3432,45 @@ def gmail_verify_sent(
                     continue
 
                 if expected_hashes and msg["attachments"]:
-                    downloaded_hashes: list[str] = []
-                    for idx, att in enumerate(msg["attachments"]):
-                        att_id = str(att.get("attachment_id") or "").strip()
-                        inline_b64 = str(att.get("inline_data_b64") or "")
-                        if inline_b64:
-                            raw_bytes = base64.b64decode(inline_b64 + "=" * (-len(inline_b64) % 4), altchars=b"-_")
-                            downloaded_hashes.append(_sha256_bytes(raw_bytes))
-                        elif att_id:
-                            verify_tmp.mkdir(parents=True, exist_ok=True)
-                            dest = verify_tmp / f"{mid}_{idx}.bin"
-                            dl = _run_gmail(
-                                ["readonly", "download-attachment", mid, att_id, str(dest)],
-                                runner=runner,
-                                sleep_fn=sleep_fn,
-                            )
-                            if dl.returncode == 0 and dest.is_file():
-                                downloaded_hashes.append(_sha256_file(dest))
-                                dest.unlink(missing_ok=True)
+                    if mid in sent_att_hashes_cache:
+                        downloaded_hashes = list(sent_att_hashes_cache[mid])
+                    else:
+                        downloaded_hashes = []
+                        for idx, att in enumerate(msg["attachments"]):
+                            att_id = str(att.get("attachment_id") or "").strip()
+                            inline_b64 = str(att.get("inline_data_b64") or "")
+                            if inline_b64:
+                                raw_bytes = base64.b64decode(inline_b64 + "=" * (-len(inline_b64) % 4), altchars=b"-_")
+                                downloaded_hashes.append(_sha256_bytes(raw_bytes))
+                            elif att_id:
+                                verify_tmp.mkdir(parents=True, exist_ok=True)
+                                dest = verify_tmp / f"{mid}_{idx}.bin"
+                                dl = _run_gmail(
+                                    ["readonly", "download-attachment", mid, att_id, str(dest)],
+                                    runner=runner,
+                                    sleep_fn=sleep_fn,
+                                )
+                                if dl.returncode == 0 and dest.is_file():
+                                    downloaded_hashes.append(_sha256_file(dest))
+                                    dest.unlink(missing_ok=True)
+                        sent_att_hashes_cache[mid] = list(downloaded_hashes)
                     actual_counts = Counter(downloaded_hashes)
                     expected_counts = Counter(expected_hashes)
                     if all(actual_counts[h] >= expected_counts[h] for h in expected_counts):
                         sent_at, sent_date_pt = _sent_message_timestamps(msg)
-                        if not sent_at:
-                            sent_at = datetime.now(UTC).isoformat()
-                            sent_date_pt = datetime.now(ZoneInfo("Europe/Lisbon")).date().isoformat()
-                        exact_matches.append(
-                            {
-                                "sent_message_id": mid,
-                                "sent_thread_id": msg["thread_id"],
-                                "sent_at": sent_at,
-                                "sent_date": sent_date_pt,
-                                "sent_attachment_sha256": sorted(expected_hashes),
-                                "subject": msg["subject"],
-                                "attachments": att_names,
-                            }
-                        )
-                        continue
+                        if sent_at and sent_date_pt:
+                            exact_matches.append(
+                                {
+                                    "sent_message_id": mid,
+                                    "sent_thread_id": msg["thread_id"],
+                                    "sent_at": sent_at,
+                                    "sent_date": sent_date_pt,
+                                    "sent_attachment_sha256": sorted(expected_hashes),
+                                    "subject": msg["subject"],
+                                    "attachments": att_names,
+                                }
+                            )
+                            continue
 
                 if case_in_subj or subj_matches or fname_matches:
                     sent_at, sent_date_pt = _sent_message_timestamps(msg)
@@ -3430,14 +3534,14 @@ def gmail_verify_sent(
                 )
                 continue
 
-            if len(exact_matches) > 1 or metadata_matches:
+            if exact_matches:
                 items.append(
                     {
                         **base_item,
                         "verification_state": "ambiguous_sent_candidate",
                         "ask_user_confirmation": True,
-                        "candidates": exact_matches or metadata_matches,
-                        "message": "Found Sent email candidate(s) without unique unallocated exact PDF SHA-256 proof; confirm with user before marking sent.",
+                        "candidates": exact_matches,
+                        "message": "Found exact-hash Sent email match(es) already claimed or duplicated; confirm with user before marking sent.",
                     }
                 )
                 continue
@@ -3455,7 +3559,19 @@ def gmail_verify_sent(
                 )
                 continue
 
-            if rec_draft_id.startswith("cloud-prepared-"):
+            if metadata_matches:
+                items.append(
+                    {
+                        **base_item,
+                        "verification_state": "ambiguous_sent_candidate",
+                        "ask_user_confirmation": True,
+                        "candidates": metadata_matches,
+                        "message": "Found Sent email candidate(s) without unique unallocated exact PDF SHA-256 proof; confirm with user before marking sent.",
+                    }
+                )
+                continue
+
+            if not rec_draft_id or rec_draft_id.startswith("cloud-prepared-"):
                 items.append(
                     {
                         **base_item,

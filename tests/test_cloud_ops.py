@@ -1834,3 +1834,174 @@ def test_gmail_honorarios_draft_dedup_sent_verification_and_reconcile(
         allow_synthetic=True,
     )
     assert repeat_rec["pending_ops"] == 0
+
+
+def test_gmail_hardening_no_mutate_retry_claimed_ambiguous_and_deliverable_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify non-idempotent mutate calls are not retried, claimed Sent messages are ambiguous, and drive_sync updates changed deliverables."""
+    monkeypatch.setattr(
+        cloud_ops.shutil,
+        "which",
+        lambda name: f"/opt/antigravity/bin/{name}" if name in {"gmail", "gdrive"} else None,
+    )
+    key = generate_trip_key()
+    honorarios_repo = resolve_honorarios_repo_root()
+    assert honorarios_repo is not None
+
+    # 1. mutate create-draft must NOT retry blindly on 502 (prevents duplicate drafts)
+    mutate_attempts = 0
+
+    def _mutate_502_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal mutate_attempts
+        mutate_attempts += 1
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 502 Bad Gateway")
+
+    proc = cloud_ops._run_gmail(["mutate", "create-draft", "--to", "a@example.com"], runner=_mutate_502_runner, sleep_fn=lambda _s: None)
+    assert proc.returncode == 1
+    assert mutate_attempts == 1
+
+    # 2. gmail_verify_sent requires --ops-dir with --apply
+    rt = tmp_path / "rt"
+    (rt / "honorarios" / "data").mkdir(parents=True)
+    (rt / "honorarios" / "data" / "gmail-draft-log.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(CloudOpsError, match="--ops-dir is required"):
+        cloud_ops.gmail_verify_sent(runtime_dir=rt, apply=True)
+
+    # 3. Single exact-hash Sent match already claimed by an earlier record reports ambiguous_sent_candidate (not missing_draft_unverified)
+    shared_bytes = b"%PDF-1.4 shared synthetic bytes"
+    shared_sha = cloud_ops._sha256_bytes(shared_bytes)
+    (rt / "honorarios" / "data" / "gmail-draft-log.json").write_text(
+        json.dumps(
+            [
+                {
+                    "draft_id": "r-claimed",
+                    "case_number": "301/26.0SYNTH",
+                    "service_date": "2026-12-01",
+                    "recipient": "court@tribunais.org.pt",
+                    "status": "sent",
+                    "verification_method": "gmail_sent_exact_attachments",
+                    "sent_message_id": "sent-shared-1",
+                    "pdf_sha256": shared_sha,
+                    "pdf": "301.pdf",
+                },
+                {
+                    "draft_id": "r-second",
+                    "case_number": "302/26.0SYNTH",
+                    "service_date": "2026-12-01",
+                    "recipient": "court@tribunais.org.pt",
+                    "status": "active",
+                    "pdf_sha256": shared_sha,
+                    "pdf": "301.pdf",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    def _claimed_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sub = cmd[3:]
+        if sub[:2] == ["readonly", "search"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "sent-shared-1"}]), stderr="")
+        if sub[:2] == ["readonly", "get"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    {
+                        "id": "sent-shared-1",
+                        "threadId": "thr-shared",
+                        "labelIds": ["SENT"],
+                        "internalDate": str(int(1795600000 * 1000)),
+                        "payload": {
+                            "headers": [
+                                {"name": "To", "value": "court@tribunais.org.pt"},
+                                {"name": "Subject", "value": "Requerimento de honorários"},
+                            ],
+                            "parts": [{"filename": "301.pdf", "mimeType": "application/pdf", "body": {"attachmentId": "att-1", "size": len(shared_bytes)}}],
+                        },
+                    }
+                ),
+                stderr="",
+            )
+        if sub[:2] == ["readonly", "download-attachment"]:
+            out_p = Path(sub[4])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(shared_bytes)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    res = cloud_ops.gmail_verify_sent(
+        runtime_dir=rt,
+        case_number="302/26.0SYNTH",
+        runner=_claimed_runner,
+        sleep_fn=lambda _s: None,
+    )
+    assert res["items"][0]["verification_state"] == "ambiguous_sent_candidate"
+    assert res["items"][0]["ask_user_confirmation"] is True
+
+    # 4. drive_sync push updates changed deliverables instead of silently skipping by filename
+    drive_local = tmp_path / "drive_local"
+    (drive_local / "deliverables").mkdir(parents=True)
+    deliv_file = drive_local / "deliverables" / "doc_AR.docx"
+    deliv_file.write_bytes(b"v1-docx-content")
+    updates: list[str] = []
+    remote_size = len(b"v1-docx-content")
+
+    def _drive_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal remote_size
+        sub = cmd[1:]
+        if sub[:2] == ["readonly", "search"]:
+            name_q = sub[3] if len(sub) > 3 else ""
+            if "deliverables" in sub:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "deliv-1", "name": "deliverables", "mimeType": "application/vnd.google-apps.folder"}]), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "root-1", "name": name_q or "LegalPDF-Cloud-Ops", "mimeType": "application/vnd.google-apps.folder"}]), stderr="")
+        if sub[:2] == ["readonly", "ls"]:
+            fid = sub[2]
+            if fid == "root-1":
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "deliv-1", "name": "deliverables", "mimeType": "application/vnd.google-apps.folder"}]), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([{"id": "file-1", "name": "doc_AR.docx", "size": str(remote_size)}]), stderr="")
+        if sub[:2] == ["mutate", "update"]:
+            updates.append(sub[2])
+            remote_size = Path(sub[3]).stat().st_size
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"id": "file-1"}), stderr="")
+        raise AssertionError(f"Unexpected gdrive cmd: {cmd}")
+
+    cloud_ops.drive_sync(local_root=drive_local, direction="push", subfolders=["deliverables"], runner=_drive_runner, sleep_fn=lambda _s: None)
+    assert updates == []  # unchanged bytes skipped safely
+    deliv_file.write_bytes(b"v2-regenerated-longer-docx-content")
+    cloud_ops.drive_sync(local_root=drive_local, direction="push", subfolders=["deliverables"], runner=_drive_runner, sleep_fn=lambda _s: None)
+    assert updates == ["file-1"]  # modified deliverable updated on Drive
+
+    # 5. reconcile_return requires --deliverables-dir when applying ops that reference deliverables
+    ops_dir = tmp_path / "ops_req"
+    cloud_ops._write_op_record(
+        ops_dir,
+        {
+            "schema_version": 1,
+            "operation_id": "tr-req-deliv",
+            "created_at": cloud_ops._utc_now_iso(),
+            "module": "translate",
+            "synthetic_test": True,
+            "output_docx_filename": "doc_AR.docx",
+            "output_docx_sha256": cloud_ops._sha256_bytes(b"abc"),
+            "reconciled_job_row": {"run_id": "r1", "target_lang": "AR"},
+        },
+        key_material=key,
+    )
+    win_h = tmp_path / "win_h_req"
+    (win_h / "data").mkdir(parents=True)
+    (win_h / "data" / "duplicate-index.json").write_text("[]", encoding="utf-8")
+    (win_h / "data" / "gmail-draft-log.json").write_text("[]", encoding="utf-8")
+    miss_deliv = cloud_ops.reconcile_return(
+        ops_dir=ops_dir,
+        key_material=key,
+        translate_appdata_dir=tmp_path / "win_t_req",
+        honorarios_root=win_h,
+        deliverables_dir=None,
+        apply=True,
+        honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
+    )
+    assert miss_deliv["status"] == "conflict"
+    assert any("--deliverables-dir is required" in c for c in miss_deliv["conflicts"])
