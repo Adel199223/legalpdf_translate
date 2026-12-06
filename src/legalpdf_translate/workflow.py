@@ -48,12 +48,15 @@ from .checkpoint import (
     sha256_of_text,
 )
 from .config import (
+    DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
     DEFAULT_TRANSLATION_PROVIDER,
     DEFAULT_TRANSLATION_TIMEOUT_IMAGE_SECONDS,
     DEFAULT_TRANSLATION_TIMEOUT_TEXT_SECONDS,
     GEMINI_MODEL,
+    GEMINI_SEMANTIC_REVIEW_MODEL,
     OPENAI_MODEL,
     load_environment,
+    normalize_gemini_semantic_review_policy,
 )
 from .gemini_client import GeminiInteractionsClient
 from .provider_client import (
@@ -698,6 +701,7 @@ class TranslationWorkflow:
         self._translation_protocol = requested
         self._structured_run = None
         self._last_structural_advisory: dict[str, Any] | None = None
+        self._last_gemini_semantic_review: Any | None = None
         self._provided_client = client
         self._translation_provider = (
             client_provider(client)
@@ -813,6 +817,7 @@ class TranslationWorkflow:
         self._cost_profile_id = "default_local"
         self._budget_cap_usd = None
         self._advisor_recommendation_applied = None
+        self._last_gemini_semantic_review = None
         self._translation_timeout_text_seconds = float(DEFAULT_TRANSLATION_TIMEOUT_TEXT_SECONDS)
         self._translation_timeout_image_seconds = float(DEFAULT_TRANSLATION_TIMEOUT_IMAGE_SECONDS)
 
@@ -1532,6 +1537,78 @@ class TranslationWorkflow:
                 if self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL and structural_pages_available(
                     paths.pages_dir, selected_pages
                 ):
+                    from .gemini_structural_semantic_review import run_gemini_structural_semantic_review
+
+                    semantic_client_base = _get_thread_client()
+                    semantic_client = (
+                        semantic_client_base.for_semantic_review(model=GEMINI_SEMANTIC_REVIEW_MODEL)
+                        if hasattr(semantic_client_base, "for_semantic_review")
+                        else semantic_client_base
+                    )
+                    lang_key = config.target_lang.value
+                    glossary_digest = compute_glossary_compatibility_digest(
+                        entries=self._prompt_glossaries_by_lang.get(lang_key, []),
+                        enabled_tiers=self._enabled_glossary_tiers_by_lang.get(lang_key, [1, 2]),
+                    )
+                    semantic_result = run_gemini_structural_semantic_review(
+                        client=semantic_client,
+                        config=config,
+                        paths=paths,
+                        run_state=run_state,
+                        selected_pages=selected_pages,
+                        glossary_digest=glossary_digest,
+                        glossary_prompt_builder=lambda pnum, src: self._append_glossary_prompt(
+                            "",
+                            config.target_lang,
+                            source_text=src,
+                            page_index=pnum,
+                        ),
+                        accountant=self._dispatch_accounting,
+                        cancel_check=self._cancel_event.is_set,
+                        log=self._log,
+                        model=GEMINI_SEMANTIC_REVIEW_MODEL,
+                    )
+                    self._last_gemini_semantic_review = semantic_result
+                    if self._cancel_event.is_set() or semantic_result.cancelled:
+                        partial_docx = None
+                        if completed_pages > 0:
+                            try:
+                                partial_docx = self.export_partial_docx()
+                            except (ValueError, OSError, RuntimeError):
+                                partial_docx = None
+                        self._run_stage_timings_ms["run_total"] = round(
+                            (time.perf_counter() - run_started_perf) * 1000.0,
+                            3,
+                        )
+                        with state_lock:
+                            run_state.run_status = "cancelled"
+                            run_state.finished_at = self._utc_now()
+                            run_state.halt_reason = "cancelled_by_user"
+                            save_run_state_atomic(paths.run_state_path, run_state)
+                        run_summary_path = self._write_run_summary(
+                            config=config,
+                            paths=paths,
+                            run_state=run_state,
+                        )
+                        self._record_event(
+                            event_type="run_cancelled",
+                            stage="semantic_review",
+                            details={
+                                "completed_pages": int(completed_pages),
+                                "halt_reason": "cancelled_by_user",
+                            },
+                        )
+                        return RunSummary(
+                            success=False,
+                            exit_code=2,
+                            output_docx=None,
+                            partial_docx=partial_docx,
+                            run_dir=paths.run_dir,
+                            completed_pages=completed_pages,
+                            failed_page=None,
+                            error="cancelled",
+                            run_summary_path=run_summary_path,
+                        )
                     output_docx = assemble_structural_output(
                         run_dir=paths.run_dir,
                         pages_dir=paths.pages_dir,
@@ -3948,6 +4025,12 @@ class TranslationWorkflow:
             total_output_tokens += audit_tokens["output_tokens"]
             total_reasoning_tokens += audit_tokens["reasoning_tokens"]
             total_tokens += audit_tokens["total_tokens"]
+        gemini_sem_result = self._last_gemini_semantic_review
+        if gemini_sem_result is not None:
+            total_input_tokens += int(getattr(gemini_sem_result, "input_tokens", 0) or 0)
+            total_output_tokens += int(getattr(gemini_sem_result, "output_tokens", 0) or 0)
+            total_reasoning_tokens += int(getattr(gemini_sem_result, "reasoning_tokens", 0) or 0)
+            total_tokens += int(getattr(gemini_sem_result, "total_tokens", 0) or 0)
 
         pages_with_images = sum(1 for _, page in page_rows if bool(page.get("image_used", False)))
         pages_with_retries = sum(1 for _, page in page_rows if bool(page.get("retry_used", False)))
@@ -4288,25 +4371,76 @@ class TranslationWorkflow:
         else:
             semantic_review_status = "not_run"
 
+        from .gemini_structural_semantic_review import build_quality_verification_payload
+
+        completeness_signals_by_page: dict[int, list[str]] = {}
+        for pnum, page in page_rows:
+            sigs = page.get("completeness_signals")
+            if isinstance(sigs, list) and sigs:
+                completeness_signals_by_page[int(pnum)] = [str(s) for s in sigs if str(s or "").strip()]
+
         structural_validation_performed = bool(
             self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL and int(run_state.done_count or 0) > 0
         )
-        manual_review_required = bool(
-            int(quality_risk_payload.get("review_queue_count", 0) or 0) > 0
-            or peripheral_audit_status in {"omissions_found", "audit_error"}
-            or semantic_review_status in {"failed", "skipped_page_limit"}
+        semantic_policy = normalize_gemini_semantic_review_policy(
+            getattr(config, "gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+            default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
         )
-        if semantic_review_status == "performed":
-            verification_note = "Three-stage ordinary Arabic semantic review completed."
-        elif semantic_review_status == "skipped_page_limit":
-            verification_note = "Three-stage semantic review skipped because selected pages exceed the 12-page limit; manual review required."
-        elif self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL:
-            verification_note = (
-                "Structural JSON schema, exact-identifier, clause-completeness, and peripheral checks ran; "
-                "legacy three-stage semantic review does not run on gemini_structural_v1."
+        has_partial_docx = bool(
+            paths.run_dir is not None
+            and any(paths.run_dir.glob("*_PARTIAL.docx"))
+        )
+        quality_verification = build_quality_verification_payload(
+            translation_protocol=self._translation_protocol,
+            run_status=str(run_state.run_status or ""),
+            has_partial_docx=has_partial_docx,
+            structural_validation_performed=structural_validation_performed,
+            peripheral_audit_status=peripheral_audit_status,
+            peripheral_audit_error=structural_peripheral_audit_error or None,
+            peripheral_omissions=structural_peripheral_omissions,
+            completeness_signals_by_page=completeness_signals_by_page,
+            review_queue_count=int(quality_risk_payload.get("review_queue_count", 0) or 0),
+            semantic_policy=semantic_policy,
+            semantic_review_result=self._last_gemini_semantic_review,
+            legacy_semantic_review_status=semantic_review_status,
+            run_dir=paths.run_dir,
+        )
+        existing_review_queue = [
+            dict(item)
+            for item in (quality_risk_payload.get("review_queue") or [])
+            if isinstance(item, Mapping)
+        ]
+        existing_review_pages = {int(item.get("page_number") or 0) for item in existing_review_queue}
+        for warn in quality_verification.get("warnings") or []:
+            if not isinstance(warn, Mapping) or warn.get("resolved"):
+                continue
+            if warn.get("severity") not in {"critical", "high"}:
+                continue
+            wp = int(warn.get("page_number") or 0)
+            if wp > 0 and wp not in existing_review_pages:
+                existing_review_pages.add(wp)
+                existing_review_queue.append(
+                    {
+                        "page_number": wp,
+                        "score": 1.0 if warn.get("severity") == "critical" else 0.75,
+                        "status": str(quality_verification.get("semantic_review_status") or "manual_review_required"),
+                        "reasons": [str(warn.get("category") or "semantic_warning")],
+                        "recommended_action": str(warn.get("action_needed") or warn.get("message") or ""),
+                    }
+                )
+        existing_review_queue.sort(key=lambda item: (-float(item.get("score", 0.0) or 0.0), int(item.get("page_number") or 0)))
+        quality_risk_payload["review_queue"] = existing_review_queue
+        quality_risk_payload["review_queue_count"] = len(existing_review_queue)
+        if quality_verification.get("critical_unresolved_count", 0) > 0:
+            quality_risk_payload["quality_risk_score"] = max(
+                float(quality_risk_payload.get("quality_risk_score", 0.0) or 0.0),
+                0.85,
             )
-        else:
-            verification_note = f"Translation quality verification status: {semantic_review_status}."
+        elif quality_verification.get("high_unresolved_count", 0) > 0:
+            quality_risk_payload["quality_risk_score"] = max(
+                float(quality_risk_payload.get("quality_risk_score", 0.0) or 0.0),
+                0.55,
+            )
 
         payload: dict[str, Any] = {
             "run_id": run_state.run_started_at or paths.run_started_at,
@@ -4380,15 +4514,7 @@ class TranslationWorkflow:
             "review_queue": quality_risk_payload.get("review_queue", []),
             "peripheral_omission_count": len(structural_peripheral_omissions),
             "peripheral_omissions": structural_peripheral_omissions,
-            "quality_verification": {
-                "translation_protocol": self._translation_protocol,
-                "semantic_review_status": semantic_review_status,
-                "structural_validation_performed": structural_validation_performed,
-                "peripheral_audit_status": peripheral_audit_status,
-                "peripheral_audit_error": structural_peripheral_audit_error or None,
-                "manual_review_required": manual_review_required,
-                "summary_note": verification_note,
-            },
+            "quality_verification": quality_verification,
             **(
                 {"structural_parity_advisory": dict(self._last_structural_advisory)}
                 if isinstance(self._last_structural_advisory, Mapping)
@@ -4428,6 +4554,8 @@ class TranslationWorkflow:
             api_calls_total = sum(int(page.get("api_calls_count", 0) or 0) for _, page in page_rows)
             if semantic_rollup is not None:
                 api_calls_total += semantic_rollup["provider_dispatch_count"]
+            if gemini_sem_result is not None:
+                api_calls_total += int(getattr(gemini_sem_result, "api_calls_count", 0) or 0)
             backoff_wait_seconds_total = sum(
                 float(page.get("backoff_wait_seconds_total", 0.0) or 0.0) for _, page in page_rows
             )
@@ -5091,7 +5219,11 @@ class TranslationWorkflow:
             and self._ordinary_auto_layout_policy == frozen_automatic_layout_policy()
         )
         if self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL:
-            quality_review_policy = "gemini_structural_v1"
+            sem_policy = normalize_gemini_semantic_review_policy(
+                getattr(config, "gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+                default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+            )
+            quality_review_policy = f"gemini_structural_v1:semantic_{sem_policy}:v1"
         elif self._translation_protocol == "legal_blocks_v2":
             quality_review_policy = "legal_blocks_v2"
         elif semantic_eligible_preview:
@@ -5333,6 +5465,10 @@ class TranslationWorkflow:
             translation_model=config.translation_model,
             helper_thinking_level=config.helper_thinking_level,
             gemini_decisions_advisory_enabled=bool(config.gemini_decisions_advisory_enabled),
+            gemini_semantic_review_policy=normalize_gemini_semantic_review_policy(
+                getattr(config, "gemini_semantic_review_policy", DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY),
+                default=DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+            ),
             image_mode=config.image_mode,
             start_page=config.start_page,
             end_page=config.end_page,

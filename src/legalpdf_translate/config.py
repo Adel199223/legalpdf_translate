@@ -19,6 +19,24 @@ GEMINI_DECISIONS_MODEL: Final[str] = "gemini-decision-1"
 GEMINI_STORE: Final[bool] = False
 DEFAULT_GEMINI_THINKING_LEVEL: Final[str] = "xhigh"
 DEFAULT_GEMINI_HELPER_THINKING_LEVEL: Final[str] = "high"
+DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY: Final[str] = "standard"
+GEMINI_SEMANTIC_REVIEW_POLICIES: Final[tuple[str, ...]] = (
+    "standard",
+    "enhanced",
+    "maximum",
+    "fast_structural_only",
+)
+
+
+def normalize_gemini_semantic_review_policy(
+    value: object,
+    *,
+    default: str = DEFAULT_GEMINI_SEMANTIC_REVIEW_POLICY,
+) -> str:
+    cleaned = str(value or "").strip().lower()
+    if cleaned in GEMINI_SEMANTIC_REVIEW_POLICIES:
+        return cleaned
+    return default
 
 DEFAULT_REASONING_EFFORT: Final[str] = "high"
 RETRY_REASONING_EFFORT: Final[str] = "medium"

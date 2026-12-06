@@ -100,6 +100,7 @@ class RunConfig:
     translation_model: str | None = None
     helper_thinking_level: str = "high"
     gemini_decisions_advisory_enabled: bool = False
+    gemini_semantic_review_policy: str = "standard"
     budget_cap_usd: float | None = None
     cost_profile_id: str = "default_local"
     budget_on_exceed: BudgetExceedPolicy = BudgetExceedPolicy.WARN

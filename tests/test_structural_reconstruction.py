@@ -715,6 +715,41 @@ def test_assemble_structural_docx_multidoc_en_and_rtl_ar_form(tmp_path: Path) ->
         assert any(p.find(_qn("pPr")).find(_qn("bidi")) is not None for p in root.iter(_qn("p")) if p.find(_qn("pPr")) is not None)
 
 
+def _fake_semantic_response_json(response_format_name: str) -> str:
+    if response_format_name == "semantic_source_inventory_v1":
+        return json.dumps(
+            {
+                "critical_legal_facts": ["Notification order"],
+                "obligations_and_deadlines": [],
+                "negations_and_exceptions": [],
+                "dispositive_orders": ["Notify party"],
+                "parties_and_roles": [],
+                "dates_amounts_identifiers": [],
+                "enumerated_items": [],
+                "peripheral_items": [],
+                "source_legibility_ok": True,
+                "source_coverage_notes": [],
+            }
+        )
+    if response_format_name == "semantic_final_verify_v1":
+        return json.dumps(
+            {
+                "verified_clean": True,
+                "remaining_findings": [],
+                "manual_review_required": False,
+                "summary": "Verified clean",
+            }
+        )
+    return json.dumps(
+        {
+            "findings": [],
+            "patches": [],
+            "requires_manual_review": False,
+            "summary": "Verified clean",
+        }
+    )
+
+
 def test_workflow_gemini_structural_pipeline_resume_partial_rebuild_and_decisions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -731,9 +766,23 @@ def test_workflow_gemini_structural_pipeline_resume_partial_rebuild_and_decision
 
         def create_page_response(self, **kwargs):
             self.calls.append(kwargs)
+            rf_name = str((kwargs.get("response_format") or {}).get("name") or "")
+            if rf_name.startswith("semantic_"):
+                return ApiCallResult(
+                    raw_output=_fake_semantic_response_json(rf_name),
+                    usage={"input_tokens": 50, "output_tokens": 30, "reasoning_tokens": 5, "total_tokens": 85},
+                    response_id=f"gem-sem-{len(self.calls)}",
+                    response_status="completed",
+                    model="gemini-4-neon",
+                    effort=kwargs["effort"],
+                )
             prompt = kwargs["prompt_text"]
             page_num = 1 if "PAGE 1 OF" in prompt else 2
-            if len(self.calls) == 1:
+            if sum(
+                1
+                for c in self.calls
+                if str((c.get("response_format") or {}).get("name") or "") == "gemini_structural_v1"
+            ) == 1:
                 # Force attempt-1 PT language leak -> verify attempt-2 recovery fixes it!
                 bad = _sample_despacho_page_json(starts_here=True, continuation=False)
                 bad["regions"][1]["flow_items"][1]["runs"][0]["text"] = "Tribunal Judicial de Beja em 12 de janeiro de 2025."
@@ -801,15 +850,25 @@ def test_workflow_gemini_structural_pipeline_resume_partial_rebuild_and_decision
     summary = wf.run(config)
     assert summary.success, summary.error
     assert summary.output_docx is not None and summary.output_docx.is_file()
-    # Page 1 took 2 calls (leak retry), Page 2 took 1 call, both with high-detail images & response_format
-    assert len(client.calls) == 3
-    assert all("response_format" in c and c["image_data_url"] is not None and c["image_detail"] == "high" for c in client.calls)
+    # Page 1 took 2 primary calls (leak retry), Page 2 took 1 primary call, both with high-detail images & response_format, plus independent semantic verification calls
+    primary_calls = [
+        c for c in client.calls
+        if str((c.get("response_format") or {}).get("name") or "") == "gemini_structural_v1"
+    ]
+    semantic_calls = [
+        c for c in client.calls
+        if str((c.get("response_format") or {}).get("name") or "").startswith("semantic_")
+    ]
+    assert len(primary_calls) == 3
+    assert len(semantic_calls) >= 2
+    assert all("response_format" in c and c["image_data_url"] is not None and c["image_detail"] == "high" for c in primary_calls)
     assert any("Structural DOCX reconstruction summary" in str(c) for c in decision_calls)
     assert wf._last_structural_advisory is not None
     assert wf._last_structural_advisory["parity_triage"] == "aligned"
     assert summary.run_summary_path is not None
     summary_data = json.loads(summary.run_summary_path.read_text(encoding="utf-8"))
     assert summary_data["structural_parity_advisory"]["parity_triage"] == "aligned"
+    assert summary_data["quality_verification"]["semantic_review_status"] == "verification_completed"
 
     pages_dir = summary.run_dir / "pages"
     assert (pages_dir / "page_0001.structural.json").is_file()
@@ -826,13 +885,14 @@ def test_workflow_gemini_structural_pipeline_resume_partial_rebuild_and_decision
         assert "123/25.0T9BJA" in z.read("word/document.xml").decode("utf-8")
 
     # Resume with unchanged config makes zero additional API calls
+    calls_before_resume = len(client.calls)
     resumed = TranslationWorkflow(
         client=client,
         gui_settings={"translation_provider": "gemini"},
         accounting_policy=gemini_accounting_policy(),
     ).run(config)
     assert resumed.success
-    assert len(client.calls) == 3
+    assert len(client.calls) == calls_before_resume
 
 
 def test_gemini_structural_protocol_activates_for_browser_qt_and_cli(
@@ -857,9 +917,15 @@ def test_gemini_structural_protocol_activates_for_browser_qt_and_cli(
             super().__init__(api_key="fake-gem", model="gemini-4-neon", max_transport_retries=0)
 
         def create_page_response(self, **kwargs):
-            assert kwargs.get("response_format", {}).get("name") == "gemini_structural_v1"
+            rf_name = str((kwargs.get("response_format") or {}).get("name") or "")
+            assert rf_name == "gemini_structural_v1" or rf_name.startswith("semantic_")
+            raw_out = (
+                _fake_semantic_response_json(rf_name)
+                if rf_name.startswith("semantic_")
+                else json.dumps(_sample_citius_page_json())
+            )
             return ApiCallResult(
-                raw_output=json.dumps(_sample_citius_page_json()),
+                raw_output=raw_out,
                 usage={"input_tokens": 120, "output_tokens": 90, "reasoning_tokens": 20, "total_tokens": 230},
                 response_id="gem-caller-1",
                 response_status="completed",
@@ -2016,6 +2082,16 @@ def test_sig_stamp_dedup_justified_spacing_italic_footnote_and_vector_sig_cluste
             super().__init__(api_key="fake-key", model="gemini-4-neon", max_transport_retries=0)
 
         def create_page_response(self, **kwargs):
+            rf_name = str((kwargs.get("response_format") or {}).get("name") or "")
+            if rf_name.startswith("semantic_"):
+                return ApiCallResult(
+                    raw_output=_fake_semantic_response_json(rf_name),
+                    usage={"input_tokens": 30, "output_tokens": 20, "reasoning_tokens": 5, "total_tokens": 55},
+                    response_id="resp-sem-dedup-1",
+                    response_status="completed",
+                    model="gemini-4-neon",
+                    effort=kwargs["effort"],
+                )
             captured["prompt"] = kwargs["prompt_text"]
             payload = {
                 "schema_version": "gemini_structural_v1",
