@@ -477,3 +477,100 @@ def test_browser_presentation_js_and_zero_inner_html_safety() -> None:
     assert res["approvedComp"]["qualityReview"]["approved"] is True
     assert res["blockedCard"]["tone"] == "bad"
     assert "approve delivery" in res["gmailStep"]["title"].lower()
+
+
+def test_stale_ack_invalidation_clear_run_dirs_offline_bundle_and_row_update_gating(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from legalpdf_translate.checkpoint import build_run_paths, clear_run_dirs
+    from legalpdf_translate.gemini_structural_semantic_review import load_quality_review_acknowledgement
+    from legalpdf_translate.shadow_web.app import _OfflineTranslationJobs
+
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    out = tmp_path / "out"
+    out.mkdir()
+    paths = build_run_paths(out, pdf, TargetLang.AR)
+    paths.run_dir.mkdir(parents=True, exist_ok=True)
+    save_quality_review_acknowledgement(
+        paths.run_dir,
+        job_id="tx-old-1",
+        runtime_mode="shadow",
+        semantic_review_status="verification_failed",
+        critical_unresolved_count=1,
+        warning_ids=["qw_old"],
+    )
+    assert load_quality_review_acknowledgement(
+        paths.run_dir,
+        expected_status="verification_failed",
+        expected_critical_count=1,
+        expected_warning_ids=["qw_new"],
+    ) is None
+    assert load_quality_review_acknowledgement(
+        paths.run_dir,
+        expected_status="verification_failed",
+        expected_critical_count=1,
+        expected_warning_ids=["qw_old"],
+    ) is not None
+    clear_run_dirs(paths)
+    assert not (paths.run_dir / "quality_review_acknowledgement.json").exists()
+
+    with pytest.raises(ValueError, match="disabled"):
+        _OfflineTranslationJobs().acknowledge_quality_review(
+            job_id="x",
+            runtime_mode="shadow",
+            workspace_id="w",
+        )
+
+    with _build_test_client(tmp_path, monkeypatch) as client:
+        ctx = client.app.state.shadow_context
+        docx = _write_minimal_docx(tmp_path / "outputs" / "doc_row_blocked.docx")
+        _register_completed_blocked_job(ctx.translation_jobs, tmp_path=tmp_path, docx_path=docx, partial=False)
+        row_save = client.post(
+            "/api/translation/save-row",
+            json={
+                "mode": "shadow",
+                "workspace_id": "workspace-1",
+                "job_id": "tx-blocked-01",
+                "row_id": 999,
+                "form_values": {"case_number": "123/26.0TSTXX", "word_count": "50", "rate_per_word": "0.08"},
+            },
+        )
+        assert row_save.status_code == 422
+
+
+def test_qt_build_config_propagates_semantic_review_policy_and_resets_quality_state(tmp_path: Path) -> None:
+    from legalpdf_translate.qt_gui.app_window import QtMainWindow
+
+    src = tmp_path / "qt_src.pdf"
+    src.write_bytes(b"%PDF-1.4")
+    outdir = tmp_path / "qt_out"
+    outdir.mkdir()
+
+    fake = SimpleNamespace(
+        _defaults={"gemini_semantic_review_policy": "maximum"},
+        pdf_edit=SimpleNamespace(text=lambda: str(src)),
+        outdir_edit=SimpleNamespace(text=lambda: str(outdir)),
+        lang_combo=SimpleNamespace(currentText=lambda: "AR"),
+        effort_combo=SimpleNamespace(currentText=lambda: "high"),
+        effort_policy_combo=SimpleNamespace(currentText=lambda: "adaptive"),
+        images_combo=SimpleNamespace(currentText=lambda: "auto"),
+        ocr_mode_combo=SimpleNamespace(currentText=lambda: "auto"),
+        ocr_engine_combo=SimpleNamespace(currentText=lambda: "local_then_api"),
+        start_edit=SimpleNamespace(text=lambda: "1"),
+        end_edit=SimpleNamespace(text=lambda: ""),
+        max_edit=SimpleNamespace(text=lambda: ""),
+        workers_spin=SimpleNamespace(value=lambda: 1),
+        resume_check=SimpleNamespace(isChecked=lambda: False),
+        breaks_check=SimpleNamespace(isChecked=lambda: True),
+        keep_check=SimpleNamespace(isChecked=lambda: True),
+        context_file_edit=SimpleNamespace(text=lambda: ""),
+        context_text=SimpleNamespace(toPlainText=lambda: ""),
+        glossary_file_edit=SimpleNamespace(text=lambda: ""),
+        _selected_advisor_choice=lambda **_kw: (None, None),
+        _advisor_override_ocr_mode=None,
+        _advisor_override_image_mode=None,
+    )
+    cfg = QtMainWindow._build_config(fake)
+    assert cfg.gemini_semantic_review_policy == "maximum"

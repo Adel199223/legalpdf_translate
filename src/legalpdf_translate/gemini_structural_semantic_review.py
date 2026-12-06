@@ -227,8 +227,14 @@ def _parse_model_response(raw_output: str, model_cls: type[BaseModel]) -> BaseMo
     return model_cls.model_validate(obj)
 
 
-def _accumulate_usage(target: SemanticReviewRunResult, usage: Mapping[str, Any] | None) -> None:
-    target.api_calls_count += 1
+def _accumulate_usage(
+    target: SemanticReviewRunResult,
+    usage: Mapping[str, Any] | None,
+    *,
+    count_call: bool = True,
+) -> None:
+    if count_call:
+        target.api_calls_count += 1
     if not isinstance(usage, Mapping):
         return
     in_tok = int(usage.get("input_tokens", 0) or 0)
@@ -241,6 +247,18 @@ def _accumulate_usage(target: SemanticReviewRunResult, usage: Mapping[str, Any] 
     target.output_tokens += out_tok
     target.reasoning_tokens += reason_tok
     target.total_tokens += tot_tok
+
+
+def _accumulate_attempt_usages(
+    target: SemanticReviewRunResult,
+    attempt_usage: Any,
+    fallback_usage: Any,
+) -> None:
+    if isinstance(attempt_usage, Sequence) and not isinstance(attempt_usage, (str, bytes)) and len(attempt_usage) > 0:
+        for item in attempt_usage:
+            _accumulate_usage(target, item if isinstance(item, Mapping) else None, count_call=True)
+        return
+    _accumulate_usage(target, fallback_usage if isinstance(fallback_usage, Mapping) else None, count_call=True)
 
 
 def extract_structural_slots(doc: PageStructuralDocument) -> list[dict[str, str]]:
@@ -456,6 +474,7 @@ def assess_page_semantic_risk(
         "high_risk": bool(triggers),
         "triggers": triggers,
         "requires_image_grounding": requires_image_grounding,
+        "ocr_used": bool(ocr_used),
         "partial_ocr_suspect": partial_ocr,
         "sparse_source_text": len(unwrapped_source) < 40,
     }
@@ -728,17 +747,29 @@ def _call_semantic_stage(
     run_result: SemanticReviewRunResult,
 ) -> dict[str, Any]:
     with accounting_context(accountant, purpose=purpose, page_number=page_number):
-        response = client.create_page_response(
-            instructions=instructions,
-            prompt_text=prompt_text,
-            effort=effort,
-            image_data_url=image_data_url,
-            image_detail="high" if image_data_url else "auto",
-            response_format=response_format,
-            max_output_tokens=SEMANTIC_REVIEW_MAX_OUTPUT_TOKENS,
-            timeout_seconds=SEMANTIC_REVIEW_TIMEOUT_SECONDS,
-        )
-    _accumulate_usage(run_result, getattr(response, "usage", None))
+        try:
+            response = client.create_page_response(
+                instructions=instructions,
+                prompt_text=prompt_text,
+                effort=effort,
+                image_data_url=image_data_url,
+                image_detail="high" if image_data_url else "auto",
+                response_format=response_format,
+                max_output_tokens=SEMANTIC_REVIEW_MAX_OUTPUT_TOKENS,
+                timeout_seconds=SEMANTIC_REVIEW_TIMEOUT_SECONDS,
+            )
+        except ApiCallError as exc:
+            _accumulate_attempt_usages(
+                run_result,
+                getattr(exc, "attempt_usage", None),
+                getattr(exc, "usage", None),
+            )
+            raise
+    _accumulate_attempt_usages(
+        run_result,
+        getattr(response, "attempt_usage", None),
+        getattr(response, "usage", None),
+    )
     return {"raw_output": str(getattr(response, "raw_output", "") or "")}
 
 
@@ -912,8 +943,8 @@ def run_gemini_structural_semantic_review(
                     result.pages_verified += 1
                 continue
 
-        # Fail closed when OCR/scan evidence has insufficient source text and no image grounding.
-        if (risk["partial_ocr_suspect"] or risk["sparse_source_text"]) and image_data_url is None:
+        # Fail closed when OCR/scan evidence has insufficient source text or OCR route without image grounding.
+        if (risk["partial_ocr_suspect"] or risk["sparse_source_text"] or risk.get("ocr_used")) and image_data_url is None:
             result.pages_incomplete += 1
             warn = _normalize_warning(
                 {
@@ -1216,12 +1247,8 @@ def run_gemini_structural_semantic_review(
                 for w in page_warnings
             )
 
-            # Persist validated corrections unless Stage 3 flagged that the patch left critical errors unresolved.
-            s3_rejected_patch = bool(
-                s3_obj is not None
-                and not s3_obj.verified_clean
-                and any(rem.severity == "critical" for rem in s3_obj.remaining_findings)
-            )
+            # Persist validated corrections only when Stage 3 (if run) verified clean.
+            s3_rejected_patch = bool(s3_obj is not None and not s3_obj.verified_clean)
             if applied_patches and patched_validated and not s3_rejected_patch:
                 if not primary_backup_path.is_file():
                     primary_backup_path.write_text(primary_json_text, encoding="utf-8")
@@ -1243,6 +1270,28 @@ def run_gemini_structural_semantic_review(
                 result.pages_corrected += 1
                 page_status = "manual_review_required" if has_unresolved_serious else "verification_completed_with_corrections"
             else:
+                if primary_backup_path.is_file() and struct_path.is_file():
+                    try:
+                        current_struct_text = struct_path.read_text(encoding="utf-8")
+                    except OSError:
+                        current_struct_text = ""
+                    if current_struct_text != primary_json_text:
+                        src_evidence = (
+                            extract_source_structural_evidence(config.pdf_path, int(page_number) - 1)
+                            if str(config.pdf_path).lower().endswith(".pdf") and Path(config.pdf_path).exists()
+                            else extract_source_structural_evidence(config.pdf_path, 0)
+                        )
+                        from .gemini_structural_schema import flatten_structural_text
+
+                        save_page_structural_artifacts(
+                            run_dir=paths.run_dir,
+                            pages_dir=paths.pages_dir,
+                            page_number=int(page_number),
+                            evidence=src_evidence,
+                            document=primary_doc,
+                            flat_text=flatten_structural_text(primary_doc, unwrap_tokens=False),
+                            source_text=source_text,
+                        )
                 applied_patches = []
                 if has_unresolved_serious:
                     page_status = "manual_review_required"
@@ -1385,7 +1434,14 @@ def deduplicate_and_sort_warnings(warnings: Sequence[Mapping[str, Any]]) -> list
     return cleaned
 
 
-def load_quality_review_acknowledgement(run_dir: Path | None) -> dict[str, Any] | None:
+def load_quality_review_acknowledgement(
+    run_dir: Path | None,
+    *,
+    expected_status: str | None = None,
+    expected_critical_count: int | None = None,
+    expected_warning_ids: Sequence[str] | None = None,
+    expected_job_id: str | None = None,
+) -> dict[str, Any] | None:
     if run_dir is None:
         return None
     ack_path = Path(run_dir).expanduser().resolve() / QUALITY_ACK_FILENAME
@@ -1395,7 +1451,33 @@ def load_quality_review_acknowledgement(run_dir: Path | None) -> dict[str, Any] 
         payload = json.loads(ack_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    return payload if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("schema_version") != QUALITY_VERIFICATION_SCHEMA_VERSION:
+        return None
+    if expected_status is not None and str(expected_status or "").strip():
+        if str(payload.get("semantic_review_status") or "").strip() != str(expected_status).strip():
+            return None
+    if expected_critical_count is not None:
+        try:
+            recorded_crit = int(payload.get("critical_unresolved_count", -1))
+        except (TypeError, ValueError):
+            return None
+        if recorded_crit != int(expected_critical_count):
+            return None
+    if expected_warning_ids is not None:
+        expected_sorted = sorted(str(w) for w in expected_warning_ids if str(w or "").strip())
+        raw_ids = payload.get("warning_ids")
+        if not isinstance(raw_ids, list):
+            return None
+        recorded_sorted = sorted(str(w) for w in raw_ids if str(w or "").strip())
+        if recorded_sorted != expected_sorted:
+            return None
+    if expected_job_id is not None and str(expected_job_id or "").strip():
+        recorded_job_id = str(payload.get("job_id") or "").strip()
+        if recorded_job_id and recorded_job_id != str(expected_job_id).strip():
+            return None
+    return payload
 
 
 def save_quality_review_acknowledgement(
@@ -1563,7 +1645,17 @@ def build_quality_verification_payload(
         or semantic_status in {"manual_review_required", "failed", "skipped_page_limit", "verification_failed", "verification_incomplete", "recovery_only_partial"}
     )
 
-    ack = load_quality_review_acknowledgement(run_dir)
+    expected_warn_ids = [
+        str(w.get("warning_id") or "")
+        for w in deduped_warnings
+        if isinstance(w, Mapping) and str(w.get("warning_id") or "").strip()
+    ]
+    ack = load_quality_review_acknowledgement(
+        run_dir,
+        expected_status=semantic_status,
+        expected_critical_count=critical_unresolved,
+        expected_warning_ids=expected_warn_ids,
+    )
     manual_approval_recorded = bool(
         ack is not None and normalized_run_status == "completed"
     )

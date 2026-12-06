@@ -196,7 +196,9 @@ def test_workflow_keeps_existing_two_page_call_sites_and_no_experimental_policy_
          "image_data_url": "image_data_url", "image_detail": "str(page_metadata['image_detail'] or 'low')",
          "timeout_seconds": "attempt1_timeout"},
         {"instructions": "instructions", "prompt_text": "retry_prompt", "effort": "retry_effort.value",
-         "image_data_url": "None", "timeout_seconds": "remaining_retry_budget"},
+         "image_data_url": "image_data_url if should_attach_retry_image else None",
+         None: "{'image_detail': image_detail} if should_attach_retry_image and image_detail else {}",
+         "timeout_seconds": "remaining_retry_budget"},
     ]
 
 

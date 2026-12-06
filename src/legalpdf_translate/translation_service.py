@@ -749,12 +749,24 @@ def _load_quality_verification_payload(
     qv_raw = payload.get("quality_verification")
     qv = dict(qv_raw) if isinstance(qv_raw, Mapping) else {}
     resolved_run_dir = run_dir or (summary_path.parent if summary_path is not None else None)
-    ack = load_quality_review_acknowledgement(resolved_run_dir)
     normalized_status = str(run_status or payload.get("run_status") or "").strip().lower()
+    expected_warn_ids = [
+        str(w.get("warning_id") or "")
+        for w in (qv.get("warnings") or [])
+        if isinstance(w, Mapping) and str(w.get("warning_id") or "").strip()
+    ]
+    ack = load_quality_review_acknowledgement(
+        resolved_run_dir,
+        expected_status=str(qv.get("semantic_review_status") or "") or None,
+        expected_critical_count=int(qv["critical_unresolved_count"]) if "critical_unresolved_count" in qv else None,
+        expected_warning_ids=expected_warn_ids if qv else None,
+    )
     if ack is not None and normalized_status == "completed":
         qv["manual_approval_recorded"] = True
         qv["manual_approval"] = ack
         qv["delivery_ready"] = True
+    elif not qv.get("manual_approval_recorded"):
+        qv.pop("manual_approval", None)
     return qv
 
 
@@ -1078,7 +1090,18 @@ def require_translation_delivery_ready(job: Mapping[str, Any]) -> Path:
         run_dir_raw = str(result.get("run_dir") or "").strip()
         if run_dir_raw:
             run_dir = Path(run_dir_raw).expanduser().resolve()
-    ack = load_quality_review_acknowledgement(run_dir)
+    expected_warn_ids = [
+        str(w.get("warning_id") or "")
+        for w in (qv.get("warnings") or [])
+        if isinstance(w, Mapping) and str(w.get("warning_id") or "").strip()
+    ]
+    ack = load_quality_review_acknowledgement(
+        run_dir,
+        expected_status=str(qv.get("semantic_review_status") or "") or None,
+        expected_critical_count=int(qv["critical_unresolved_count"]) if "critical_unresolved_count" in qv else None,
+        expected_warning_ids=expected_warn_ids if qv else None,
+        expected_job_id=str(job.get("job_id") or "") or None,
+    )
     if ack is not None and not qv.get("manual_approval_recorded"):
         qv["manual_approval_recorded"] = True
         qv["manual_approval"] = ack

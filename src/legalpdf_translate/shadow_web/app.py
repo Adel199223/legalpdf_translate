@@ -1354,6 +1354,7 @@ class _OfflineTranslationJobs:
     resume_job = _blocked
     rebuild_job = _blocked
     generate_run_report = _blocked
+    acknowledge_quality_review = _blocked
 
     def cancel_job(self, **_kwargs: Any) -> bool:
         return False
@@ -3688,6 +3689,17 @@ def create_shadow_app(
                 workspace_id=target.workspace_id,
                 reviewer_note=str(payload.get("reviewer_note") or ""),
             )
+            verified_delivery = None
+            if job.get("status") == "completed" and (
+                job.get("job_kind") == "translate"
+                or (
+                    job.get("job_kind") == "rebuild"
+                    and job.get("result", {}).get("automatic_layout", {}).get("status") == "automatic_unreviewed"
+                )
+            ):
+                manager = ordinary_layouts.manager_for(request, target.mode, target.workspace_id)
+                job, verified_delivery = delivery_job_snapshot(manager, job)
+            job = refresh_completed_translation_metrics(job, verified_delivery=verified_delivery)
         except ValueError as exc:
             status_code = 404 if "not found" in str(exc).lower() else 422
             return _validation_error_response(context, target, message=str(exc), status_code=status_code)
@@ -3787,11 +3799,7 @@ def create_shadow_app(
                 job, verified_delivery = delivery_job_snapshot(ordinary_layouts.manager_for(request, target.mode, target.workspace_id), job,
                     mutation=True, baseline_id=payload.get("baseline_id"),
                     expected_delivery_generation=payload.get("expected_delivery_generation"))
-            word_count_docx = (
-                require_translation_delivery_ready(job)
-                if (job is not None and row_id in (None, ""))
-                else (translation_job_docx_path(job) if job is not None else None)
-            )
+            word_count_docx = require_translation_delivery_ready(job) if job is not None else None
             response = save_translation_row(
                 settings_path=target.data_paths.settings_path,
                 job_log_db_path=target.data_paths.job_log_db_path,

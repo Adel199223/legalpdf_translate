@@ -17,7 +17,7 @@ import re
 import stat
 import sys
 
-from .checkpoint import build_run_paths, load_run_state, settings_fingerprint
+from .checkpoint import build_run_paths, load_run_state, settings_fingerprint, strip_checkpoint_v2_compat_fields
 from .run_docx_formatting import (OPERATOR_REVIEW_PROFILE, STRICT_REVIEW_PROFILE,
                                  prepare_run_docx_formatting)
 from .run_workspace_lock import RunWorkspaceBusy, run_workspace_slot
@@ -188,10 +188,11 @@ def _saved_run(root):
         page_breaks=settings["page_breaks"], strip_bidi_controls=settings["strip_bidi_controls"],
         keep_intermediates=settings["keep_intermediates"])
     ordinary_identity = _ordinary_settings_identity(settings, state, root, source)
+    core_settings = strip_checkpoint_v2_compat_fields(settings)
     restored = settings_fingerprint(config, ordinary_source_review=ordinary_identity)
-    if ordinary_identity is not None and set(settings) != set(restored):
+    if ordinary_identity is not None and set(core_settings) != set(restored):
         _fail("saved_settings_not_reconstructable")
-    if any(key not in settings or settings[key] != value for key, value in restored.items()):
+    if any(key not in core_settings or core_settings[key] != value for key, value in restored.items()):
         _fail("saved_settings_not_reconstructable")
     paths = build_run_paths(output, source, config.target_lang, run_started_at=state.run_started_at)
     if paths.run_dir != root:

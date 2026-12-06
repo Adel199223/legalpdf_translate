@@ -1425,6 +1425,7 @@ async function approveQualityReviewForCurrentJob() {
   const updatedJob = payload?.normalized_payload?.job;
   if (updatedJob && updatedJob.job_id) {
     renderTranslationJob(updatedJob);
+    await refreshCurrentTranslationMetrics();
   }
   window.dispatchEvent(new CustomEvent("legalpdf:translation-state-changed"));
 }

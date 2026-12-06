@@ -22,7 +22,7 @@ import uuid
 
 from PIL import Image
 
-from .checkpoint import build_run_paths, load_run_state, settings_fingerprint
+from .checkpoint import build_run_paths, load_run_state, settings_fingerprint, strip_checkpoint_v2_compat_fields
 from .formatting_support import formatting_fingerprint
 from .ordinary_reviewed_source import OrdinaryReviewedSourceContext
 from .reviewed_formatting import (
@@ -289,7 +289,8 @@ class OrdinaryFormattingReviewService:
             _fail("checkpoint_changed")
         if (Path(state.run_dir_abs).resolve() != self.run_dir.resolve()
                 or Path(state.pdf_path).resolve() != self._config.pdf_path
-                or state.lang != self._owner["target_lang"] or state.settings != self._owner["settings"]):
+                or state.lang != self._owner["target_lang"]
+                or strip_checkpoint_v2_compat_fields(state.settings) != self._owner["settings"]):
             _fail("saved_owner_changed")
         notices = []
         if state.run_status == "running":

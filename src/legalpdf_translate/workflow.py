@@ -1128,11 +1128,20 @@ class TranslationWorkflow:
             selected_pages=selected_pages,
             selected_pages_count=selection_page_count,
         )
-        if semantic_recipe is not None and "semantic_review_model_policy" in semantic_recipe:
-            self._budget_pre_run_packet.update(estimated_cost_usd=None, estimation_status="unavailable",
+        if (
+            (semantic_recipe is not None and "semantic_review_model_policy" in semantic_recipe)
+            or (
+                self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL
+                and normalize_gemini_semantic_review_policy(config.gemini_semantic_review_policy) != "fast_structural_only"
+            )
+        ):
+            self._budget_pre_run_packet.update(
+                estimated_cost_usd=None,
+                estimation_status="unavailable",
                 estimation_reason="semantic_review_not_forecast",
-                pricing_explanation="The primary-only forecast excludes three-stage semantic review. "
-                    "Native dispatch accounting measures the full bill.")
+                pricing_explanation="The primary-only forecast excludes semantic review. "
+                "Native dispatch accounting measures the full bill.",
+            )
         self._cost_estimation_status = str(self._budget_pre_run_packet.get("estimation_status", "unavailable") or "unavailable")
         pre_run_estimated_cost = self._budget_pre_run_packet.get("estimated_cost_usd")
         if isinstance(pre_run_estimated_cost, (int, float)):
@@ -4958,6 +4967,8 @@ class TranslationWorkflow:
     ) -> tuple[bool, str]:
         if self._ordinary_auto_layout_policy and config.image_mode == ImageMode.OFF:
             return False, "image_mode_off"
+        if self._ordinary_auto_layout_policy and self._structured_run is None:
+            return True, "ordinary_full_page_visual_source"
         if force_visual_grounding:
             return True, "visual_recovery_required"
         if config.image_mode == ImageMode.OFF:
@@ -4966,8 +4977,6 @@ class TranslationWorkflow:
             return True, "image_mode_always"
         if self._translation_protocol == GEMINI_STRUCTURAL_PROTOCOL and config.image_mode != ImageMode.OFF:
             return True, "structural_full_page_visual"
-        if self._ordinary_auto_layout_policy and self._structured_run is None:
-            return True, "ordinary_full_page_visual_source"
 
         ocr_used = ocr_chars > 0
         ocr_text_usable = ocr_used and self._is_usable_source_text(source_text)

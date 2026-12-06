@@ -608,3 +608,143 @@ def test_provenance_cache_reuse_and_invalidation_on_glossary_change(
     )
     assert res3.status == "verification_completed"
     assert res3.api_calls_count == 1
+
+
+def test_stage3_empty_findings_unverified_rejects_patch_and_restores_backup(tmp_path: Path) -> None:
+    source_text = "Processo 123/26.0TSTXX em Testville com texto suficiente para passar a validação estrutural da página inteira sem erro."
+    pdf = tmp_path / "src.pdf"
+    _create_pdf(pdf, [source_text])
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    run_dir = outdir / "src_AR_run"
+    pages_dir = run_dir / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    body_text = "الملف [[123/26.0TSTXX]] في [[Testville]] مع نص إضافي كافٍ لقبول الصفحة."
+    (pages_dir / "page_0001.structural.json").write_text(
+        json.dumps(_structural_payload([body_text], lang="AR"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (pages_dir / "page_0001.txt").write_text(body_text, encoding="utf-8")
+    (pages_dir / "page_0001.source.txt").write_text(source_text, encoding="utf-8")
+    primary_before = (pages_dir / "page_0001.structural.json").read_text(encoding="utf-8")
+
+    class _Stage3RejectClient:
+        def create_page_response(self, *, response_format=None, **_kw):
+            name = (response_format or {}).get("name")
+            if name == "semantic_source_inventory_v1":
+                raw = json.dumps({"critical_legal_facts": ["Fact"], "source_legibility_ok": True})
+            elif name == "semantic_comparison_v1":
+                raw = json.dumps(
+                    {
+                        "verified_clean": False,
+                        "findings": [
+                            {
+                                "severity": "critical",
+                                "category": "meaning_distortion",
+                                "slot_id": "r0.flow[0]",
+                                "title": "Omission",
+                                "message": "Missing deadline clause.",
+                            }
+                        ],
+                        "patches": [
+                            {
+                                "slot_id": "r0.flow[0]",
+                                "corrected_text": "الملف [[123/26.0TSTXX]] في [[Testville]] مع أجل جديد.",
+                                "reason": "Add missing clause",
+                                "finding_index": 0,
+                            }
+                        ],
+                        "requires_manual_review": False,
+                        "summary": "Patched.",
+                    }
+                )
+            else:
+                raw = json.dumps(
+                    {
+                        "verified_clean": False,
+                        "remaining_findings": [],
+                        "manual_review_required": True,
+                        "summary": "Verifier did not clear page despite empty findings list.",
+                    }
+                )
+            return SimpleNamespace(raw_output=raw, usage={"input_tokens": 50, "output_tokens": 20})
+
+    cfg = RunConfig(pdf_path=pdf, output_dir=outdir, target_lang=TargetLang.AR, gemini_semantic_review_policy="enhanced")
+    res = gssr.run_gemini_structural_semantic_review(
+        client=_Stage3RejectClient(),
+        config=cfg,
+        paths=SimpleNamespace(run_dir=run_dir, pages_dir=pages_dir),
+        run_state=SimpleNamespace(pages={"1": {"status": "done", "visual_ink_row_ratio": 0.1}}),
+        selected_pages=[1],
+    )
+    assert res.corrections_applied_count == 0
+    assert res.pages_corrected == 0
+    assert res.status == "manual_review_required"
+    assert (pages_dir / "page_0001.structural.json").read_text(encoding="utf-8") == primary_before
+
+
+def test_ocr_used_without_image_and_error_usage_accounting(tmp_path: Path) -> None:
+    pdf = tmp_path / "missing_ocr.pdf"
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    run_dir = outdir / "ocr_AR_run"
+    pages_dir = run_dir / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    src1 = "Texto extraído por OCR com mais de quarenta caracteres no processo 123/26.0TSTXX em Testville."
+    body1 = "نص مترجم للملف [[123/26.0TSTXX]] في [[Testville]]."
+    (pages_dir / "page_0001.structural.json").write_text(
+        json.dumps(_structural_payload([body1], lang="AR"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (pages_dir / "page_0001.txt").write_text(body1, encoding="utf-8")
+    (pages_dir / "page_0001.source.txt").write_text(src1, encoding="utf-8")
+
+    class _NoCallClient:
+        def create_page_response(self, **_kw):
+            raise AssertionError("No API call expected when OCR image is unavailable")
+
+    cfg = RunConfig(pdf_path=pdf, output_dir=outdir, target_lang=TargetLang.AR, gemini_semantic_review_policy="standard")
+    res = gssr.run_gemini_structural_semantic_review(
+        client=_NoCallClient(),
+        config=cfg,
+        paths=SimpleNamespace(run_dir=run_dir, pages_dir=pages_dir),
+        run_state=SimpleNamespace(pages={"1": {"status": "done", "ocr_used": True, "ocr_partial_coverage_suspect": False}}),
+        selected_pages=[1],
+    )
+    assert res.status == "verification_incomplete"
+    assert res.pages_incomplete == 1
+
+    # ApiCallError carrying attempt_usage accumulates tokens even on failure
+    class _UsageErrorClient:
+        def create_page_response(self, **_kw):
+            err = ApiCallError(
+                "timeout after partial retry",
+                status_code=504,
+                exception_class="TimeoutError",
+                transport_retries_count=1,
+                last_backoff_seconds=0.1,
+                total_backoff_seconds=0.1,
+                rate_limit_hit=False,
+            )
+            err.attempt_usage = [{"input_tokens": 110, "output_tokens": 25}, {"input_tokens": 120, "output_tokens": 0}]
+            raise err
+
+    src2 = "Comunicação judicial digital ordinária no processo 123/26.0TSTXX sem OCR em Testville com conteúdo extenso."
+    body2 = "إخطار رقمي في الملف [[123/26.0TSTXX]] في [[Testville]]."
+    (pages_dir / "page_0002.structural.json").write_text(
+        json.dumps(_structural_payload([body2], lang="AR"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (pages_dir / "page_0002.txt").write_text(body2, encoding="utf-8")
+    (pages_dir / "page_0002.source.txt").write_text(src2, encoding="utf-8")
+    res_err = gssr.run_gemini_structural_semantic_review(
+        client=_UsageErrorClient(),
+        config=cfg,
+        paths=SimpleNamespace(run_dir=run_dir, pages_dir=pages_dir),
+        run_state=SimpleNamespace(pages={"2": {"status": "done", "ocr_used": False}}),
+        selected_pages=[2],
+    )
+    assert res_err.status == "verification_failed"
+    assert res_err.api_calls_count == 2
+    assert res_err.input_tokens == 230
+    assert res_err.output_tokens == 25
