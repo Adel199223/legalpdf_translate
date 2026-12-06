@@ -21,6 +21,10 @@ Use this skill automatically whenever the user asks (in plain natural language o
 - `"Prepare both fee requests with shared transport"` → run `honorarios-intake` for both inputs → Clarification Gate → `honorarios-prepare -- --intake <a.json> <b.json> --email-grouping shared_visit` → record ops for all handoffs → push `ops,pending,deliverables` → unlock & clean.
 - `"Show me the fee requests I prepared yesterday"` / history check → **read-only fast path**: `drive-pull --state-only` + `hydrate` (no lock push needed) → inspect hydrated `gmail-draft-log.json` / `duplicate-index.json` / `job_log.sqlite3` filtered cleanly.
 - `"Get / show the PDF/DOCX I generated earlier"` → `drive-pull --subfolders deliverables` (or list Drive `deliverables/`).
+- `"I saved the Gmail draft for case <X> (not sent yet)"` → lock + `hydrate` → `honorarios-mark-status --ops-dir /tmp/legalpdf_drive/ops -- --case-number "<X>" --stage drafted` → `drive-push --subfolders ops` → unlock & clean.
+- `"I manually sent the fee request for case <X> through Gmail today"` (explicit user confirmation ONLY) → lock + `hydrate` → `honorarios-mark-status --ops-dir /tmp/legalpdf_drive/ops -- --case-number "<X>" --stage manual_sent --user-confirmed-sent [--sent-date YYYY-MM-DD]` → `drive-push --subfolders ops` → unlock & clean.
+- **PDF upload constraint on Android:** Antigravity Remote Mode chat `+` rejects `.pdf` attachments, so instruct users to save/upload PDFs into **Google Drive → `LegalPDF-Cloud-Ops/inbox/`** first and send text naming the file.
+- **Never delete unreconciled deliverables:** Never delete files from `LegalPDF-Cloud-Ops/deliverables/` or `ops/` before return reconciliation into Windows completes.
 
 ## 1. Mode Separation (CRITICAL)
 
@@ -130,8 +134,23 @@ Preserve `interprete_canonical_v1`, accounting/transport rules, clarification ga
      -- --payload <prepared.draft.json> --delivery-stage generated
    "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders ops,pending,deliverables
    ```
-5. **Gmail Draft Safety**:
+5. **Gmail Draft Safety & Explicit Manual Delivery Status Updates**:
    - Provide copy-ready `to`, `subject`, `body`, and downloadable PDF path/Drive location for the Android Gmail app (`send_allowed: false` is immutable).
+   - **Never infer that an email was sent** after preparing a PDF or handing off draft text. Record newly prepared requests strictly as `generated` (or `drafted` / `submitted`).
+   - Only when the user **explicitly confirms** in chat that they already manually sent the email through Gmail (or saved an unsent draft), run `honorarios-mark-status` and push `ops`:
+     ```bash
+     # Mark unsent Gmail draft saved:
+     "$CLOUD_PY" tooling/legalpdf_cloud_ops.py honorarios-mark-status \
+       --runtime-dir /tmp/legalpdf_cloud_session \
+       --ops-dir /tmp/legalpdf_drive/ops \
+       -- --case-number "<case_number>" --stage drafted
+     # Mark sent ONLY after explicit user confirmation:
+     "$CLOUD_PY" tooling/legalpdf_cloud_ops.py honorarios-mark-status \
+       --runtime-dir /tmp/legalpdf_cloud_session \
+       --ops-dir /tmp/legalpdf_drive/ops \
+       -- --case-number "<case_number>" --stage manual_sent --user-confirmed-sent [--sent-date YYYY-MM-DD]
+     "$CLOUD_PY" tooling/legalpdf_cloud_ops.py drive-push --local-root /tmp/legalpdf_drive --subfolders ops
+     ```
    - Never report the operation as persisted until `drive-push` completes with `"persisted": true`.
 6. **Unlock & Cleanup** (run even if an operation stops cleanly):
    ```bash

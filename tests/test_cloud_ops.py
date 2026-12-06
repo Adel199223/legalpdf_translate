@@ -1163,3 +1163,197 @@ def test_synthetic_vs_production_isolation_blocks_contamination(tmp_path: Path) 
     assert blocked["status"] == "conflict"
     assert blocked["applied"] is False
     assert any("synthetic test operation" in msg for msg in blocked["conflicts"])
+
+
+def test_honorarios_manual_sent_status_update_persists_and_reconciles_safely(tmp_path: Path) -> None:
+    honorarios_repo = resolve_honorarios_repo_root()
+    assert honorarios_repo is not None
+    key = generate_trip_key()
+    snap = tmp_path / "snap.lpdfcld"
+    export_snapshot(output_path=snap, key_material=key, synthetic_test=True, honorarios_root=honorarios_repo)
+
+    ops_dir = tmp_path / "ops"
+    pending_dir = tmp_path / "pending"
+    deliverables_dir = tmp_path / "deliverables"
+    rt1 = tmp_path / "rt1"
+    hydrate_session(
+        runtime_dir=rt1,
+        snapshot_path=snap,
+        ops_dir=ops_dir,
+        pending_dir=pending_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+
+    intake_json = tmp_path / "intake.json"
+    intake_json.write_text(
+        json.dumps(
+            {
+                "case_number": "117/26.0SYNTH",
+                "service_date": "2026-11-10",
+                "service_date_source": "user_confirmed",
+                "addressee": "Exmo. Sr. Procurador da República\nExample Court",
+                "payment_entity": "Example Court",
+                "service_entity": "Example Court",
+                "service_entity_type": "court",
+                "entities_differ": False,
+                "service_place": "Example Court",
+                "claim_interpreting": True,
+                "claim_transport": False,
+                "closing_city": "Example City",
+                "closing_date": "2026-11-11",
+                "recipient_email": "court@" + "tribunais.org.pt",
+            }
+        ),
+        encoding="utf-8",
+    )
+    prep = run_cloud_honorarios(
+        subcommand="prepare",
+        runtime_dir=rt1,
+        cli_args=["--intake", str(intake_json)],
+        pending_dir=pending_dir,
+        deliverables_dir=deliverables_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    rec = run_cloud_honorarios(
+        subcommand="record-cloud-op",
+        runtime_dir=rt1,
+        cli_args=["--payload", prep["handoffs"][0]["payload_path"], "--delivery-stage", "generated"],
+        ops_dir=ops_dir,
+        pending_dir=pending_dir,
+        deliverables_dir=deliverables_dir,
+        pending_operation_id=prep["pending_operation_id"],
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    assert rec["cloud_delivery_stage"] == "generated"
+
+    # Never infer sent without explicit --user-confirmed-sent
+    with pytest.raises(CloudOpsError, match="--user-confirmed-sent"):
+        run_cloud_honorarios(
+            subcommand="mark-delivery-status",
+            runtime_dir=rt1,
+            cli_args=["--case-number", "117/26.0SYNTH", "--stage", "manual_sent"],
+            ops_dir=ops_dir,
+            key_material=key,
+            honorarios_repo=honorarios_repo,
+        )
+
+    # Mark drafted first (stays unsent), then explicit user-confirmed manual_sent
+    upd_draft = run_cloud_honorarios(
+        subcommand="mark-delivery-status",
+        runtime_dir=rt1,
+        cli_args=["--case-number", "117/26.0SYNTH", "--stage", "drafted"],
+        ops_dir=ops_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    assert upd_draft["cloud_delivery_stage"] == "drafted"
+    assert upd_draft["ledger_status"] == "active"
+
+    upd_sent = run_cloud_honorarios(
+        subcommand="mark-delivery-status",
+        runtime_dir=rt1,
+        cli_args=[
+            "--case-number",
+            "117/26.0SYNTH",
+            "--stage",
+            "manual_sent",
+            "--user-confirmed-sent",
+            "--sent-date",
+            "2026-11-12",
+        ],
+        ops_dir=ops_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    assert upd_sent["cloud_delivery_stage"] == "manual_sent"
+    assert upd_sent["ledger_status"] == "sent"
+    assert upd_sent["user_confirmed_sent"] is True
+
+    # Fresh session hydrates updated sent status cleanly
+    rt2 = tmp_path / "rt2"
+    hyd2 = hydrate_session(
+        runtime_dir=rt2,
+        snapshot_path=snap,
+        ops_dir=ops_dir,
+        key_material=key,
+        honorarios_repo=honorarios_repo,
+    )
+    assert hyd2["ops_replayed"] == 3
+    rt2_log = json.loads((rt2 / "honorarios" / "data" / "gmail-draft-log.json").read_text(encoding="utf-8"))
+    assert len(rt2_log) == 1
+    assert rt2_log[0]["status"] == "sent"
+    assert rt2_log[0]["sent_date"] == "2026-11-12"
+
+    # Tampered manual_sent op without user_confirmed_sent=True fails reconcile-return closed
+    spoof_path = ops_dir / "op_99999999T000000Z_hon-spoof.lpdfop"
+    spoof_path.write_bytes(
+        cloud_ops.encrypt_blob(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "operation_id": "hon-spoof",
+                    "created_at": "2026-11-12T10:00:00Z",
+                    "module": "honorarios",
+                    "action": "status_update",
+                    "cloud_delivery_stage": "manual_sent",
+                    "user_confirmed_sent": False,
+                    "duplicate_index_entries": [],
+                    "draft_log_entries": [],
+                    "deliverables": [],
+                }
+            ).encode("utf-8"),
+            magic=OP_MAGIC,
+            key_material=key,
+        )
+    )
+    conflict = reconcile_return(
+        ops_dir=ops_dir,
+        key_material=key,
+        translate_appdata_dir=tmp_path / "win_t",
+        honorarios_root=tmp_path / "win_h",
+        deliverables_dir=deliverables_dir,
+        apply=True,
+        honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
+    )
+    assert conflict["status"] == "conflict"
+    spoof_path.unlink()
+
+    # Clean reconcile applies into Windows ledgers preserving sent status and zero duplicates on repeat
+    win_h = tmp_path / "win_h"
+    (win_h / "data").mkdir(parents=True)
+    (win_h / "data" / "duplicate-index.json").write_text("[]", encoding="utf-8")
+    (win_h / "data" / "gmail-draft-log.json").write_text("[]", encoding="utf-8")
+    applied = reconcile_return(
+        ops_dir=ops_dir,
+        key_material=key,
+        translate_appdata_dir=tmp_path / "win_t",
+        honorarios_root=win_h,
+        deliverables_dir=deliverables_dir,
+        deliverables_dest=tmp_path / "win_deliv",
+        apply=True,
+        honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
+    )
+    assert applied["status"] == "applied"
+    win_log = json.loads((win_h / "data" / "gmail-draft-log.json").read_text(encoding="utf-8"))
+    assert len(win_log) == 1
+    assert win_log[0]["status"] == "sent"
+    assert win_log[0]["sent_date"] == "2026-11-12"
+
+    repeat = reconcile_return(
+        ops_dir=ops_dir,
+        key_material=key,
+        translate_appdata_dir=tmp_path / "win_t",
+        honorarios_root=win_h,
+        deliverables_dir=deliverables_dir,
+        deliverables_dest=tmp_path / "win_deliv",
+        apply=True,
+        honorarios_repo=honorarios_repo,
+        allow_synthetic=True,
+    )
+    assert repeat["pending_ops"] == 0
+    assert len(json.loads((win_h / "data" / "gmail-draft-log.json").read_text(encoding="utf-8"))) == 1

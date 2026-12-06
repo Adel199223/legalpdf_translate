@@ -1495,6 +1495,33 @@ def run_cloud_honorarios(
             )
         result["operation_id"] = op_id
         result["op_record_path"] = str(op_path)
+    if subcommand == "mark-delivery-status" and result.get("status") == "updated" and ops_dir is not None:
+        if not key_material:
+            raise CloudOpsError("key_material is required when recording Honorários status updates.")
+        stage = str(result.get("cloud_delivery_stage") or "").strip().lower()
+        if stage == "sent" or stage not in {"prepared", "drafted", "submitted", "manual_sent"}:
+            raise CloudOpsError(f"Unsupported or forbidden cloud delivery stage '{stage}' during status update.")
+        if stage == "manual_sent" and result.get("user_confirmed_sent") is not True:
+            raise CloudOpsError("Cannot persist manual_sent operation without explicit user confirmation.")
+        op_id = f"hon-{_utc_stamp()}-{secrets.token_hex(4)}"
+        op_payload = {
+            "schema_version": 1,
+            "operation_id": op_id,
+            "created_at": _utc_now_iso(),
+            "module": "honorarios",
+            "action": "status_update",
+            "synthetic_test": _runtime_is_synthetic(root),
+            "cloud_delivery_stage": stage,
+            "user_confirmed_sent": bool(result.get("user_confirmed_sent")),
+            "draft_id": result["draft_id"],
+            "message_id": result["message_id"],
+            "duplicate_index_entries": result.get("duplicate_index_entries") or [],
+            "draft_log_entries": result.get("draft_log_entries") or [],
+            "deliverables": [],
+        }
+        op_path = _write_op_record(ops_dir.expanduser().resolve(), op_payload, key_material=key_material)
+        result["operation_id"] = op_id
+        result["op_record_path"] = str(op_path)
     return result
 
 
@@ -2021,8 +2048,16 @@ def reconcile_return(
             pending_translate_rows.append(row)
 
         elif payload["module"] == "honorarios":
-            if str(payload.get("cloud_delivery_stage") or "").strip().lower() == "sent":
+            stage = str(payload.get("cloud_delivery_stage") or "").strip().lower()
+            if stage == "sent":
                 conflicts.append(f"Operation {op_id} illegally claims cloud_delivery_stage='sent'.")
+                continue
+            if stage == "manual_sent" and not (
+                payload.get("action") == "status_update" and payload.get("user_confirmed_sent") is True
+            ):
+                conflicts.append(
+                    f"Operation {op_id} claims cloud_delivery_stage='manual_sent' without explicit user confirmation."
+                )
                 continue
             resolved_deliverables = deliverables_dir.expanduser().resolve() if deliverables_dir else None
             for d_entry in payload.get("deliverables") or []:
@@ -2222,7 +2257,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--workers", type=int, default=None)
     p_tr.add_argument("--render-preview", action="store_true")
 
-    for cmd_name in ("honorarios-status", "honorarios-intake", "honorarios-review", "honorarios-prepare", "honorarios-record"):
+    for cmd_name in (
+        "honorarios-status",
+        "honorarios-intake",
+        "honorarios-review",
+        "honorarios-prepare",
+        "honorarios-record",
+        "honorarios-mark-status",
+    ):
         p_h = sub.add_parser(cmd_name, help=f"Run Honorários `{cmd_name}` against hydrated runtime.")
         p_h.add_argument("--runtime-dir", type=Path, required=True)
         p_h.add_argument("--ops-dir", type=Path, default=None)
@@ -2355,10 +2397,11 @@ def main(argv: list[str] | None = None) -> int:
                 "honorarios-review": "review",
                 "honorarios-prepare": "prepare",
                 "honorarios-record": "record-cloud-op",
+                "honorarios-mark-status": "mark-delivery-status",
             }
             subcmd = sub_map[args.command]
             needs_key = (
-                (subcmd == "record-cloud-op" and (args.ops_dir is not None or args.pending_dir is not None))
+                (subcmd in {"record-cloud-op", "mark-delivery-status"} and (args.ops_dir is not None or args.pending_dir is not None))
                 or (subcmd == "prepare" and (args.pending_dir is not None or args.locks_dir is not None))
             )
             key = resolve_cloud_key_material(key_env=args.key_env, key_file=args.key_file) if needs_key else None
