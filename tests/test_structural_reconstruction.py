@@ -807,6 +807,9 @@ def test_workflow_gemini_structural_pipeline_resume_partial_rebuild_and_decision
     assert any("Structural DOCX reconstruction summary" in str(c) for c in decision_calls)
     assert wf._last_structural_advisory is not None
     assert wf._last_structural_advisory["parity_triage"] == "aligned"
+    assert summary.run_summary_path is not None
+    summary_data = json.loads(summary.run_summary_path.read_text(encoding="utf-8"))
+    assert summary_data["structural_parity_advisory"]["parity_triage"] == "aligned"
 
     pages_dir = summary.run_dir / "pages"
     assert (pages_dir / "page_0001.structural.json").is_file()

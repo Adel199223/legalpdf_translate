@@ -117,7 +117,7 @@ DEFAULT_GLOBAL_SETTINGS: dict[str, Any] = {
     "translation_provider": DEFAULT_TRANSLATION_PROVIDER,
     "translation_model": GEMINI_MODEL,
     "helper_thinking_level": DEFAULT_GEMINI_HELPER_THINKING_LEVEL,
-    "gemini_decisions_advisory_enabled": True,
+    "gemini_decisions_advisory_enabled": False,
     "default_lang": "EN",
     "default_effort": "xhigh",
     "default_effort_policy": "fixed_xhigh",
@@ -586,7 +586,7 @@ def _normalize_gui_settings(data: dict[str, Any]) -> dict[str, Any]:
     )
     merged["gemini_decisions_advisory_enabled"] = _coerce_bool(
         merged.get("gemini_decisions_advisory_enabled"),
-        True,
+        False,
     )
     merged["effort"] = str(merged.get("effort", "xhigh") or "xhigh")
     if "effort_policy" not in data:
@@ -754,7 +754,7 @@ def _normalize_gui_settings(data: dict[str, Any]) -> dict[str, Any]:
         merged["translation_provider"] = DEFAULT_TRANSLATION_PROVIDER
         merged["translation_model"] = GEMINI_MODEL
         if "gemini_decisions_advisory_enabled" not in data:
-            merged["gemini_decisions_advisory_enabled"] = True
+            merged["gemini_decisions_advisory_enabled"] = False
         if (
             merged["ocr_api_provider"] == "openai"
             and not merged["ocr_api_base_url"].strip()

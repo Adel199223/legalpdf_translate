@@ -30,7 +30,7 @@ from .source_structural_evidence import (
     extract_source_structural_evidence,
 )
 from .structural_docx_assembler import StructuralPageBundle, assemble_structural_docx
-from .translation_audit import audit_structural_bundles
+from .translation_audit import assess_legal_completeness_signals, audit_structural_bundles
 from .types import ImageMode, PageStatus, RunConfig, TargetLang
 from .usage_accounting import accounting_context
 
@@ -318,11 +318,19 @@ def execute_structural_page(
             if not is_portuguese_month_date_token(tok)
         ]
         page_metadata["ar_locked_tokens_expected"] = int(len(resolved_expected_tokens))
+    src_compact_len = len("".join(effective_source_text.split()))
     visual_ink_row_ratio: float | None = (
         _estimate_scanned_body_ink_row_ratio(config.pdf_path, page_number - 1)
-        if (not effective_source_text.strip() and str(config.pdf_path).lower().endswith(".pdf"))
+        if (
+            str(config.pdf_path).lower().endswith(".pdf")
+            and (src_compact_len < 300 or page_metadata.get("source_route") == "ocr")
+        )
         else None
     )
+    if visual_ink_row_ratio is not None:
+        page_metadata["visual_ink_row_ratio"] = float(visual_ink_row_ratio)
+        if visual_ink_row_ratio >= 0.25 and src_compact_len < 260:
+            page_metadata["ocr_partial_coverage_suspect"] = True
     seam_context: dict[str, str] = {}
     if total_pages > 1 and str(config.pdf_path).lower().endswith(".pdf"):
         try:
@@ -476,6 +484,14 @@ def execute_structural_page(
             page_metadata["structural_archetype"] = stats["archetype"]
             page_metadata["structural_region_count"] = stats["region_count"]
             page_metadata["ar_locked_token_autofix_applied"] = int(stats.get("autofix_applied_count", 0) or 0)
+            if effective_source_text.strip():
+                comp_assessment = assess_legal_completeness_signals(
+                    effective_source_text,
+                    flat_text,
+                    target_lang=config.target_lang.value,
+                )
+                page_metadata["completeness_signals"] = list(comp_assessment.get("signals") or [])
+                page_metadata["completeness_signal_count"] = int(len(page_metadata["completeness_signals"]))
             save_page_structural_artifacts(
                 run_dir=paths.run_dir,
                 pages_dir=paths.pages_dir,

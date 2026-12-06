@@ -1935,6 +1935,28 @@ def assemble_structural_docx(
 
         prev_body_element_ids = {id(child) for child in document._element.body}
         seen_meta_signatures: set[str] = set()
+        rendered_cont_hdr_spec = (
+            cont_header_spec
+            if different_first_page and cont_header_spec is not None
+            else (None if different_first_page else header_spec)
+        )
+        rendered_cont_hdr_norms: set[str] = set()
+        if rendered_cont_hdr_spec is not None and rendered_cont_hdr_spec.present:
+            for ln in (
+                *(rendered_cont_hdr_spec.center_institution_lines or ()),
+                rendered_cont_hdr_spec.sub_line,
+            ):
+                norm = _normalize_heading_cmp(ln)
+                if norm:
+                    rendered_cont_hdr_norms.add(norm)
+        rendered_cont_ftr_spec = cont_footer_spec if (different_first_page and cont_footer_spec is not None) else footer_spec
+        rendered_cont_ftr_norms: set[str] = set()
+        for ftr_src in (footer_spec, rendered_cont_ftr_spec):
+            if ftr_src is not None and ftr_src.present:
+                for ln in (ftr_src.court_contact_lines or ()):
+                    norm = _normalize_heading_cmp(ln)
+                    if norm:
+                        rendered_cont_ftr_norms.add(norm)
         _normalize_section_page_seams(group, stripped_regions_by_member)
         for member_idx, bundle in enumerate(group):
             if member_idx > 0 and page_breaks:
@@ -1949,6 +1971,81 @@ def assemble_structural_docx(
                 if should_break:
                     document.add_page_break()
             regions_for_member = stripped_regions_by_member.get(member_idx, bundle.document.regions)
+            if member_idx > 0 and bundle.document.header_stationery.present:
+                member_body_cmp = " ".join(
+                    sanitize_bidi_controls(unwrap_internal_placeholders(p.plain_text()))
+                    for reg in regions_for_member
+                    for p in (
+                        list(reg.flow_items)
+                        if reg.kind == "flow_block"
+                        else (
+                            list(reg.left_items) + list(reg.right_items)
+                            if reg.kind == "two_col_panel"
+                            else [cp for c in reg.metadata_cells for cp in c.paragraphs]
+                            if reg.kind == "metadata_rule_band"
+                            else [tp for r in reg.table_rows for c in r.cells for tp in c.paragraphs]
+                        )
+                    )
+                ).casefold()
+                novel_hdr_lines: list[str] = []
+                hdr_candidates: list[tuple[bool, str]] = [
+                    (False, ln) for ln in (bundle.document.header_stationery.center_institution_lines or ())
+                ]
+                if bundle.document.header_stationery.sub_line:
+                    hdr_candidates.append((True, bundle.document.header_stationery.sub_line))
+                for is_sub_line, raw_hdr_ln in hdr_candidates:
+                    if not str(raw_hdr_ln or "").strip():
+                        continue
+                    norm_ln = _normalize_heading_cmp(raw_hdr_ln)
+                    plain_ln = " ".join(
+                        sanitize_bidi_controls(unwrap_internal_placeholders(raw_hdr_ln)).split()
+                    ).strip()
+                    if not norm_ln or not plain_ln:
+                        continue
+                    if norm_ln in rendered_cont_hdr_norms or norm_ln in seen_header_lines:
+                        continue
+                    # Page-2+ sub_line entries are added to seen_titles by _collect_section_header_context
+                    # solely to strip repeated sub_lines from body flow; never treat a novel sub_line as repeated here.
+                    if not is_sub_line and _is_repeated_running_header_line(
+                        raw_hdr_ln,
+                        seen_ids=seen_header_ids,
+                        seen_titles=seen_running_titles,
+                        seen_lines=seen_header_lines,
+                    ):
+                        continue
+                    ln_ids = _extract_header_id_tokens(raw_hdr_ln, allow_four_digit=True)
+                    if is_sub_line and ln_ids and ln_ids.issubset(seen_header_ids):
+                        continue
+                    if plain_ln.casefold() in member_body_cmp:
+                        continue
+                    novel_hdr_lines.append(raw_hdr_ln)
+                    seen_header_lines.add(norm_ln)
+                    seen_header_ids.update(ln_ids)
+                if novel_hdr_lines:
+                    novel_hdr_block = PageRegionSpec(
+                        kind="flow_block",
+                        flow_items=[
+                            StyledParagraph(
+                                text=ln,
+                                item_type="paragraph",
+                                align="center",
+                                border="none",
+                                size_role="small",
+                            )
+                            for ln in novel_hdr_lines
+                        ],
+                    )
+                    _render_region(
+                        document,
+                        novel_hdr_block,
+                        usable_twips=usable_twips,
+                        lang=lang,
+                        strip_bidi_controls=strip_bidi_controls,
+                        font_name=font_name,
+                        sizes_map=sizes_map,
+                        top_left_crest_asset=None,
+                        compact=True,
+                    )
             for region in regions_for_member:
                 if region.kind == "metadata_rule_band":
                     sig = "|".join(
@@ -2062,6 +2159,62 @@ def assemble_structural_docx(
                         top_left_crest_asset=None,
                         compact=True,
                     )
+                if bundle.document.footer_stationery.present and bundle.document.footer_stationery.court_contact_lines:
+                    novel_ftr_lines: list[str] = []
+                    for raw_ftr_ln in bundle.document.footer_stationery.court_contact_lines:
+                        if not str(raw_ftr_ln or "").strip():
+                            continue
+                        norm_ftr = _normalize_heading_cmp(raw_ftr_ln)
+                        plain_ftr = " ".join(
+                            sanitize_bidi_controls(unwrap_internal_placeholders(raw_ftr_ln)).split()
+                        ).strip()
+                        if not norm_ftr or norm_ftr in rendered_cont_ftr_norms:
+                            continue
+                        already_present = any(
+                            plain_ftr.casefold()
+                            in " ".join(sanitize_bidi_controls(unwrap_internal_placeholders(p.plain_text())).split()).strip().casefold()
+                            for reg in regions_for_member
+                            for p in (
+                                list(reg.flow_items)
+                                if reg.kind == "flow_block"
+                                else (
+                                    list(reg.left_items) + list(reg.right_items)
+                                    if reg.kind == "two_col_panel"
+                                    else [cp for c in reg.metadata_cells for cp in c.paragraphs]
+                                    if reg.kind == "metadata_rule_band"
+                                    else [tp for r in reg.table_rows for c in r.cells for tp in c.paragraphs]
+                                )
+                            )
+                        )
+                        if already_present:
+                            continue
+                        novel_ftr_lines.append(raw_ftr_ln)
+                        rendered_cont_ftr_norms.add(norm_ftr)
+                    if novel_ftr_lines:
+                        ftr_block = PageRegionSpec(
+                            kind="flow_block",
+                            flow_items=[
+                                StyledParagraph(
+                                    text=ln,
+                                    item_type="paragraph",
+                                    align="center",
+                                    border="none",
+                                    size_role="footnote",
+                                )
+                                for ln in novel_ftr_lines
+                            ],
+                        )
+                        _render_region(
+                            document,
+                            ftr_block,
+                            usable_twips=usable_twips,
+                            lang=lang,
+                            strip_bidi_controls=strip_bidi_controls,
+                            font_name=font_name,
+                            sizes_map=sizes_map,
+                            top_left_crest_asset=None,
+                            compact=True,
+                        )
 
         section_body_elements = [
             child

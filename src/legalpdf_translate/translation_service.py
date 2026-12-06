@@ -463,7 +463,7 @@ def build_translation_defaults(*, settings_path: Path, outputs_dir: Path) -> dic
         "helper_thinking_level": str(gui_settings.get("helper_thinking_level", "high") or "high").strip().lower(),
         "gemini_decisions_advisory_enabled": _coerce_bool(
             gui_settings.get("gemini_decisions_advisory_enabled"),
-            True,
+            False,
         ),
         "effort": str(gui_settings.get("effort", "xhigh") or "xhigh").strip().lower(),
         "effort_policy": str(
@@ -569,7 +569,7 @@ def _build_config_from_form(
     ).strip().lower()
     gemini_decisions_advisory = _coerce_bool(
         form_values.get("gemini_decisions_advisory_enabled", defaults.get("gemini_decisions_advisory_enabled")),
-        True,
+        False,
     )
     ocr_api_key_env_name = str(
         defaults.get("ocr_api_key_env_name")
@@ -1007,10 +1007,20 @@ def translation_job_docx_path(job: Mapping[str, Any]) -> Path:
         and isinstance(automatic, Mapping) and automatic.get("status") == "automatic_unreviewed")
     if job.get("status") != "completed" or not eligible_kind or not isinstance(seed, Mapping):
         raise ValueError("A completed translation with a Save-to-Job-Log seed is required.")
-    path = seed.get("output_docx") or seed.get("partial_docx")
+    path = seed.get("output_docx")
     if not path:
-        raise ValueError("The reviewed translation DOCX is unavailable.")
-    return Path(str(path)).expanduser().resolve()
+        raise ValueError(
+            "A completed, approved final translation DOCX is required; partial outputs are for recovery only."
+        )
+    resolved = Path(str(path)).expanduser().resolve()
+    partial_raw = seed.get("partial_docx")
+    if resolved.name.lower().endswith("_partial.docx") or (
+        partial_raw and resolved == Path(str(partial_raw)).expanduser().resolve()
+    ):
+        raise ValueError(
+            "A completed, approved final translation DOCX is required; partial outputs are for recovery only."
+        )
+    return resolved
 
 
 def refresh_completed_translation_metrics(job: Mapping[str, Any], *, verified_delivery=None) -> dict[str, Any]:
@@ -1145,7 +1155,7 @@ def save_translation_row(
     saved_result = build_joblog_saved_result(
         row_id=saved_row_id,
         payload=payload,
-        translated_docx_path=seed.output_docx or seed.partial_docx,
+        translated_docx_path=seed.output_docx,
     )
     return {
         "status": "ok",

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any, Mapping, Sequence
 
 from google import genai
@@ -132,12 +133,67 @@ def _build_decision_input(
 def _extract_decision_answer(response: Any, key: str, fallback_index: int = 0) -> Any:
     answers = _field(response, "answers")
     if isinstance(answers, Mapping):
-        if key in answers:
-            return answers[key]
-        vals = list(answers.values())
-        return vals[fallback_index] if 0 <= fallback_index < len(vals) else None
-    seq = list(answers or [])
-    return seq[fallback_index] if 0 <= fallback_index < len(seq) else None
+        # Closed-world keyed lookup only: never fall back positionally on a dict/mapping response.
+        return answers.get(key)
+    if isinstance(answers, Sequence) and not isinstance(answers, (str, bytes, bytearray)):
+        seq = list(answers)
+        return seq[fallback_index] if 0 <= fallback_index < len(seq) else None
+    return None
+
+
+def _strict_prob(value: Any, *, low: float = 0.0, high: float = 1.0) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < low or numeric > high:
+        return None
+    return numeric
+
+
+def _parse_noul_answer(ans: Any, *, abstain_threshold: float) -> dict[str, Any]:
+    if ans is None:
+        return {"state": "missing", "noul": None, "confidence": None}
+    noul_val = _strict_prob(_field(ans, "noul"), low=0.0, high=1.0)
+    conf_val = _strict_prob(_field(ans, "confidence"), low=0.0, high=1.0)
+    if noul_val is None or conf_val is None:
+        return {"state": "malformed", "noul": None, "confidence": None}
+    if conf_val < float(abstain_threshold):
+        return {"state": "uncertain", "noul": noul_val, "confidence": conf_val}
+    return {
+        "state": "ok_positive" if noul_val >= 0.5 else "ok_negative",
+        "noul": noul_val,
+        "confidence": conf_val,
+    }
+
+
+def _parse_choice_answer(
+    ans: Any,
+    *,
+    allowed_choices: set[str],
+    abstain_threshold: float,
+) -> dict[str, Any]:
+    if ans is None:
+        return {"state": "missing", "choice": None, "confidence": None, "probabilities": {}}
+    raw_choice = _field(ans, "choice")
+    choice = str(raw_choice or "").strip() if isinstance(raw_choice, str) else ""
+    conf_val = _strict_prob(_field(ans, "confidence"), low=0.0, high=1.0)
+    if not choice or choice not in allowed_choices or conf_val is None:
+        return {"state": "malformed", "choice": None, "confidence": None, "probabilities": {}}
+    raw_probs = _field(ans, "probabilities")
+    probabilities: dict[str, float] = {}
+    if isinstance(raw_probs, Mapping):
+        for k, v in raw_probs.items():
+            k_str = str(k or "").strip()
+            p_val = _strict_prob(v, low=0.0, high=1.0)
+            if k_str in allowed_choices and p_val is not None:
+                probabilities[k_str] = round(p_val, 4)
+    state = "uncertain" if conf_val < float(abstain_threshold) else "ok"
+    return {
+        "state": state,
+        "choice": choice,
+        "confidence": conf_val,
+        "probabilities": probabilities,
+    }
 
 
 def evaluate_page_routing_advisory(
@@ -201,15 +257,37 @@ def evaluate_page_routing_advisory(
             model=model,
         )
         first = _extract_decision_answer(response, "route", 0)
-        if first is None:
-            raise ValueError("Decisions API returned no answers.")
-        choice = str(_field(first, "choice") or "").strip() or None
-        confidence = float(_field(first, "confidence") or 0.0)
-        probabilities = dict(_field(first, "probabilities") or {})
-        abstained = confidence < float(abstain_threshold) or choice is None
+        parsed = _parse_choice_answer(
+            first,
+            allowed_choices=set(questions["route"]["criteria"].keys()),
+            abstain_threshold=float(abstain_threshold),
+        )
+        if parsed["state"] in {"missing", "malformed"}:
+            status = "malformed" if parsed["state"] == "malformed" else "partial"
+            return {
+                "enabled": True,
+                "status": status,
+                "answer_status": parsed["state"],
+                "missing_answers": ["route"] if parsed["state"] == "missing" else [],
+                "malformed_answers": ["route"] if parsed["state"] == "malformed" else [],
+                "model": model,
+                "advisory_only": True,
+                "overrides_deterministic": False,
+                "abstain_threshold": float(abstain_threshold),
+                "confidence": None,
+                "raw_choice": None,
+                "recommendation": None,
+                "probabilities": {},
+            }
+        choice = parsed["choice"]
+        confidence = float(parsed["confidence"])
+        abstained = parsed["state"] == "uncertain"
         return {
             "enabled": True,
             "status": "abstained" if abstained else "ok",
+            "answer_status": "complete",
+            "missing_answers": [],
+            "malformed_answers": [],
             "model": model,
             "advisory_only": True,
             "overrides_deterministic": False,
@@ -217,7 +295,7 @@ def evaluate_page_routing_advisory(
             "confidence": round(confidence, 4),
             "raw_choice": choice,
             "recommendation": None if abstained else choice,
-            "probabilities": probabilities,
+            "probabilities": parsed["probabilities"],
         }
     except Exception as exc:  # noqa: BLE001
         return {
@@ -304,28 +382,63 @@ def evaluate_visual_qa_advisory(
         )
         noul_ans = _extract_decision_answer(response, "noul_risk", 0)
         choice_ans = _extract_decision_answer(response, "triage", 1)
-        if choice_ans is None and noul_ans is not None and _field(noul_ans, "choice") is not None:
-            choice_ans = noul_ans
-        noul_val = float(_field(noul_ans, "noul") or 0.0) if noul_ans is not None else None
-        noul_conf = float(_field(noul_ans, "confidence") or 0.0) if noul_ans is not None else 0.0
-        choice = str(_field(choice_ans, "choice") or "").strip() or None if choice_ans is not None else None
-        choice_conf = float(_field(choice_ans, "confidence") or 0.0) if choice_ans is not None else 0.0
-        probabilities = dict(_field(choice_ans, "probabilities") or {}) if choice_ans is not None else {}
-        choice_abstained = choice_conf < float(abstain_threshold) or choice is None
-        reported_conf = choice_conf if choice is not None else noul_conf
+        parsed_noul = _parse_noul_answer(noul_ans, abstain_threshold=float(abstain_threshold))
+        parsed_choice = _parse_choice_answer(
+            choice_ans,
+            allowed_choices=set(questions["triage"]["criteria"].keys()),
+            abstain_threshold=float(abstain_threshold),
+        )
+        missing_answers: list[str] = []
+        malformed_answers: list[str] = []
+        if parsed_noul["state"] == "missing":
+            missing_answers.append("noul_risk")
+        elif parsed_noul["state"] == "malformed":
+            malformed_answers.append("noul_risk")
+        if parsed_choice["state"] == "missing":
+            missing_answers.append("triage")
+        elif parsed_choice["state"] == "malformed":
+            malformed_answers.append("triage")
+
+        noul_val = parsed_noul["noul"]
+        noul_conf = parsed_noul["confidence"]
+        choice = parsed_choice["choice"]
+        choice_conf = parsed_choice["confidence"]
+        probabilities = parsed_choice["probabilities"]
+
+        if malformed_answers:
+            status = "malformed"
+            answer_status = "malformed"
+            triage_val = None
+        elif missing_answers:
+            status = "partial"
+            answer_status = "partial"
+            triage_val = None
+        elif parsed_choice["state"] == "uncertain":
+            status = "abstained"
+            answer_status = "complete"
+            triage_val = None
+        else:
+            status = "ok"
+            answer_status = "complete"
+            triage_val = choice
+
+        reported_conf = choice_conf if choice_conf is not None else noul_conf
         return {
             "enabled": True,
-            "status": "abstained" if choice_abstained else "ok",
+            "status": status,
+            "answer_status": answer_status,
+            "missing_answers": missing_answers,
+            "malformed_answers": malformed_answers,
             "model": model,
             "advisory_only": True,
             "overrides_deterministic": False,
             "abstain_threshold": float(abstain_threshold),
-            "confidence": round(reported_conf, 4),
-            "choice_confidence": round(choice_conf, 4),
+            "confidence": round(reported_conf, 4) if reported_conf is not None else None,
+            "choice_confidence": round(choice_conf, 4) if choice_conf is not None else None,
             "noul": round(noul_val, 4) if noul_val is not None else None,
-            "noul_confidence": round(noul_conf, 4),
+            "noul_confidence": round(noul_conf, 4) if noul_conf is not None else None,
             "raw_choice": choice,
-            "triage": None if choice_abstained else choice,
+            "triage": triage_val,
             "probabilities": probabilities,
         }
     except Exception as exc:  # noqa: BLE001
@@ -413,27 +526,62 @@ def evaluate_structural_parity_advisory(
         )
         noul_ans = _extract_decision_answer(response, "parity_severity", 0)
         choice_ans = _extract_decision_answer(response, "triage", 1)
-        if choice_ans is None and noul_ans is not None and _field(noul_ans, "choice") is not None:
-            choice_ans = noul_ans
-        noul_val = float(_field(noul_ans, "noul") or 0.0) if noul_ans is not None else None
-        noul_conf = float(_field(noul_ans, "confidence") or 0.0) if noul_ans is not None else 0.0
-        choice = str(_field(choice_ans, "choice") or "").strip() or None if choice_ans is not None else None
-        choice_conf = float(_field(choice_ans, "confidence") or 0.0) if choice_ans is not None else 0.0
-        choice_abstained = choice_conf < float(abstain_threshold) or choice is None
-        reported_conf = choice_conf if choice is not None else noul_conf
+        parsed_noul = _parse_noul_answer(noul_ans, abstain_threshold=float(abstain_threshold))
+        parsed_choice = _parse_choice_answer(
+            choice_ans,
+            allowed_choices=set(questions["triage"]["criteria"].keys()),
+            abstain_threshold=float(abstain_threshold),
+        )
+        missing_answers: list[str] = []
+        malformed_answers: list[str] = []
+        if parsed_noul["state"] == "missing":
+            missing_answers.append("parity_severity")
+        elif parsed_noul["state"] == "malformed":
+            malformed_answers.append("parity_severity")
+        if parsed_choice["state"] == "missing":
+            missing_answers.append("triage")
+        elif parsed_choice["state"] == "malformed":
+            malformed_answers.append("triage")
+
+        noul_val = parsed_noul["noul"]
+        noul_conf = parsed_noul["confidence"]
+        choice = parsed_choice["choice"]
+        choice_conf = parsed_choice["confidence"]
+
+        if malformed_answers:
+            status = "malformed"
+            answer_status = "malformed"
+            parity_triage_val = None
+        elif missing_answers:
+            status = "partial"
+            answer_status = "partial"
+            parity_triage_val = None
+        elif parsed_choice["state"] == "uncertain":
+            status = "abstained"
+            answer_status = "complete"
+            parity_triage_val = None
+        else:
+            status = "ok"
+            answer_status = "complete"
+            parity_triage_val = choice
+
+        reported_conf = choice_conf if choice_conf is not None else noul_conf
         return {
             "enabled": True,
-            "status": "abstained" if choice_abstained else "ok",
+            "status": status,
+            "answer_status": answer_status,
+            "missing_answers": missing_answers,
+            "malformed_answers": malformed_answers,
             "model": model,
             "advisory_only": True,
             "overrides_deterministic": False,
             "abstain_threshold": float(abstain_threshold),
-            "confidence": round(reported_conf, 4),
-            "choice_confidence": round(choice_conf, 4),
+            "confidence": round(reported_conf, 4) if reported_conf is not None else None,
+            "choice_confidence": round(choice_conf, 4) if choice_conf is not None else None,
             "noul": round(noul_val, 4) if noul_val is not None else None,
-            "noul_confidence": round(noul_conf, 4),
+            "noul_confidence": round(noul_conf, 4) if noul_conf is not None else None,
             "raw_choice": choice,
-            "parity_triage": None if choice_abstained else choice,
+            "parity_triage": parity_triage_val,
         }
     except Exception as exc:  # noqa: BLE001
         return {

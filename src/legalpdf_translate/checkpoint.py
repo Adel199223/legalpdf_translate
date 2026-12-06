@@ -26,6 +26,51 @@ from .types import (
 )
 
 RunPaths = OutputPaths
+CHECKPOINT_COMPATIBILITY_VERSION = 2
+
+
+def compute_glossary_compatibility_digest(
+    *,
+    entries: Any = (),
+    enabled_tiers: Any = (),
+) -> str:
+    """Compute a deterministic SHA-256 digest over active glossary entries and enabled tiers."""
+    normalized_entries: list[dict[str, Any]] = []
+    for item in (entries or ()):
+        if hasattr(item, "to_dict") and callable(item.to_dict):
+            raw = dict(item.to_dict())
+        elif isinstance(item, dict):
+            raw = dict(item)
+        else:
+            raw = {
+                "source_text": getattr(item, "source_text", ""),
+                "preferred_translation": getattr(item, "preferred_translation", getattr(item, "target_text", "")),
+                "match_mode": getattr(item, "match_mode", getattr(item, "match_type", "exact")),
+                "source_lang": getattr(item, "source_lang", "ANY"),
+                "tier": getattr(item, "tier", 2),
+            }
+        normalized_entries.append(raw)
+    normalized_entries.sort(key=lambda row: json.dumps(row, sort_keys=True, ensure_ascii=False))
+    tiers_norm: list[int] = []
+    for tier in (enabled_tiers or ()):
+        try:
+            tiers_norm.append(int(tier))
+        except (TypeError, ValueError):
+            continue
+    payload = {
+        "entries": normalized_entries,
+        "tiers": sorted(set(tiers_norm)),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_prompt_addendum_digest(addendum: str | None) -> str:
+    """Compute a deterministic SHA-256 digest of normalized prompt addendum text."""
+    cleaned = str(addendum or "").strip()
+    if not cleaned:
+        return CONTEXT_EMPTY_HASH_MARKER
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
 
 def build_run_paths(
@@ -292,7 +337,12 @@ def ordinary_semantic_audit_qualification(settings: dict) -> dict | None:
 def settings_fingerprint(config: RunConfig, *, ordinary_source_review: dict | None = None,
                          ordinary_auto_layout_policy: str | None = None, primary_recipe: dict | None = None,
                          semantic_recipe: dict | None = None, semantic_qualification: dict | None = None,
-                         translation_protocol: str | None = None) -> dict[str, Any]:
+                         translation_protocol: str | None = None,
+                         translation_provider: str | None = None,
+                         translation_model: str | None = None,
+                         glossary_digest: str | None = None,
+                         prompt_addendum_digest: str | None = None,
+                         quality_review_policy: str | None = None) -> dict[str, Any]:
     result = {
         "effort": config.effort.value,
         "effort_policy": config.effort_policy.value,
@@ -311,7 +361,31 @@ def settings_fingerprint(config: RunConfig, *, ordinary_source_review: dict | No
         "max_pages": config.max_pages,
         "workers": config.workers,
     }
-    if translation_protocol == "gemini_structural_v1":
+    has_v2_compat = any(
+        val is not None
+        for val in (
+            translation_provider,
+            translation_model,
+            glossary_digest,
+            prompt_addendum_digest,
+            quality_review_policy,
+        )
+    )
+    if has_v2_compat:
+        result["checkpoint_compatibility_version"] = CHECKPOINT_COMPATIBILITY_VERSION
+        if translation_provider is not None:
+            result["translation_provider"] = str(translation_provider).strip().lower()
+        if translation_model is not None:
+            result["translation_model"] = str(translation_model).strip()
+        if translation_protocol is not None:
+            result["translation_protocol"] = str(translation_protocol).strip()
+        if glossary_digest is not None:
+            result["glossary_digest"] = str(glossary_digest)
+        if prompt_addendum_digest is not None:
+            result["prompt_addendum_digest"] = str(prompt_addendum_digest)
+        if quality_review_policy is not None:
+            result["quality_review_policy"] = str(quality_review_policy).strip()
+    elif translation_protocol == "gemini_structural_v1":
         result["translation_protocol"] = translation_protocol
     if ordinary_source_review is not None:
         result["ordinary_source_review"] = deepcopy(ordinary_source_review)
@@ -412,6 +486,11 @@ def new_run_state(
     semantic_recipe: dict | None = None,
     semantic_qualification: dict | None = None,
     translation_protocol: str | None = None,
+    translation_provider: str | None = None,
+    translation_model: str | None = None,
+    glossary_digest: str | None = None,
+    prompt_addendum_digest: str | None = None,
+    quality_review_policy: str | None = None,
 ) -> RunState:
     from .structured_artifacts import normalize_protocol_identity
 
@@ -442,7 +521,12 @@ def new_run_state(
         settings=settings_fingerprint(config, ordinary_source_review=ordinary_source_review,
             ordinary_auto_layout_policy=ordinary_auto_layout_policy, primary_recipe=primary_recipe,
             semantic_recipe=semantic_recipe, semantic_qualification=semantic_qualification,
-            translation_protocol=translation_protocol),
+            translation_protocol=translation_protocol,
+            translation_provider=translation_provider,
+            translation_model=translation_model,
+            glossary_digest=glossary_digest,
+            prompt_addendum_digest=prompt_addendum_digest,
+            quality_review_policy=quality_review_policy),
         context_hash=context_hash,
         created_at=now,
         updated_at=now,
@@ -631,6 +715,11 @@ def resume_incompatibility_reason(
     semantic_recipe: dict | None = None,
     semantic_qualification: dict | None = None,
     translation_protocol: str | None = None,
+    translation_provider: str | None = None,
+    translation_model: str | None = None,
+    glossary_digest: str | None = None,
+    prompt_addendum_digest: str | None = None,
+    quality_review_policy: str | None = None,
 ) -> str | None:
     from .structured_artifacts import StructuredArtifactError, normalize_protocol_identity
 
@@ -654,7 +743,12 @@ def resume_incompatibility_reason(
     expected_settings = settings_fingerprint(config, ordinary_source_review=ordinary_source_review,
         ordinary_auto_layout_policy=ordinary_auto_layout_policy, primary_recipe=primary_recipe,
         semantic_recipe=semantic_recipe, semantic_qualification=semantic_qualification,
-        translation_protocol=translation_protocol)
+        translation_protocol=translation_protocol,
+        translation_provider=translation_provider,
+        translation_model=translation_model,
+        glossary_digest=glossary_digest,
+        prompt_addendum_digest=prompt_addendum_digest,
+        quality_review_policy=quality_review_policy)
     ordinary_semantic_audit_recipe(state.settings)
     ordinary_semantic_audit_qualification(state.settings)
     checkpoint_settings = dict(state.settings)
@@ -666,6 +760,49 @@ def resume_incompatibility_reason(
         checkpoint_settings["strip_bidi_controls"] = True
     if "glossary_file_path" not in checkpoint_settings:
         checkpoint_settings["glossary_file_path"] = ""
+    if "checkpoint_compatibility_version" in expected_settings:
+        cp_compat_ver = checkpoint_settings.get("checkpoint_compatibility_version")
+        if cp_compat_ver is None:
+            if int(state.done_count or 0) > 0:
+                return (
+                    "legacy checkpoint lacks translation compatibility fingerprint "
+                    "(provider/model/glossary/prompt); start a new run to preserve consistency."
+                )
+            for compat_key in (
+                "checkpoint_compatibility_version",
+                "translation_provider",
+                "translation_model",
+                "translation_protocol",
+                "glossary_digest",
+                "prompt_addendum_digest",
+                "quality_review_policy",
+            ):
+                if compat_key == "translation_protocol":
+                    if checkpoint_settings.get(compat_key) != expected_settings.get(compat_key):
+                        return "translation protocol mismatch."
+                else:
+                    expected_settings.pop(compat_key, None)
+                    checkpoint_settings.pop(compat_key, None)
+        else:
+            compat_labels = (
+                ("translation_provider", "translation provider mismatch"),
+                ("translation_model", "translation model mismatch"),
+                ("translation_protocol", "translation protocol mismatch"),
+                ("glossary_digest", "glossary content or tiers mismatch"),
+                ("prompt_addendum_digest", "prompt addendum mismatch"),
+                ("quality_review_policy", "quality review policy mismatch"),
+            )
+            for compat_key, compat_msg in compat_labels:
+                if checkpoint_settings.get(compat_key) != expected_settings.get(compat_key):
+                    return (
+                        f"{compat_msg}: checkpoint={checkpoint_settings.get(compat_key)!r}, "
+                        f"expected={expected_settings.get(compat_key)!r}"
+                    )
+            if cp_compat_ver != expected_settings.get("checkpoint_compatibility_version"):
+                return (
+                    "checkpoint compatibility version mismatch: "
+                    f"checkpoint={cp_compat_ver}, expected={expected_settings.get('checkpoint_compatibility_version')}"
+                )
     if identity:
         # Structured translation identity separately binds all request inputs.
         # These local assembly/scheduling choices do not invalidate paid text.
@@ -731,6 +868,16 @@ def is_resume_compatible(
     max_pages_effective: int,
     protocol_identity: dict[str, Any] | None = None,
     ordinary_source_review: dict | None = None,
+    ordinary_auto_layout_policy: dict | None = None,
+    primary_recipe: dict | None = None,
+    semantic_recipe: dict | None = None,
+    semantic_qualification: dict | None = None,
+    translation_protocol: str | None = None,
+    translation_provider: str | None = None,
+    translation_model: str | None = None,
+    glossary_digest: str | None = None,
+    prompt_addendum_digest: str | None = None,
+    quality_review_policy: str | None = None,
 ) -> bool:
     return (
         resume_incompatibility_reason(
@@ -745,6 +892,16 @@ def is_resume_compatible(
             max_pages_effective=max_pages_effective,
             protocol_identity=protocol_identity,
             ordinary_source_review=ordinary_source_review,
+            ordinary_auto_layout_policy=ordinary_auto_layout_policy,
+            primary_recipe=primary_recipe,
+            semantic_recipe=semantic_recipe,
+            semantic_qualification=semantic_qualification,
+            translation_protocol=translation_protocol,
+            translation_provider=translation_provider,
+            translation_model=translation_model,
+            glossary_digest=glossary_digest,
+            prompt_addendum_digest=prompt_addendum_digest,
+            quality_review_policy=quality_review_policy,
         )
         is None
     )
